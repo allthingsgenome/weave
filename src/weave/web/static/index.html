@@ -1,0 +1,63 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="dark">
+  <title>Weave</title>
+  <link rel="icon" type="image/png" href="/static/weave-icon.png">
+  <link rel="stylesheet" href="/static/styles.css?v=rebuild37">
+</head>
+<body>
+  <header class="site-header">
+    <div class="header-inner">
+      <a href="#home" class="brand-link" data-section="home" aria-label="Weave home">
+        <img
+          src="/static/weave-logo-dark.png"
+          alt="Weave"
+          width="1560"
+          height="560"
+          class="brand-logo"
+          decoding="async"
+        >
+      </a>
+
+      <nav class="header-nav" aria-label="Primary navigation">
+        <a href="#training" class="nav-link" data-section="training">Training</a>
+        <a href="#ledger" class="nav-link" data-section="ledger">Ledger</a>
+        <a href="#environment" class="nav-link" data-section="environment">Environment</a>
+      </nav>
+    </div>
+  </header>
+
+  <main class="page-root">
+    <section id="view-home" class="stage" aria-label="Weave overview">
+      <div class="home-hero">
+        <blockquote class="home-quote">
+          &ldquo;As models grow stronger, the best research harness is the one that decides the least &mdash; and verifies the most.&rdquo;
+        </blockquote>
+        <div class="emblem-stage" id="weave-emblem-host">
+          <canvas
+            id="weave-emblem-canvas"
+            class="emblem-canvas"
+            role="img"
+            aria-label="Animated Weave emblem"
+          ></canvas>
+        </div>
+      </div>
+    </section>
+
+    <section id="view-training" class="section-stage" aria-label="Training" hidden>
+      <div id="training-hero-host" class="training-hero-host"></div>
+    </section>
+    <section id="view-ledger" class="section-stage" aria-label="Ledger" hidden>
+      <div id="ledger-host" class="ledger-host"></div>
+    </section>
+    <section id="view-environment" class="section-stage" aria-label="Environment" hidden>
+      <div id="environment-hero-host" class="training-hero-host"></div>
+    </section>
+  </main>
+
+  <script type="module" src="/static/app.js?v=rebuild37"></script>
+</body>
+</html>

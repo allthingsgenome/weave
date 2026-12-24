@@ -1,0 +1,168 @@
+# Remote Compute & HPC Setup
+
+Weave decouples **where the agent thinks** (local Zone 2 sandbox) from **where models train and evaluate** (`local`, `colab`, `ssh`, or any custom plugin—see [Authoring Custom Connectors](custom-connectors.md)). This guide covers setting up Google Colab GPUs, remote SSH GPU servers, HPC/Ubuntu Apptainer sandboxing, and global lease cleanup.
+
+---
+
+## 1. Google Colab (`colab` backend)
+
+The `colab` connector runs remote GPU/TPU jobs via `google-colab-cli`, either directly from `colab` on `PATH` or inside an Apptainer container (`WEAVE_COLAB_SIF`).
+
+### Prerequisites & Configuration
+
+1. Install and authenticate [`google-colab-cli`](https://github.com/google/colab-cli) (via `colab` on `PATH` or an Apptainer `.sif` image).
+2. Point Weave at your Colab container (if using Apptainer):
+   ```bash
+   export WEAVE_COLAB_SIF=/path/to/google-colab-cli.sif
+   # Optional: override native `colab usage` watchdog with an external ledger script
+   # export WEAVE_COLAB_BUDGET_SCRIPT=/path/to/colab_budget.py
+   ```
+   Weave automatically passes `-B` bind mounts for external host paths (`WEAVE_HOME`, staging directories, config paths, and uploaded/downloaded file parents) when running inside Apptainer.
+3. Verify discovery:
+   ```bash
+   pixi run weave doctor
+   ```
+
+### Budget Guardrails & High-Burn Gating
+
+Enable Colab at `weave init` with explicit spend caps and an account reserve floor:
+
+```bash
+pixi run weave init \
+  --lab-id colab-run-v1 \
+  --task seq2function \
+  --train ./train.parquet \
+  --val ./val.parquet \
+  --allowed-backends local,colab \
+  --allowed-gpus T4,T4+hm,L4,A100,G4 \
+  --allow-high-burn \
+  --max-compute-budget 50.0 \
+  --reserve-budget 20.0 \
+  --idle-reap-min 15 \
+  --checkpoint-sync-min 10
+```
+
+- **`--max-compute-budget` vs. `--reserve-budget`:** `max_compute_budget` is the campaign's spend cap (in CCU); `reserve_budget` is the minimum external Colab account balance floor. The reserve floor is **never deducted** from your campaign budget—it independently halts runs if your total account balance drops to or below the floor.
+- **Native CCU watchdog:** Even without `WEAVE_COLAB_BUDGET_SCRIPT`, `ColabConnector` runs a single-probe `colab usage` watchdog that triggers immediate PGID termination + `colab stop` on budget or reserve breach.
+- **High-burn gate (`--allow-high-burn`):** Shapes above `2.5 CCU/hr` (`V5E1`, `V6E1`, `A100`, `A100+HM`, `G4`, `H100`) are blocked unless `--allow-high-burn` is explicitly enabled in policy.
+
+### Ordered GPU Pools, Backoff & Preemption Recovery
+
+Inside Zone 2, agents can request an ordered pool or a VRAM floor:
+
+```bash
+# Try G4 first, then A100+hm, then A100
+weave exec --backend colab --gpu G4,A100+hm,A100 --detach --checkpoint-dir checkpoints -- python3 train.py
+
+# Or auto-select eligible allowed_gpus >= 40 GB VRAM, cheapest first
+weave exec --backend colab --min-vram-gb 40 --detach --checkpoint-dir checkpoints -- python3 train.py
+```
+
+Key runtime protections built into `ColabConnector` and `LeaseManager`:
+- **Single-container batch pool probing:** When running via Apptainer SIF, Weave probes the entire requested GPU pool in one container launch with an endpoint-diff orphan guard serialized across parallel portfolio branches.
+- **Polite jittered backoff & zero-cost waiting:** Transient capacity refusals (HTTP 412/503) back off along `15s -> 30s -> 60s -> 120s -> 240s -> 360s -> 480s -> 600s` with `±15%` jitter (`>=60s` floor on active-session `412`). While `WAITING_FOR_CAPACITY`, Colab burns `0.00 CCU` and loses `0s` of lease TTL.
+- **Anti-abuse & fail-fast guards:** Auth failures, invalid SKUs, reserve exhaustion, and Colab anti-abuse/denylist responses (`outcome=5`) fail immediately without retrying.
+- **Preemption mirroring:** Detached jobs run under `supervisor.py --daemon` (immune to WebSocket drops), mirror verified checkpoints locally (`K=2` atomic snapshots), and expose `WEAVE_RESUME_DIR` upon VM replacement.
+
+---
+
+## 2. Remote SSH GPU Servers (`ssh` backend)
+
+Use `ssh` to run training and blinded remote evaluation on your own Linux GPU workstation or university/cloud server over OpenSSH + `rsync`.
+
+### Configuration
+
+Ensure passwordless SSH key authentication works (`ssh -o BatchMode=yes user@host true`) and `rsync` + `python3` exist on both host and remote, then export:
+
+```bash
+export WEAVE_SSH_HOST="gpu-node.example.org"        # required
+export WEAVE_SSH_USER="researcher"                  # optional (defaults to SSH config/local user)
+export WEAVE_SSH_PORT="22"                          # optional (default: 22)
+export WEAVE_SSH_IDENTITY_FILE="$HOME/.ssh/id_ed25519"  # optional
+export WEAVE_SSH_REMOTE_ROOT="~/.weave_remote"      # optional (default: user-private ~/.weave_remote, 0o700)
+# export WEAVE_SSH_CONTROL_DIR="$HOME/.weave/ssh_ctrl"  # optional (default: $WEAVE_HOME/ssh_ctrl, 0o700)
+# export WEAVE_SSH_CONNECT_TIMEOUT_S="15"               # optional (default: 15)
+```
+
+> **Multi-user server safety:** When `WEAVE_SSH_REMOTE_ROOT` is unset, Weave resolves `~/.weave_remote` on the remote host with `0o700` permissions and UID-ownership checks rather than sharing `/tmp/weave` across users.
+
+Initialize your lab with `--allowed-backends local,ssh`:
+
+```bash
+pixi run weave init \
+  --lab-id ssh-gpu-v1 \
+  --task seq2function \
+  --train ./train.parquet \
+  --val ./val.parquet \
+  --allowed-backends local,ssh \
+  --allowed-gpus A100-80GB,L40S \
+  --max-val-evals 20
+```
+
+How `SshConnector` operates:
+- Multiplexes connections with OpenSSH `ControlMaster=auto` (`ControlPersist=120`, `ServerAliveInterval=30`, `BatchMode=yes`).
+- Stages datasets and checkpoints via resumable `rsync -az --partial --append-verify` with full-tree SHA-256 verification, symlink rejection, and `<remote_root>/.weave_cache/datasets/<sha256>` reuse.
+- Launches detached jobs via `supervisor.py --daemon` and cleans lingering remote PGIDs on teardown or before isolated remote evaluation.
+
+---
+
+## 3. HPC & Ubuntu 24.04 Apptainer Sandboxing
+
+On HPC clusters without `bubblewrap`—or Ubuntu 24.04 systems where AppArmor restricts unprivileged user namespaces (`bwrap --unshare-all` fails)—Weave supports **Apptainer** as a drop-in Zone 2 / Zone 3 sandbox backend.
+
+### Step 1: Build the Sandbox SIF Image
+
+Weave ships a pinned Apptainer definition file at [`containers/weave_sandbox_base.def`](../containers/weave_sandbox_base.def) (Python 3.12 + SHA-256-verified Pixi + `git` + `ca-certificates` + standard Weave mount points):
+
+```bash
+apptainer build weave_sandbox_base.sif containers/weave_sandbox_base.def
+```
+
+*(On clusters without root/fakeroot build privileges, build with `apptainer build --fakeroot` or build locally and copy the `.sif` file to the cluster.)*
+
+### Step 2: Configure & Verify with `weave doctor`
+
+```bash
+export WEAVE_SANDBOX_SIF=/path/to/weave_sandbox_base.sif
+pixi run weave doctor
+# Or pass the path explicitly without exporting:
+pixi run weave doctor --sandbox-sif /path/to/weave_sandbox_base.sif
+```
+
+When `apptainer` and a valid `WEAVE_SANDBOX_SIF` are present, `weave doctor` passes (`exit 0`) even if `bwrap` is absent or restricted.
+
+### Step 3: Initialize & Run with Apptainer
+
+```bash
+pixi run weave init \
+  --lab-id hpc-lab-v1 \
+  --task seq2function \
+  --train /scratch/user/data/train.parquet \
+  --val /scratch/user/data/val.parquet \
+  --sandbox-backend apptainer \
+  --allowed-backends local
+
+pixi run weave baseline --lab-id hpc-lab-v1 --sandbox-sif "$WEAVE_SANDBOX_SIF"
+pixi run weave run --lab-id hpc-lab-v1 --sandbox-sif "$WEAVE_SANDBOX_SIF"
+```
+
+*(With `--sandbox-backend auto`—the default—Weave uses `bwrap` when live `bwrap --unshare-all` works and automatically falls back to `Apptainer` when `WEAVE_SANDBOX_SIF` / `--sandbox-sif` is configured.)*
+
+---
+
+## 4. Global Lease Accounting & Orphan Cleanup (`weave reap`)
+
+All remote leases across every lab on the host are recorded write-ahead in `$WEAVE_HOME/global_leases.db` (default `~/.weave/global_leases.db`). Idle remote workers auto-reap after `--idle-reap-min` (default `15` minutes).
+
+To inspect or manually clean up leases after an unexpected crash or `SIGKILL`:
+
+```bash
+# Preview reapable/live leases without mutating anything
+pixi run weave reap --dry-run
+
+# Reconcile and terminate orphaned/expired leases for one lab
+pixi run weave reap --lab-id colab-run-v1
+
+# Reconcile using an explicit Zone 1 --lab-home path
+pixi run weave reap --lab-home /data/weave/labs/colab-run-v1
+```

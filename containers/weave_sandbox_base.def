@@ -1,0 +1,70 @@
+Bootstrap: docker
+From: python:3.12-slim-bookworm
+
+%labels
+    Name weave-sandbox-base
+    Version 0.1.0
+    Description Lean reproducible Weave Zone 2/3 Apptainer sandbox runtime (Python 3.12 + pixi + git + ca-certificates)
+
+%environment
+    export LC_ALL=C.UTF-8
+    export LANG=C.UTF-8
+    export PATH=/usr/local/bin:/usr/bin:/bin
+    export PIXI_HOME=/opt/pixi
+    export TMPDIR=/tmp
+
+%post
+    set -eux
+    export DEBIAN_FRONTEND=noninteractive
+    apt-get update
+    apt-get install -y --no-install-recommends \
+        bash \
+        ca-certificates \
+        coreutils \
+        curl \
+        git \
+        procps
+    rm -rf /var/lib/apt/lists/*
+
+    # Install pinned pixi binary into /usr/local/bin with SHA-256 verification.
+    PIXI_VERSION="v0.85.0"
+    ARCH="$(uname -m)"
+    case "${ARCH}" in
+        x86_64)
+            PIXI_TARGET="x86_64-unknown-linux-musl"
+            PIXI_SHA256="e3c34f16cb634d5f20ffd4aa60a2844b3cacbdb16b0566c2dfe1d89619f13cab"
+            ;;
+        aarch64|arm64)
+            PIXI_TARGET="aarch64-unknown-linux-musl"
+            PIXI_SHA256="053b714663e5721d1362290279d66df98d3389f07cc4bb2782a9afa5a94d7ab3"
+            ;;
+        *)
+            echo "Unsupported architecture for pixi: ${ARCH}" >&2
+            exit 1
+            ;;
+    esac
+    PIXI_TARBALL="pixi-${PIXI_TARGET}.tar.gz"
+    PIXI_URL="https://github.com/prefix-dev/pixi/releases/download/${PIXI_VERSION}/${PIXI_TARBALL}"
+    export PIXI_HOME=/opt/pixi
+    curl -fsSL "${PIXI_URL}" -o "/tmp/${PIXI_TARBALL}"
+    echo "${PIXI_SHA256}  /tmp/${PIXI_TARBALL}" | sha256sum -c -
+    tar -xzf "/tmp/${PIXI_TARBALL}" -C /usr/local/bin pixi
+    rm -f "/tmp/${PIXI_TARBALL}"
+    chmod 0755 /usr/local/bin/pixi
+
+    # Create standard Weave sandbox mount targets.
+    mkdir -p \
+        /workspace \
+        /lab/data/train \
+        /lab/records \
+        /lab/task \
+        /lab/compute \
+        /run/weave \
+        /out
+
+    python3 --version
+    git --version
+    pixi --version
+
+%runscript
+    exec "$@"

@@ -1,0 +1,522 @@
+"""Minimal FreeHand descriptive runtime prompt and passive 2-line telemetry meter."""
+
+from __future__ import annotations
+
+import math
+from collections.abc import Mapping, Sequence
+from pathlib import Path
+
+from weave.agents.base import AgentContext, MeterSnapshot
+from weave.types import BranchRecord, RoundAllocation, SteeringNoteRecord
+
+_CONTINUOUS_CLOSING = "Reply without calling a tool when done to end the campaign."
+_EPISODIC_CLOSING = (
+    "Reply without calling a tool when this cycle is done; "
+    "run `weave decide stop` when the campaign is complete."
+)
+
+
+def _resolve_host_compute_doc_path(path: Path) -> Path:
+    resolved = path.expanduser().resolve()
+    if resolved.is_dir():
+        readme = resolved / "README.md"
+        if readme.is_file():
+            return readme
+    return resolved
+
+
+def build_runtime_prompt(ctx: AgentContext, *, use_host_paths: bool = False) -> str:
+    """Build a purely descriptive runtime prompt (`<= 220` words, zero checklists/reminders)."""
+    if ctx.phase == "baseline":
+        baseline_details = ["phase: baseline", "CPU-only local execution", "constrained egress"]
+        if ctx.baseline_budget_min is not None:
+            baseline_details.append(f"time_limit: {ctx.baseline_budget_min}m")
+        if ctx.baseline_max_evals is not None:
+            baseline_details.append(f"max_evals: {ctx.baseline_max_evals}")
+        header = (
+            f"Weave research environment for lab `{ctx.lab_id}` "
+            f"({', '.join(baseline_details)})."
+        )
+    else:
+        header = f"Weave research environment for lab `{ctx.lab_id}` (phase: {ctx.phase})."
+
+    if use_host_paths:
+        workspace_str = str(ctx.worktree_dir.expanduser().resolve())
+        paths_lines = [
+            "Paths:",
+            f"- `{workspace_str}`: writable project repository.",
+        ]
+        if ctx.train_data_dir is not None:
+            paths_lines.append(
+                f"- `{ctx.train_data_dir.expanduser().resolve()}`: "
+                "read-only training dataset and metadata."
+            )
+        if ctx.records_dir is not None:
+            paths_lines.append(
+                f"- `{ctx.records_dir.expanduser().resolve()}`: "
+                "read-only evaluation receipts, anchors, and ledger."
+            )
+        if ctx.task_brief_path is not None:
+            paths_lines.append(
+                f"- `{ctx.task_brief_path.expanduser().resolve()}`: "
+                "read-only task description, meters, and `predict.py` contract."
+            )
+        if ctx.compute_docs_dir is not None:
+            docs_path = _resolve_host_compute_doc_path(ctx.compute_docs_dir)
+            paths_lines.append(
+                f"- `{docs_path}`: read-only compute connector manuals."
+            )
+        if ctx.val_inputs_dir is not None:
+            paths_lines.append(
+                f"- `{ctx.val_inputs_dir.expanduser().resolve()}`: "
+                "read-only unlabeled validation inputs."
+            )
+        predict_ref = "predict.py"
+        transcript_ref = str(
+            ctx.worktree_dir.expanduser().resolve() / ".weave_agent" / "transcript.json"
+        )
+    else:
+        paths_lines = [
+            "Paths:",
+            "- `/workspace`: writable project repository.",
+            "- `/lab/data/train`: read-only training dataset and metadata.",
+            "- `/lab/records`: read-only evaluation receipts, anchors, and ledger.",
+            (
+                "- `/lab/task/brief.md`: read-only task description, meters, "
+                "and `predict.py` contract."
+            ),
+            "- `/lab/compute/README.md`: read-only compute connector manuals.",
+        ]
+        if ctx.val_inputs_dir is not None:
+            paths_lines.append("- `/lab/data/val_inputs`: read-only unlabeled validation inputs.")
+        predict_ref = "/workspace/predict.py"
+        transcript_ref = "/workspace/.weave_agent/transcript.json"
+
+    command_lines = [
+        "Commands:",
+        "- `weave exec [--backend local|colab|ssh] [--gpu A,B,C | --min-vram-gb N] "
+        "[--acquire-timeout S] [--detach] -- <cmd>`: run jobs within policy bounds.",
+        f"- `weave eval [--phase baseline|research] [--gpu A,B,C | --min-vram-gb N] "
+        f"[--acquire-timeout S] [--checkpoint DIR]`: "
+        f"grade `{predict_ref}` against sealed validation data.",
+        '- `weave decide <keep|pivot|discard|stop> --rationale "..."`: '
+        "record git checkpoints, rollbacks, or stop.",
+        "- `weave status`: inspect remaining budgets and recorded metrics.",
+    ]
+
+    context_lines = ["Telemetry & context:"]
+    if ctx.editable_transcript:
+        context_lines.append(
+            f"- `{transcript_ref}`: live message array (text and base64 "
+            "image blocks); valid edits between turns are adopted, and invalid edits roll back."
+        )
+    context_lines.append(
+        "- Each turn appends a `[weave]` footer reporting turns, tokens, API cost, compute, "
+        "evals, and elapsed time."
+    )
+
+    closing = _CONTINUOUS_CLOSING if ctx.session_mode == "continuous" else _EPISODIC_CLOSING
+    sections = [
+        header,
+        "\n".join(paths_lines),
+        "\n".join(command_lines),
+        "\n".join(context_lines),
+    ]
+    if ctx.extra_system_context and ctx.extra_system_context.strip():
+        sections.append(ctx.extra_system_context.strip())
+    sections.append(closing)
+    return "\n\n".join(sections)
+
+
+def _format_elapsed(seconds: float) -> str:
+    total = max(0, round(seconds))
+    if total < 60:
+        return f"{total}s"
+    if total < 3600:
+        minutes, secs = divmod(total, 60)
+        return f"{minutes}m{secs:02d}s"
+    hours, rem = divmod(total, 3600)
+    minutes, secs = divmod(rem, 60)
+    return f"{hours}h{minutes:02d}m{secs:02d}s"
+
+
+def format_meter_line(stats: MeterSnapshot) -> str:
+    """Format a purely factual 2-line `[weave]` telemetry footer."""
+    turn_str = f"{stats.turn}/{stats.max_turns}" if stats.max_turns is not None else f"{stats.turn}"
+    ctx_str = (
+        f"{stats.context_tokens}/{stats.context_window_tokens}"
+        if stats.context_window_tokens is not None
+        else f"{stats.context_tokens}"
+    )
+    compute_str = (
+        f"{stats.compute_used:.2f}/{stats.compute_limit:.2f} {stats.budget_unit}"
+        if stats.compute_limit > 0
+        else f"{stats.compute_used:.2f} {stats.budget_unit}"
+    )
+    evals_label = "baseline_evals" if stats.phase == "baseline" else "val_evals"
+    evals_str = (
+        f"{stats.val_evals_used}/{stats.max_val_evals}"
+        if stats.max_val_evals > 0
+        else f"{stats.val_evals_used}"
+    )
+    elapsed_str = (
+        f"{_format_elapsed(stats.elapsed_s)}/{_format_elapsed(stats.time_limit_s)}"
+        if stats.time_limit_s is not None and stats.time_limit_s > 0
+        else _format_elapsed(stats.elapsed_s)
+    )
+
+    if stats.best_score is not None and math.isfinite(stats.best_score):
+        metric_label = stats.primary_metric or "score"
+        best_str = f"{metric_label}={stats.best_score:.6g}"
+    else:
+        best_str = "none"
+
+    worker_str = (
+        f"{stats.backend}/{stats.gpu_shape}"
+        if stats.backend and stats.gpu_shape
+        else (stats.backend or "local")
+    )
+
+    line1 = (
+        f"[weave] turn {turn_str} | ctx {ctx_str} | "
+        f"in {stats.tokens_in} (cached {stats.tokens_cached}) out {stats.tokens_out} | "
+        f"api ${stats.api_cost_usd:.4f}"
+    )
+    line2 = (
+        f"[weave] compute {compute_str} | {evals_label} {evals_str} | "
+        f"elapsed {elapsed_str} | best {best_str} | worker {worker_str}"
+    )
+    if stats.steering_note_count <= 0:
+        return f"{line1}\n{line2}"
+    notes_path = stats.steering_notes_path or "/lab/records/steering_notes.md"
+    line3 = (
+        f"[weave] operator steering note(s): {stats.steering_note_count} "
+        f"(read-only: {notes_path})"
+    )
+    return f"{line1}\n{line2}\n{line3}"
+
+
+_COORDINATOR_R0_CLOSING = "Reply without calling a tool once initial branches are created."
+_COORDINATOR_REVIEW_CLOSING = (
+    "Reply without calling a tool when this review pass is done; "
+    "run `weave decide stop` to end the campaign."
+)
+
+
+def _budget_unit_suffix(ctx: AgentContext) -> str:
+    if ctx.initial_meter is not None and ctx.initial_meter.budget_unit:
+        return f" {ctx.initial_meter.budget_unit}"
+    return ""
+
+
+def _format_shared_findings_path(path: Path, *, use_host_paths: bool) -> str:
+    if use_host_paths:
+        return str(path.expanduser().resolve())
+    return "/lab/shared_memory/findings.md"
+
+
+def _format_verified_evidence_path(path: Path, *, use_host_paths: bool) -> str:
+    if use_host_paths:
+        return str(path.expanduser().resolve())
+    return "/lab/shared_memory/verified_evidence.md"
+
+
+def _format_branch_memory_path(branch_id: str, mem_dir: Path, *, use_host_paths: bool) -> str:
+    if use_host_paths:
+        return str(mem_dir.expanduser().resolve())
+    posix = mem_dir.as_posix()
+    if posix.startswith("/lab/"):
+        return posix
+    return f"/lab/branches/{branch_id}/memory"
+
+
+def _format_branch_summary(branch: BranchRecord) -> str:
+    details = [
+        f"family={branch.architecture_family}",
+        f"state={branch.state.value}",
+        f"evals={branch.evals_used}",
+        f"cost={branch.cumulative_cost:.2f}",
+    ]
+    if branch.best_eval_id is not None:
+        details.append(f"best_eval=#{branch.best_eval_id}")
+    if branch.parent_branch_id:
+        details.append(f"parent={branch.parent_branch_id}")
+    if branch.pruned_round is not None:
+        details.append(f"pruned_round={branch.pruned_round}")
+    line = f"  - `{branch.branch_id}` ({branch.display_name}; {', '.join(details)})"
+    if branch.hypothesis.strip():
+        line += f": {branch.hypothesis.strip()}"
+    if branch.prune_rationale and branch.prune_rationale.strip():
+        line += f" [prune rationale: {branch.prune_rationale.strip()}]"
+    return line
+
+
+def build_coordinator_prompt(
+    ctx: AgentContext,
+    *,
+    round_id: int,
+    target_branches: int,
+    max_parallel_branches: int,
+    branches: Sequence[BranchRecord] = (),
+    branch_specs: Sequence[str] = (),
+    shared_findings_path: Path | None = None,
+    verified_evidence_path: Path | None = None,
+    branch_memory_dirs: Mapping[str, Path] | None = None,
+    remaining_budget: float | None = None,
+    remaining_evals: int | None = None,
+    shared_eda_enabled: bool = True,
+    steering_notes: Sequence[SteeringNoteRecord] = (),
+    include_user_prompt: bool = True,
+    use_host_paths: bool = False,
+) -> str:
+    """Build a concise descriptive prompt for the multi-branch portfolio coordinator."""
+    if round_id < 0:
+        raise ValueError(f"round_id must be >= 0, got {round_id}")
+    if target_branches < 1:
+        raise ValueError(f"target_branches must be >= 1, got {target_branches}")
+    if max_parallel_branches < 1:
+        raise ValueError(f"max_parallel_branches must be >= 1, got {max_parallel_branches}")
+    if remaining_budget is not None and not math.isfinite(remaining_budget):
+        raise ValueError(f"remaining_budget must be finite, got {remaining_budget!r}")
+
+    if round_id == 0:
+        if shared_eda_enabled:
+            header = (
+                f"Weave portfolio coordinator for lab `{ctx.lab_id}` "
+                f"(round 0: initial local CPU EDA and creation of {target_branches} "
+                f"orthogonal architecture branches; max {max_parallel_branches} in parallel)."
+            )
+        else:
+            header = (
+                f"Weave portfolio coordinator for lab `{ctx.lab_id}` "
+                f"(round 0 planning-only; local `exec` disabled: create {target_branches} "
+                f"orthogonal architecture branches; max {max_parallel_branches} in parallel)."
+            )
+    else:
+        header = (
+            f"Weave portfolio coordinator for lab `{ctx.lab_id}` "
+            f"(round {round_id} review barrier: review sealed results, prune underperformers, "
+            "synthesize shared findings, optionally fork or hybridize, and allocate "
+            f"round {round_id + 1} or stop; target {target_branches} branches, "
+            f"max {max_parallel_branches} in parallel)."
+        )
+
+    if use_host_paths:
+        workspace_str = str(ctx.worktree_dir.expanduser().resolve())
+        paths_lines = [
+            "Paths:",
+            f"- `{workspace_str}`: writable base project repository.",
+        ]
+        if ctx.train_data_dir is not None:
+            paths_lines.append(
+                f"- `{ctx.train_data_dir.expanduser().resolve()}`: "
+                "read-only training dataset and metadata."
+            )
+        if ctx.records_dir is not None:
+            paths_lines.append(
+                f"- `{ctx.records_dir.expanduser().resolve()}`: "
+                "read-only evaluation receipts, anchors, and ledger."
+            )
+        if ctx.task_brief_path is not None:
+            paths_lines.append(
+                f"- `{ctx.task_brief_path.expanduser().resolve()}`: "
+                "read-only task description, meters, and `predict.py` contract."
+            )
+        if ctx.compute_docs_dir is not None:
+            docs_path = _resolve_host_compute_doc_path(ctx.compute_docs_dir)
+            paths_lines.append(f"- `{docs_path}`: read-only compute connector manuals.")
+        if ctx.val_inputs_dir is not None:
+            paths_lines.append(
+                f"- `{ctx.val_inputs_dir.expanduser().resolve()}`: "
+                "read-only unlabeled validation inputs."
+            )
+    else:
+        paths_lines = [
+            "Paths:",
+            "- `/workspace`: writable base project repository.",
+            "- `/lab/data/train`: read-only training dataset and metadata.",
+            "- `/lab/records`: read-only evaluation receipts, anchors, and ledger.",
+            (
+                "- `/lab/task/brief.md`: read-only task description, meters, "
+                "and `predict.py` contract."
+            ),
+            "- `/lab/compute/README.md`: read-only compute connector manuals.",
+        ]
+        if ctx.val_inputs_dir is not None:
+            paths_lines.append("- `/lab/data/val_inputs`: read-only unlabeled validation inputs.")
+
+    if shared_findings_path is not None:
+        findings_ref = _format_shared_findings_path(
+            shared_findings_path, use_host_paths=use_host_paths
+        )
+        paths_lines.append(
+            f"- `{findings_ref}`: read-only shared findings brief "
+            "(update via `weave portfolio write-shared-findings`)."
+        )
+    if verified_evidence_path is not None:
+        evidence_ref = _format_verified_evidence_path(
+            verified_evidence_path, use_host_paths=use_host_paths
+        )
+        paths_lines.append(
+            f"- `{evidence_ref}`: read-only host-verified scores, CIs, commits, and diversity."
+        )
+    if branch_memory_dirs:
+        for branch_id, mem_dir in branch_memory_dirs.items():
+            mem_ref = _format_branch_memory_path(branch_id, mem_dir, use_host_paths=use_host_paths)
+            paths_lines.append(f"- `{mem_ref}`: read-only `memory/` directory for `{branch_id}`.")
+
+    command_lines = ["Commands:"]
+    if round_id == 0 and shared_eda_enabled:
+        command_lines.append(
+            "- `weave exec --backend local -- <cmd>`: run quick local CPU EDA in the base repo."
+        )
+    command_lines.extend(
+        [
+            "- `weave portfolio create-branch --id ID --name NAME --family FAMILY "
+            "--hypothesis TEXT --budget-cap CAP --eval-cap N "
+            "[--parent-branch ID] [--parent-commit SHA] [--directives TEXT]`: "
+            "create or fork a branch worktree.",
+            "- `weave portfolio allocate-round --round R --branch ID "
+            "--budget-cap CAP --eval-cap N [--directives TEXT]`: "
+            "set branch caps for the next round.",
+            '- `weave portfolio prune-branch --branch ID --rationale "..."`: '
+            "prune a branch and release its leases.",
+            "- `weave portfolio write-shared-findings --file PATH | --text TEXT`: "
+            "publish read-only shared findings.",
+            "- `weave portfolio status [--json]`: inspect branch states, scores, and allocations.",
+            "- `weave status`: inspect remaining global budgets and recorded metrics.",
+            '- `weave decide stop --rationale "..."`: end the campaign.',
+        ]
+    )
+
+    portfolio_lines = [
+        "Portfolio:",
+        f"- Target branches: {target_branches} (max parallel: {max_parallel_branches}).",
+    ]
+    unit_suffix = _budget_unit_suffix(ctx)
+    budget_parts: list[str] = []
+    if remaining_budget is not None:
+        budget_parts.append(f"budget={remaining_budget:.2f}{unit_suffix}")
+    if remaining_evals is not None:
+        budget_parts.append(f"val_evals={remaining_evals}")
+    if budget_parts:
+        portfolio_lines.append(f"- Remaining global limits: {', '.join(budget_parts)}.")
+
+    if round_id == 0:
+        portfolio_lines.append(
+            "- Branch design: nominate genuinely distinct architecture families "
+            "grounded in observed data rather than unverified priors."
+        )
+    else:
+        portfolio_lines.append(
+            "- Shared findings separate verified/ablated deltas from unverified "
+            "hypotheses; round directives preserve each surviving branch's distinct "
+            "architecture family rather than cloning the current leader."
+        )
+
+    cleaned_specs = [spec.strip() for spec in branch_specs if spec and spec.strip()]
+    if cleaned_specs:
+        portfolio_lines.append("- Seeded branch specs:")
+        for spec in cleaned_specs:
+            portfolio_lines.append(f"  - {spec}")
+
+    if branches:
+        portfolio_lines.append("- Branches:")
+        for branch in branches:
+            portfolio_lines.append(_format_branch_summary(branch))
+
+    closing = _COORDINATOR_R0_CLOSING if round_id == 0 else _COORDINATOR_REVIEW_CLOSING
+    sections = [
+        header,
+        "\n".join(paths_lines),
+        "\n".join(command_lines),
+        "\n".join(portfolio_lines),
+    ]
+    if ctx.extra_system_context and ctx.extra_system_context.strip():
+        sections.append(ctx.extra_system_context.strip())
+    if include_user_prompt and ctx.user_prompt and ctx.user_prompt.strip():
+        sections.append(ctx.user_prompt.strip())
+    if steering_notes:
+        note_lines = ["Operator steering notes (audited):"]
+        for note in steering_notes:
+            nid = f"#{note.note_id}" if note.note_id is not None else "#?"
+            ts = note.created_at.isoformat()
+            meta = [ts]
+            if note.author and note.author != "operator":
+                meta.append(f"author={note.author}")
+            if note.target_branch:
+                meta.append(f"branch={note.target_branch}")
+            note_lines.append(f"- [{nid}] ({', '.join(meta)}): {note.message.strip()}")
+        sections.append("\n".join(note_lines))
+    sections.append(closing)
+    return "\n\n".join(sections)
+
+
+def build_branch_prompt(
+    ctx: AgentContext,
+    *,
+    branch: BranchRecord,
+    allocation: RoundAllocation,
+    shared_findings_path: Path | None = None,
+    verified_evidence_path: Path | None = None,
+    use_host_paths: bool = False,
+) -> str:
+    """Build a branch researcher prompt extending `build_runtime_prompt` with branch scope."""
+    if allocation.branch_id != branch.branch_id:
+        raise ValueError(
+            f"RoundAllocation branch_id {allocation.branch_id!r} does not match "
+            f"BranchRecord branch_id {branch.branch_id!r}"
+        )
+
+    base_prompt = build_runtime_prompt(ctx, use_host_paths=use_host_paths)
+    scope_lines = [
+        "Portfolio branch scope:",
+        f"- Branch: `{branch.branch_id}` ({branch.display_name}); "
+        f"architecture family: `{branch.architecture_family}`.",
+    ]
+    if branch.hypothesis.strip():
+        scope_lines.append(f"- Hypothesis: {branch.hypothesis.strip()}")
+    if branch.parent_branch_id:
+        parent_ref = f"`{branch.parent_branch_id}`"
+        if branch.parent_commit:
+            parent_ref += f" @ `{branch.parent_commit[:12]}`"
+        scope_lines.append(f"- Forked from: {parent_ref}.")
+
+    unit_suffix = _budget_unit_suffix(ctx)
+    scope_lines.append(
+        f"- Round {allocation.round_id} limits: "
+        f"budget_cap={allocation.budget_cap:.2f}{unit_suffix}, "
+        f"eval_cap={allocation.eval_cap}."
+    )
+    if allocation.directives.strip():
+        scope_lines.append(f"- Round directives: {allocation.directives.strip()}")
+    if shared_findings_path is not None:
+        findings_ref = _format_shared_findings_path(
+            shared_findings_path, use_host_paths=use_host_paths
+        )
+        scope_lines.append(
+            f"- Shared findings (read-only): `{findings_ref}` "
+            "(treat entries as hypotheses to test locally within your own "
+            "architecture family rather than cloning sibling designs)."
+        )
+    if verified_evidence_path is not None:
+        evidence_ref = _format_verified_evidence_path(
+            verified_evidence_path, use_host_paths=use_host_paths
+        )
+        scope_lines.append(f"- Verified evidence (read-only): `{evidence_ref}`.")
+
+    scope_block = "\n".join(scope_lines)
+    closing = _CONTINUOUS_CLOSING if ctx.session_mode == "continuous" else _EPISODIC_CLOSING
+    suffix = f"\n\n{closing}"
+    if base_prompt.endswith(suffix):
+        prefix = base_prompt[: -len(suffix)]
+        return f"{prefix}\n\n{scope_block}{suffix}"
+    return f"{base_prompt}\n\n{scope_block}"
+
+
+__all__ = [
+    "build_branch_prompt",
+    "build_coordinator_prompt",
+    "build_runtime_prompt",
+    "format_meter_line",
+]
