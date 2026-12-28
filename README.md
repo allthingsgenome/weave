@@ -18,6 +18,7 @@
   <a href="#web-dashboard">Web Dashboard</a> ·
   <a href="#cli-reference">CLI Reference</a> ·
   <a href="#extending-weave">Extending Weave</a> ·
+  <a href="#implemented-tasks">Implemented Tasks</a> ·
   <a href="#public-models-built-with-weave">Models Built with Weave</a>
 </p>
 
@@ -217,6 +218,17 @@ slurm = "my_pkg.slurm:SlurmConnector"       # implements weave.connectors.base.C
 [project.entry-points."weave.agents"]
 my_agent = "my_pkg.agent:MyAgentAdapter"    # implements weave.agents.base.AgentAdapter
 ```
+
+---
+
+## Implemented Tasks
+
+Weave ships with two domain-hardened `TaskSpec` packs targeting quantitative sequence-to-function genomics (with new domains pluggable via `weave.tasks` entry points):
+
+| Task | Target & Assays | Primary Hill-Climb Objective | Diagnostic Axes & Integrity Checks |
+| :--- | :--- | :--- | :--- |
+| **`seq2function`** | Scalar `(N,)` or multi-target `(N, T)` regulatory activity from variable-length DNA/RNA sequences (promoter/enhancer MPRAs, STARR-seq, variant effects) | `fragment_all.pearson_r` by default (configurable to Spearman, `R²`, RMSE/MAE, feature-aggregated `r`, or allelic delta metrics) | Strand-split (`fragment_sense`/`antisense`), locus-grouped `feature_all`, paired `alt − ref` `allelic_delta` + sign accuracy, reverse-complement consistency (`rc_consistency`), OLS calibration, censoring-safe `spearman_inf_safe`, sealed OOD replay (`heldout_test`, `ism`, `motif_grammar`, `synthetic`), and fail-closed exact/RC/locus/chrom/MinHash homology split audits |
+| **`seq2initiation`** | Base-resolution (1 bp), strand-specific (`+`/`−`) 1D transcription initiation profiles from DNA (`windowed` `.npz` or `native` / `multi_species` `.init.yaml` + FASTA/BED, e.g., csRNA-seq, PRO-cap, CAGE, GRO-cap) | `profile.geom_mean` for unbounded continuous/count profiles, or `epic.geom_mean` (`sqrt(PR-AUC × positives-only Spearman)` under 5-decimal quantization in `[0, 1]`) via `preset=epic` (with `epic.macro_geom_mean` for multi-species) | Active-region shape & count (`jsd`, `cosine`, `profile_pearson`, `log_count_*`, `poisson_nll`), multiscale `10/100/1000 bp` correlation, strand directionality, RC equivariance, case-preserved repeat soft-masking, `N`-gap suppression, quantization-gap checks, contig-level split audits, and `weave export-submission` |
 
 ---
 
