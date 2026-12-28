@@ -17,7 +17,8 @@
   <a href="#guides">Guides</a> ·
   <a href="#web-dashboard">Web Dashboard</a> ·
   <a href="#cli-reference">CLI Reference</a> ·
-  <a href="#extending-weave">Extending Weave</a>
+  <a href="#extending-weave">Extending Weave</a> ·
+  <a href="#public-models-built-with-weave">Models Built with Weave</a>
 </p>
 
 ---
@@ -50,9 +51,9 @@ Built on Microsoft's [FreeHand](https://github.com/microsoft/FreeHand) thesis, *
 
 Weave integrates five modular components connected via lazy Python entry points:
 
-- **Compute Connectors (`weave.connectors`)** — Uniform 7-verb protocol across `local`, `colab`, and `ssh` (`SshTarget.from_env()`) with warm GPU workers, detached remote supervision, chunked SHA-256 sync, periodic checkpoint mirroring with preemption recovery, native `colab usage` budget watchdogs, and write-ahead global lease accounting (`~/.weave/global_leases.db`).
+- **Compute Connectors (`weave.connectors`)** — Uniform 7-verb protocol across `local`, `colab`, and `ssh` (`SshTarget.from_env()`, defaulting to user-private `~/.weave_remote`) with warm GPU workers, single-container Colab batch GPU pool probing, detached remote supervision, chunked SHA-256 sync, periodic checkpoint mirroring with preemption recovery, native `colab usage` budget watchdogs, write-ahead global lease accounting (`~/.weave/global_leases.db`), and plugin hooks (`gpu_catalog`, Zone 2 `docs_path`) for custom backends.
 
-- **Agent Layer (`weave.agents`)** — Built-in FreeHand direct-API runtime (`freehand_api` for OpenAI, Anthropic, and Gemini) plus external CLI adapters (`agy`, `claude`, `codex`, `freehand`) supporting both single-branch research and Coordinator-directed **portfolio exploration** (`--branches >= 2`) with continuous/episodic orchestration and honest isolation-tier stamping.
+- **Agent Layer (`weave.agents`)** — Built-in FreeHand direct-API runtime (`freehand_api` for OpenAI, Anthropic, and Gemini) plus external CLI adapters (`agy`, `claude`, `codex`, `freehand`) supporting both single-branch research and Coordinator-directed **portfolio exploration** (`--branches >= 2`) with host-verified cross-branch evidence (`verified_evidence.md`), Zone 1 behavioral diversity metrics, continuous/episodic orchestration, and honest isolation-tier stamping.
 
 - **Tasks (`weave.tasks`)** — Pluggable `TaskSpec` contract (`seq2function`, `seq2initiation`) pairing host-side split audits, clustered paired bootstrap, Scaled Benchmark Score (`SBS`), hard `eval_limits` (`metric_floors`/`metric_ceilings`/latency/checkpoint size), and Ladder/Thresholdout feedback gating with concise `<4 KB` agent briefs.
 
@@ -67,14 +68,14 @@ Weave integrates five modular components connected via lazy Python entry points:
 Weave targets **Linux (`x86_64` / `pixi` `linux-64`)** with **Python `>=3.12,<3.13`** and **[Pixi](https://pixi.sh)**:
 
 - **Sandbox isolation (required):** [`bubblewrap`](https://github.com/containers/bubblewrap) (`bwrap`) with unprivileged user namespaces enabled, **or** [`Apptainer`](https://apptainer.org/) / Singularity with a `.sif` image (`--sandbox-sif` or `WEAVE_SANDBOX_SIF`; see [`containers/weave_sandbox_base.def`](containers/weave_sandbox_base.def)).
-- **Optional host tools:** `systemd-run` (per-run cgroup memory/CPU limits), `rsync` + `ssh` (for `ssh` backend via `WEAVE_SSH_HOST`, `WEAVE_SSH_USER`, `WEAVE_SSH_PORT`, `WEAVE_SSH_IDENTITY_FILE`, `WEAVE_SSH_REMOTE_ROOT`), and `colab` CLI or `WEAVE_COLAB_SIF` (for `colab` backend).
+- **Optional host tools:** `systemd-run` (per-run cgroup memory/CPU limits), `rsync` + `ssh` (for `ssh` backend via `WEAVE_SSH_HOST`, `WEAVE_SSH_USER`, `WEAVE_SSH_PORT`, `WEAVE_SSH_IDENTITY_FILE`, and `WEAVE_SSH_REMOTE_ROOT`, which defaults to user-private `~/.weave_remote`), and `colab` CLI or `WEAVE_COLAB_SIF` (for `colab` backend).
 - **LLM credentials (`freehand_api`):** Export `OPENAI_API_KEY`, `ANTHROPIC_API_KEY`, or `GEMINI_API_KEY` (`GOOGLE_API_KEY`) on the host; keys are resolved strictly in Zone 1 and relayed over UDS so secrets never enter Zone 2.
 
 ```bash
 git clone https://github.com/allthingsgenome/weave.git weave
 cd weave
 pixi install
-pixi run weave doctor   # verifies Python, live bwrap --unshare-all, apptainer, systemd-run, entry points, and /tmp isolation
+pixi run weave doctor   # verifies Python, sandbox backend (bwrap or Apptainer + WEAVE_SANDBOX_SIF), systemd-run, entry points, and /tmp isolation
 ```
 
 ---
@@ -173,7 +174,7 @@ Launch the local, token-authenticated `weave web` dashboard on `127.0.0.1` along
 pixi run weave web --lab-id mpra-promoter-v1 --port 8765
 ```
 
-Open the printed tokenized `http://127.0.0.1:8765/?token=...` URL in your browser to monitor live trajectories, multi-axis evaluation receipts, hash-chained ledger records, active leases, and egress audits.
+Open the printed tokenized `http://127.0.0.1:8765/?token=...` URL in your browser to monitor live single-branch or multi-branch portfolio trajectories, the Portfolio Efficiency Scorecard, multi-axis evaluation receipts, hash-chained ledger records, live steering and budget/eval top-ups, active leases, and egress audits.
 
 ---
 
@@ -216,6 +217,12 @@ slurm = "my_pkg.slurm:SlurmConnector"       # implements weave.connectors.base.C
 [project.entry-points."weave.agents"]
 my_agent = "my_pkg.agent:MyAgentAdapter"    # implements weave.agents.base.AgentAdapter
 ```
+
+---
+
+## Public Models Built with Weave
+
+- **[Helixa](https://github.com/allthingsgenome/helixa)** ([Hugging Face weights](https://huggingface.co/allthingsgenome/helixa-k562)) — Open-source PyTorch package, CLI, and `safetensors` model family for quantitative human promoter activity prediction, variant effect scoring, and nucleotide-resolution regulatory grammar discovery. Built using Weave's `seq2function` lab, its compact **517k-parameter** fragment-native hybrid CNN–Transformer (`HelixaNet`, 5-fold ensemble) outperforms the larger published 5-fold PARM baseline (742k params/fold) across all four GSE301246 K562 benchmarks — including held-out test fragment Pearson *r* (**0.872** vs. 0.836), saturated mutagenesis ISM (**0.418** vs. 0.399), motif insertion grammar (**0.421** vs. 0.166), and synthetic promoters (Spearman *ρ* **0.773** vs. 0.739).
 
 ---
 
