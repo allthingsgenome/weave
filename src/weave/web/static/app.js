@@ -42,6 +42,7 @@ const SSE_REFRESH_EVENTS = [
 const state = {
   activeLabId: null,
   csrfToken: null,
+  sessionExpired: false,
   status: "loading",
   live: null,
   summary: null,
@@ -140,6 +141,10 @@ async function submitSteer(payload) {
       data = null;
     }
     if (!res.ok) {
+      if (res.status === 401) {
+        markDaemonOfflineOnError(401);
+        syncViews();
+      }
       return {
         ok: false,
         status: res.status,
@@ -247,10 +252,23 @@ function closeLiveStream() {
   }
 }
 
+function stopPolling() {
+  if (pollTimer) {
+    window.clearInterval(pollTimer);
+    pollTimer = null;
+  }
+  if (refreshDebounce) {
+    window.clearTimeout(refreshDebounce);
+    refreshDebounce = null;
+  }
+}
+
 function markDaemonOfflineOnError(httpStatus) {
   if (httpStatus === 401) {
+    state.sessionExpired = true;
     state.csrfToken = null;
     closeLiveStream();
+    stopPolling();
   }
   if (state.live && state.live.active) {
     state.live = { ...state.live, active: false };
@@ -269,6 +287,7 @@ function markDaemonOfflineOnError(httpStatus) {
 window.addEventListener("hashchange", () => activateSection(sectionFromHash()));
 window.addEventListener("popstate", () => {
   activateSection(sectionFromHash());
+  if (state.sessionExpired) return;
   const nextLab = labParamFromUrl();
   if (nextLab && nextLab !== state.activeLabId) {
     switchToLab(nextLab);
@@ -278,7 +297,7 @@ window.addEventListener("popstate", () => {
 });
 window.addEventListener("pagehide", closeLiveStream);
 window.addEventListener("pageshow", (ev) => {
-  if (ev.persisted && state.activeLabId) {
+  if (ev.persisted && state.activeLabId && !state.sessionExpired) {
     connectLiveStream(state.activeLabId);
     scheduleRefresh();
   }
@@ -314,7 +333,7 @@ function switchToLab(labId) {
 }
 
 async function refreshActiveLab() {
-  if (!state.activeLabId) return;
+  if (!state.activeLabId || state.sessionExpired) return;
   const mySeq = ++fetchSeq;
   const encoded = encodeURIComponent(state.activeLabId);
   const [liveRes, summaryRes, ledgerRes, leasesRes, steeringRes] = await Promise.all([
@@ -356,6 +375,7 @@ async function refreshActiveLab() {
 }
 
 function scheduleRefresh() {
+  if (state.sessionExpired) return;
   if (refreshDebounce) window.clearTimeout(refreshDebounce);
   refreshDebounce = window.setTimeout(() => {
     refreshDebounce = null;
@@ -365,7 +385,7 @@ function scheduleRefresh() {
 
 function connectLiveStream(labId) {
   closeLiveStream();
-  if (!labId || typeof EventSource !== "function") return;
+  if (!labId || state.sessionExpired || typeof EventSource !== "function") return;
 
   const encoded = encodeURIComponent(labId);
   const es = new EventSource(`/api/labs/${encoded}/events`);
@@ -396,13 +416,21 @@ function connectLiveStream(labId) {
 }
 
 async function initTelemetry() {
+  if (state.sessionExpired) return;
   const requestedLab = labParamFromUrl();
   const [labsRes] = await Promise.all([apiGet("/api/labs"), ensureCsrfToken(false)]);
   if (!labsRes.ok) {
+    if (labsRes.status === 401) {
+      markDaemonOfflineOnError(401);
+      syncViews();
+      return;
+    }
     if (requestedLab) {
       state.activeLabId = requestedLab;
       await refreshActiveLab();
-      connectLiveStream(requestedLab);
+      if (!state.sessionExpired) {
+        connectLiveStream(requestedLab);
+      }
     } else {
       state.status = "error";
       syncViews();
@@ -413,8 +441,11 @@ async function initTelemetry() {
   const labs = labsRes.data && Array.isArray(labsRes.data.labs) ? labsRes.data.labs : [];
 
   let chosen = null;
-  if (requestedLab && labs.some((l) => l.lab_id === requestedLab)) {
-    chosen = requestedLab;
+  const matchedRequested = requestedLab
+    ? labs.find((l) => l.lab_id === requestedLab || l.dir_name === requestedLab)
+    : null;
+  if (matchedRequested) {
+    chosen = matchedRequested.lab_id;
   } else {
     const active = labs.find((l) => l.active);
     chosen = active ? active.lab_id : labs[0] ? labs[0].lab_id : requestedLab;
@@ -428,18 +459,24 @@ async function initTelemetry() {
 
   state.activeLabId = chosen;
   await refreshActiveLab();
+  if (state.sessionExpired) return;
+
   connectLiveStream(chosen);
 
   if (pollTimer) window.clearInterval(pollTimer);
   pollTimer = window.setInterval(() => {
-    if (document.visibilityState !== "hidden") {
+    if (document.visibilityState !== "hidden" && !state.sessionExpired) {
       refreshActiveLab();
     }
   }, 20000);
 }
 
 document.addEventListener("visibilitychange", () => {
-  if (document.visibilityState === "visible" && state.activeLabId) {
+  if (
+    document.visibilityState === "visible" &&
+    state.activeLabId &&
+    !state.sessionExpired
+  ) {
     scheduleRefresh();
   }
 });

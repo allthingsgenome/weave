@@ -57,11 +57,19 @@ Implement every attribute and method of `weave.tasks.base.TaskSpec`:
 ## 3. Critical Integration Gotchas
 
 1. **Ignore unrelated `task_config` keys:** `weave init` populates `bundle.task_config` with standard CLI column options (such as `seq_col`, `chrom_col`, `homology_threshold`). Parse `task_config` with `ConfigDict(extra="ignore")` or extract only your task's keys.
-2. **Use `pixi`, never `pip`:** Add any new runtime dependency (e.g. `anndata`) to `pixi.toml` and `pyproject.toml`, register the entry point in `pyproject.toml`:
+2. **Use `pixi`, never `pip`:** Add any new runtime dependency (e.g. `anndata`) to `pixi.toml` and `pyproject.toml`, register the entry point and bundle `brief.md` in `pyproject.toml`:
    ```toml
    [project.entry-points."weave.tasks"]
    <task_name> = "weave.tasks.<task_name>:TASK"
+
+   [tool.setuptools.package-data]
+   "weave.tasks.<task_name>" = ["brief.md"]
    ```
+   And add `brief.md` to `MANIFEST.in` so source distributions (`sdist`) also include it:
+   ```text
+   include src/weave/tasks/<task_name>/brief.md
+   ```
+   *(For external packages, use `"<pkg_name>" = ["brief.md"]` and `include src/<pkg_name>/brief.md`.)*
    Then refresh the environment with `pixi install` (which maintains the editable install via `[pypi-dependencies]`).
 3. **Write a crisp `<4 KB` `brief.md`:** State the exact `predict.py` CLI/schema contract, primary & secondary metrics, trivial floor semantics, and **domain-specific loopholes/gotchas** (e.g., batch/control leakage, degenerate constant outputs, target scaling, cluster ID hygiene).
 4. **Verify before running `weave init`:**

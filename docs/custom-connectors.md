@@ -174,7 +174,7 @@ gcp = "my_gcp_pkg.connector:GcpConnector"
 "my_gcp_pkg" = ["gcp.md"]
 ```
 
-After installing your package into the Weave environment (`pixi add --pypi -e /path/to/my_gcp_pkg` or `pip install -e .`), verify discovery and launch a campaign:
+After installing your package into the Weave environment (`pixi add --pypi my_gcp_pkg --path /path/to/my_gcp_pkg --editable` or `pip install -e .`), verify discovery and launch a campaign:
 
 ```bash
 # Confirm "gcp" appears in entry_points.connectors

@@ -2479,6 +2479,16 @@ def render_reap_report(console: Console, payload: Mapping[str, Any]) -> None:
     else:
         ids = payload.get("reaped_lease_ids") or []
         table.add_row("Reaped Leases", ", ".join(ids) if ids else "none")
+        skipped_err = payload.get("skipped_connector_error_lease_ids") or []
+        if skipped_err:
+            table.add_row(
+                "Skipped (Connector Error)",
+                ", ".join(str(x) for x in skipped_err),
+            )
+        conn_errors = payload.get("connector_errors") or {}
+        if isinstance(conn_errors, Mapping) and conn_errors:
+            err_txt = "; ".join(f"{k}: {v}" for k, v in sorted(conn_errors.items()))
+            table.add_row("Connector Errors", err_txt)
         table.add_row("Remaining Live Leases", str(payload.get("remaining_live_leases", 0)))
     console.print(table)
 

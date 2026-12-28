@@ -36,7 +36,7 @@ from weave.paths import (
     assert_contained_within,
     validate_branch_id,
 )
-from weave.sandbox import BwrapSandbox
+from weave.sandbox import ApptainerSandbox, BwrapSandbox
 from weave.types import (
     PORTFOLIO_PALETTE,
     BranchRecord,
@@ -56,6 +56,7 @@ from weave.types import (
     SteeringNoteRecord,
     TurnEvent,
     branch_color_hex,
+    compute_live_lease_accrual,
     has_limit_violation,
     index_decisions_by_eval,
 )
@@ -185,10 +186,18 @@ def resolve_lab_paths(labs_root: Path, lab_id: str) -> LabPaths:
         contained = assert_contained_within(candidate, labs_dir)
     except PathContainmentError as exc:
         raise InvalidLabIdError(str(exc)) from exc
-    if not _looks_like_lab_dir(contained):
-        raise LabNotFoundError(f"Lab {safe_id!r} not found under {labs_dir}")
-    persisted_wt = _ro_persisted_worktree_dir(contained)
-    return LabPaths(contained, weave_home=weave_home, worktree_dir=persisted_wt)
+    if _looks_like_lab_dir(contained):
+        persisted_wt = _ro_persisted_worktree_dir(contained)
+        return LabPaths(contained, weave_home=weave_home, worktree_dir=persisted_wt)
+
+    # Fall back to matching `policy.lab_id` across safe discovered lab directories under
+    # `labs_dir` when a lab directory's basename differs from `policy.lab_id`.
+    for discovered in discover_lab_paths(labs_root):
+        policy = _load_display_policy(discovered)
+        if policy is not None and policy.lab_id == safe_id:
+            return discovered
+
+    raise LabNotFoundError(f"Lab {safe_id!r} not found under {labs_dir}")
 
 
 def _select_best_receipt(
@@ -229,16 +238,27 @@ def _load_display_policy(paths: LabPaths) -> CampaignPolicy | None:
         return None
 
 
-def _open_ro_sqlite(db_path: Path) -> sqlite3.Connection | None:
+def _open_ro_sqlite(
+    db_path: Path,
+    *,
+    check_same_thread: bool = True,
+) -> sqlite3.Connection | None:
     """Open SQLite strictly read-only, falling back to `immutable=1` on read-only dirs."""
     if os.path.islink(db_path) or not db_path.is_file():
         return None
     resolved = db_path.resolve()
     ro_uri = f"{resolved.as_uri()}?mode=ro"
+    connect_kwargs: dict[str, Any] = {
+        "uri": True,
+        "timeout": 2.0,
+        "check_same_thread": check_same_thread,
+    }
+    if not check_same_thread:
+        connect_kwargs["isolation_level"] = None
     for attempt in range(3):
         conn: sqlite3.Connection | None = None
         try:
-            conn = sqlite3.connect(ro_uri, uri=True, timeout=2.0)
+            conn = sqlite3.connect(ro_uri, **connect_kwargs)
             conn.row_factory = sqlite3.Row
             with contextlib.suppress(sqlite3.OperationalError):
                 conn.execute("PRAGMA query_only = ON;")
@@ -258,7 +278,7 @@ def _open_ro_sqlite(db_path: Path) -> sqlite3.Connection | None:
             imm_uri = f"{resolved.as_uri()}?mode=ro&immutable=1"
             imm_conn: sqlite3.Connection | None = None
             try:
-                imm_conn = sqlite3.connect(imm_uri, uri=True, timeout=2.0)
+                imm_conn = sqlite3.connect(imm_uri, **connect_kwargs)
                 imm_conn.row_factory = sqlite3.Row
                 with contextlib.suppress(sqlite3.OperationalError):
                     imm_conn.execute("PRAGMA query_only = ON;")
@@ -302,12 +322,26 @@ def _ro_get_meta(conn: sqlite3.Connection, tables: set[str], key: str) -> Any:
     return None
 
 
-def _ro_list_evals(conn: sqlite3.Connection, tables: set[str]) -> list[EvalReceipt]:
+def _ro_list_evals(
+    conn: sqlite3.Connection,
+    tables: set[str],
+    *,
+    after_eval_id: int | None = None,
+) -> list[EvalReceipt]:
     if "evals" not in tables:
         return []
     evals: list[EvalReceipt] = []
     with contextlib.suppress(sqlite3.Error):
-        for r in conn.execute("SELECT receipt_json FROM evals ORDER BY eval_id ASC").fetchall():
+        if after_eval_id is not None:
+            rows = conn.execute(
+                "SELECT receipt_json FROM evals WHERE eval_id > ? ORDER BY eval_id ASC",
+                (int(after_eval_id),),
+            ).fetchall()
+        else:
+            rows = conn.execute(
+                "SELECT receipt_json FROM evals ORDER BY eval_id ASC"
+            ).fetchall()
+        for r in rows:
             with contextlib.suppress(Exception):
                 evals.append(EvalReceipt.model_validate_json(str(r["receipt_json"])))
     return evals
@@ -361,14 +395,26 @@ def _ro_unleased_eval_cost(conn: sqlite3.Connection, tables: set[str]) -> float:
     return 0.0
 
 
-def _ro_list_decisions(conn: sqlite3.Connection, tables: set[str]) -> list[DecisionRecord]:
+def _ro_list_decisions(
+    conn: sqlite3.Connection,
+    tables: set[str],
+    *,
+    after_decision_id: int | None = None,
+) -> list[DecisionRecord]:
     if "decisions" not in tables:
         return []
     decisions: list[DecisionRecord] = []
     with contextlib.suppress(sqlite3.Error):
-        for r in conn.execute(
-            "SELECT record_json FROM decisions ORDER BY decision_id ASC"
-        ).fetchall():
+        if after_decision_id is not None:
+            rows = conn.execute(
+                "SELECT record_json FROM decisions WHERE decision_id > ? ORDER BY decision_id ASC",
+                (int(after_decision_id),),
+            ).fetchall()
+        else:
+            rows = conn.execute(
+                "SELECT record_json FROM decisions ORDER BY decision_id ASC"
+            ).fetchall()
+        for r in rows:
             with contextlib.suppress(Exception):
                 decisions.append(DecisionRecord.model_validate_json(str(r["record_json"])))
     return decisions
@@ -441,19 +487,36 @@ def _ro_list_mirrors(conn: sqlite3.Connection, tables: set[str]) -> list[Checkpo
     return mirrors
 
 
-def _ro_list_egress(conn: sqlite3.Connection, tables: set[str]) -> list[EgressAuditRecord]:
+def _ro_list_egress(
+    conn: sqlite3.Connection,
+    tables: set[str],
+    *,
+    after_audit_id: int | None = None,
+) -> list[EgressAuditRecord]:
     if "egress_audit" not in tables:
         return []
     records: list[EgressAuditRecord] = []
     with contextlib.suppress(sqlite3.Error):
-        rows = conn.execute(
-            """
-            SELECT audit_id, timestamp, domain, port, method, allowed,
-                   reason, profile, resolved_ip, bytes_sent, bytes_recv
-            FROM egress_audit
-            ORDER BY audit_id ASC
-            """
-        ).fetchall()
+        if after_audit_id is not None:
+            rows = conn.execute(
+                """
+                SELECT audit_id, timestamp, domain, port, method, allowed,
+                       reason, profile, resolved_ip, bytes_sent, bytes_recv
+                FROM egress_audit
+                WHERE audit_id > ?
+                ORDER BY audit_id ASC
+                """,
+                (int(after_audit_id),),
+            ).fetchall()
+        else:
+            rows = conn.execute(
+                """
+                SELECT audit_id, timestamp, domain, port, method, allowed,
+                       reason, profile, resolved_ip, bytes_sent, bytes_recv
+                FROM egress_audit
+                ORDER BY audit_id ASC
+                """
+            ).fetchall()
         for r in rows:
             with contextlib.suppress(Exception):
                 ts = _parse_iso_utc(str(r["timestamp"])) or datetime.now(UTC)
@@ -1040,19 +1103,37 @@ def _ro_list_diversity_pairs(conn: sqlite3.Connection, tables: set[str]) -> list
     return pairs
 
 
-def _ro_list_steering_notes(conn: sqlite3.Connection, tables: set[str]) -> list[dict[str, Any]]:
+def _ro_list_steering_notes(
+    conn: sqlite3.Connection,
+    tables: set[str],
+    *,
+    after_note_id: int | None = None,
+) -> list[dict[str, Any]]:
     if "steering_notes" not in tables:
         return []
     notes: list[dict[str, Any]] = []
     with contextlib.suppress(sqlite3.Error):
-        for r in conn.execute(
-            """
-            SELECT note_id, lab_id, ledger_seq, author, target_branch,
-                   message, injected_round, injected_at, created_at
-            FROM steering_notes
-            ORDER BY note_id ASC
-            """
-        ).fetchall():
+        if after_note_id is not None:
+            rows = conn.execute(
+                """
+                SELECT note_id, lab_id, ledger_seq, author, target_branch,
+                       message, injected_round, injected_at, created_at
+                FROM steering_notes
+                WHERE note_id > ?
+                ORDER BY note_id ASC
+                """,
+                (int(after_note_id),),
+            ).fetchall()
+        else:
+            rows = conn.execute(
+                """
+                SELECT note_id, lab_id, ledger_seq, author, target_branch,
+                       message, injected_round, injected_at, created_at
+                FROM steering_notes
+                ORDER BY note_id ASC
+                """
+            ).fetchall()
+        for r in rows:
             with contextlib.suppress(Exception):
                 rec = SteeringNoteRecord(
                     note_id=int(r["note_id"]),
@@ -1238,7 +1319,6 @@ def _load_lab_db_snapshot(
         evals = _ro_list_evals(conn, tables)
         decisions = _ro_list_decisions(conn, tables)
         mirrors = _ro_list_mirrors(conn, tables)
-        egress = _ro_list_egress(conn, tables)
         turns = _ro_list_turns(conn, tables)
         branches = _sort_branches(_ro_list_branches(conn, tables))
         rounds = _ro_list_rounds(conn, tables)
@@ -1267,7 +1347,7 @@ def _load_lab_db_snapshot(
             "evals": evals,
             "decisions": decisions,
             "mirrors": mirrors,
-            "egress": egress,
+            "egress": [],
             "turns": turns,
             "branches": branches,
             "rounds": rounds,
@@ -1282,6 +1362,27 @@ def _load_lab_db_snapshot(
         conn.close()
 
 
+def _load_lab_leases_from_conn(
+    gconn: sqlite3.Connection,
+    lab_id: str,
+) -> tuple[list[LeaseRecord], list[LeaseRecord], float]:
+    tables = _ro_table_names(gconn)
+    if "leases" not in tables:
+        return [], [], 0.0
+    all_leases: list[LeaseRecord] = []
+    with contextlib.suppress(sqlite3.Error):
+        for r in gconn.execute(
+            "SELECT record_json FROM leases WHERE lab_id = ? "
+            "ORDER BY created_at ASC, lease_id ASC",
+            (lab_id,),
+        ).fetchall():
+            with contextlib.suppress(Exception):
+                all_leases.append(LeaseRecord.model_validate_json(str(r["record_json"])))
+    live_leases = [ls for ls in all_leases if ls.state in _LIVE_LEASE_STATES]
+    lease_cost = sum(_finite_float(ls.estimated_cost) or 0.0 for ls in all_leases)
+    return all_leases, live_leases, float(lease_cost)
+
+
 def _load_lab_leases(
     paths: LabPaths,
     lab_id: str,
@@ -1290,21 +1391,7 @@ def _load_lab_leases(
     if gconn is None:
         return [], [], 0.0
     try:
-        tables = _ro_table_names(gconn)
-        if "leases" not in tables:
-            return [], [], 0.0
-        all_leases: list[LeaseRecord] = []
-        with contextlib.suppress(sqlite3.Error):
-            for r in gconn.execute(
-                "SELECT record_json FROM leases WHERE lab_id = ? "
-                "ORDER BY created_at ASC, lease_id ASC",
-                (lab_id,),
-            ).fetchall():
-                with contextlib.suppress(Exception):
-                    all_leases.append(LeaseRecord.model_validate_json(str(r["record_json"])))
-        live_leases = [ls for ls in all_leases if ls.state in _LIVE_LEASE_STATES]
-        lease_cost = sum(_finite_float(ls.estimated_cost) or 0.0 for ls in all_leases)
-        return all_leases, live_leases, float(lease_cost)
+        return _load_lab_leases_from_conn(gconn, lab_id)
     finally:
         gconn.close()
 
@@ -1365,6 +1452,34 @@ def _is_valid_control_sock(sock_path: Path) -> bool:
     return stat.S_ISSOCK(st.st_mode)
 
 
+def _read_control_token(control_sock: Path) -> str | None:
+    """Safely read optional `control.token` beside `control.sock` via `O_NOFOLLOW | O_NONBLOCK`."""
+    token_path = control_sock.parent / "control.token"
+    try:
+        fd = os.open(
+            token_path,
+            os.O_RDONLY | os.O_NOFOLLOW | getattr(os, "O_NONBLOCK", 0),
+        )
+    except OSError:
+        return None
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            return None
+        with os.fdopen(fd, "rb", closefd=False) as fh:
+            raw = fh.read(4096)
+    except OSError:
+        return None
+    finally:
+        with contextlib.suppress(OSError):
+            os.close(fd)
+    try:
+        tok = raw.decode("utf-8").strip()
+    except UnicodeDecodeError:
+        return None
+    return tok if tok else None
+
+
 async def send_control_command(
     control_sock: Path,
     command: str,
@@ -1375,10 +1490,14 @@ async def send_control_command(
     """Send one JSON command over `control.sock` asynchronously and return parsed dict or None."""
     if not _is_valid_control_sock(control_sock):
         return None
+    payload: dict[str, Any] = {"command": command, "params": params or {}}
+    tok = _read_control_token(control_sock)
+    if tok is not None:
+        payload["token"] = tok
     try:
         req = (
             json.dumps(
-                {"command": command, "params": params or {}},
+                payload,
                 ensure_ascii=False,
                 allow_nan=False,
             )
@@ -1605,6 +1724,7 @@ def _collect_lab_overview_sync(paths: LabPaths) -> dict[str, Any]:
 
     return {
         "lab_id": lab_id,
+        "dir_name": paths.lab_home.name,
         "task": policy.task_name if policy is not None else "unknown",
         "task_name": policy.task_name if policy is not None else "unknown",
         "target_kind": dataset["target_kind"] if isinstance(dataset, Mapping) else None,
@@ -1993,16 +2113,22 @@ def _parse_iso_utc(raw: str | None) -> datetime | None:
         return None
 
 
+_ACCRUING_LIVE_LEASE_STATES = frozenset(
+    {
+        LeaseState.ACTIVE,
+        LeaseState.IDLE,
+        LeaseState.TERMINATING,
+    }
+)
+
+
 def _lease_live_estimated_cost(lease: LeaseRecord, now: datetime) -> float:
     est = _finite_float(lease.estimated_cost) or 0.0
     burn = _finite_float(lease.burn_rate_per_hr) or 0.0
-    if lease.state == LeaseState.ACTIVE and burn > 0.0:
+    if lease.state in _ACCRUING_LIVE_LEASE_STATES and burn > 0.0:
         ref_now = _normalize_utc(now)
-        created_utc = _normalize_utc(lease.created_at)
-        hard_ttl_s = max(0.0, float(lease.hard_ttl_s))
-        elapsed_s = min(max(0.0, (ref_now - created_utc).total_seconds()), hard_ttl_s)
-        accrued = (elapsed_s / 3600.0) * burn
-        return max(est, accrued)
+        accrued_delta = compute_live_lease_accrual([lease], now_utc=ref_now)
+        return est + accrued_delta
     return est
 
 
@@ -2011,19 +2137,16 @@ def _compute_live_lease_accrual(
     now: datetime,
 ) -> tuple[float, float]:
     ref_now = _normalize_utc(now)
-    active_accrued_delta = 0.0
-    active_burn_rate_per_hr = 0.0
-    for lease in leases:
-        burn = _finite_float(lease.burn_rate_per_hr) or 0.0
-        if lease.state == LeaseState.ACTIVE and burn > 0.0:
-            created_utc = _normalize_utc(lease.created_at)
-            hard_ttl_s = max(0.0, float(lease.hard_ttl_s))
-            elapsed_s = min(max(0.0, (ref_now - created_utc).total_seconds()), hard_ttl_s)
-            accrued = (elapsed_s / 3600.0) * burn
-            est = _finite_float(lease.estimated_cost) or 0.0
-            effective_cost = max(est, accrued)
-            active_accrued_delta += max(0.0, effective_cost - est)
-            active_burn_rate_per_hr += burn
+    accruing = [
+        lease
+        for lease in leases
+        if lease.state in _ACCRUING_LIVE_LEASE_STATES
+        and (_finite_float(lease.burn_rate_per_hr) or 0.0) > 0.0
+    ]
+    active_accrued_delta = compute_live_lease_accrual(accruing, now_utc=ref_now)
+    active_burn_rate_per_hr = sum(
+        _finite_float(lease.burn_rate_per_hr) or 0.0 for lease in accruing
+    )
     return active_accrued_delta, active_burn_rate_per_hr
 
 
@@ -2231,6 +2354,37 @@ async def get_lab_egress(labs_root: Path, lab_id: str) -> dict[str, Any]:
     return await asyncio.to_thread(_get_lab_egress_sync, paths)
 
 
+def _select_reap_local_sandbox() -> tuple[Any | None, str | None]:
+    """Select BwrapSandbox or ApptainerSandbox (via WEAVE_SANDBOX_SIF) for local reap."""
+    bwrap_err: str | None = None
+    try:
+        bwrap = BwrapSandbox()
+        if bwrap.is_available():
+            return bwrap, None
+    except Exception as exc:
+        bwrap_err = str(exc)
+
+    env_sif = os.environ.get("WEAVE_SANDBOX_SIF", "").strip()
+    if env_sif:
+        try:
+            sif_path = Path(env_sif).expanduser()
+            apptainer = ApptainerSandbox(sif_path=sif_path)
+            if apptainer.is_available():
+                return apptainer, None
+            apptainer_err = f"ApptainerSandbox unavailable for WEAVE_SANDBOX_SIF={sif_path}"
+        except Exception as exc:
+            apptainer_err = f"ApptainerSandbox init failed for {env_sif!r}: {exc}"
+    else:
+        apptainer_err = "WEAVE_SANDBOX_SIF is not set"
+
+    detail = (
+        f"BwrapSandbox unavailable ({bwrap_err}); {apptainer_err}"
+        if bwrap_err
+        else f"BwrapSandbox unavailable; {apptainer_err}"
+    )
+    return None, detail
+
+
 def _reap_offline_lab_leases_sync(paths: LabPaths) -> dict[str, Any]:
     policy = _load_display_policy(paths)
     lab_id = policy.lab_id if policy is not None else paths.lab_home.name
@@ -2241,6 +2395,8 @@ def _reap_offline_lab_leases_sync(paths: LabPaths) -> dict[str, Any]:
             "command": "reap",
             "mode": "global_leases_fallback",
             "reaped": [],
+            "skipped_connector_error": [],
+            "connector_errors": {},
             "remaining_live_leases": 0,
         }
 
@@ -2254,23 +2410,34 @@ def _reap_offline_lab_leases_sync(paths: LabPaths) -> dict[str, Any]:
                 "command": "reap",
                 "mode": "global_leases_fallback",
                 "reaped": [],
+                "skipped_connector_error": [],
+                "connector_errors": {},
                 "remaining_live_leases": 0,
             }
 
         connectors: dict[str, ComputeConnector] = {}
+        connector_errors: dict[str, str] = {}
         for backend in sorted({lease.backend for lease in live_leases}):
             if backend == "local":
-                sandbox = BwrapSandbox() if BwrapSandbox().is_available() else None
-                if sandbox is not None:
-                    with contextlib.suppress(Exception):
-                        connectors["local"] = get_connector(
-                            "local",
-                            sandbox,
-                            state_root=paths.global_leases_db.parent / "reap_scratch",
-                        )
+                sandbox, sandbox_err = _select_reap_local_sandbox()
+                if sandbox is None:
+                    connector_errors["local"] = (
+                        sandbox_err or "No local sandbox backend available"
+                    )
+                    continue
+                try:
+                    connectors["local"] = get_connector(
+                        "local",
+                        sandbox,
+                        state_root=paths.global_leases_db.parent / "reap_scratch",
+                    )
+                except Exception as exc:
+                    connector_errors["local"] = str(exc)
                 continue
-            with contextlib.suppress(Exception):
+            try:
                 connectors[backend] = get_connector(backend)
+            except Exception as exc:
+                connector_errors[backend] = str(exc)
 
         mgr = LeaseManager(
             gdb,
@@ -2284,16 +2451,26 @@ def _reap_offline_lab_leases_sync(paths: LabPaths) -> dict[str, Any]:
             auto_start_reaper=False,
         )
         reaped: list[str] = []
+        skipped_connector_error: list[str] = []
         for lease in live_leases:
+            if lease.backend not in connectors:
+                connector_errors.setdefault(
+                    lease.backend,
+                    f"Backend connector {lease.backend!r} unavailable",
+                )
+                skipped_connector_error.append(lease.lease_id)
+                continue
             if mgr.terminate_lease(lease.lease_id, final_state=LeaseState.TERMINATED):
                 reaped.append(lease.lease_id)
         remaining = len(gdb.list_live_leases(lab_id=lab_id))
         return {
-            "ok": True,
+            "ok": len(skipped_connector_error) == 0,
             "lab_id": lab_id,
             "command": "reap",
             "mode": "global_leases_fallback",
             "reaped": reaped,
+            "skipped_connector_error": skipped_connector_error,
+            "connector_errors": connector_errors,
             "remaining_live_leases": remaining,
         }
     finally:
@@ -2331,7 +2508,8 @@ async def stop_lab(labs_root: Path, lab_id: str) -> dict[str, Any]:
 async def reap_lab(labs_root: Path, lab_id: str) -> dict[str, Any]:
     """Send `reap` over `control.sock` when live, else reap orphaned leases via `GlobalLeaseDB`."""
     paths = await asyncio.to_thread(resolve_lab_paths, labs_root, lab_id)
-    resolved_id = paths.lab_home.name
+    policy = await asyncio.to_thread(_load_display_policy, paths)
+    resolved_id = policy.lab_id if policy is not None else paths.lab_home.name
     resp = await send_control_command(
         paths.run_dir / "control.sock",
         "reap",
@@ -2568,7 +2746,81 @@ def _scan_capacity_wait_signature(paths: LabPaths) -> tuple[int, int] | None:
     return (int(st.st_mtime_ns), int(st.st_size))
 
 
-def _init_poll_cursor_sync(paths: LabPaths, lab_id: str) -> dict[str, Any]:
+class _RoDbVersionWatcher:
+    """Reusable read-only SQLite connection gating idle polls via `PRAGMA data_version`."""
+
+    def __init__(self, db_path: Path) -> None:
+        self._db_path = db_path
+        self._conn: sqlite3.Connection | None = None
+        self._inode: tuple[int, int] | None = None
+        self._last_data_version: int | None = None
+
+    def _current_inode(self) -> tuple[int, int] | None:
+        try:
+            st = os.lstat(self._db_path)
+        except OSError:
+            return None
+        if not stat.S_ISREG(st.st_mode):
+            return None
+        return (int(st.st_dev), int(st.st_ino))
+
+    @staticmethod
+    def _read_data_version(conn: sqlite3.Connection) -> int | None:
+        try:
+            row = conn.execute("PRAGMA data_version").fetchone()
+            return int(row[0]) if row is not None else None
+        except sqlite3.Error:
+            return None
+
+    def acquire_if_changed(self) -> tuple[sqlite3.Connection | None, bool]:
+        """Return `(conn, changed)`. If `changed` is False, DB has no new external writes."""
+        inode = self._current_inode()
+        if inode is None:
+            self.close()
+            return None, False
+        if self._conn is None or self._inode != inode:
+            self.close()
+            conn = _open_ro_sqlite(self._db_path, check_same_thread=False)
+            if conn is None:
+                return None, False
+            self._conn = conn
+            self._inode = inode
+            self._last_data_version = self._read_data_version(conn)
+            return conn, True
+        dv = self._read_data_version(self._conn)
+        if dv is None:
+            self.close()
+            return None, True
+        if self._last_data_version is not None and dv == self._last_data_version:
+            return self._conn, False
+        self._last_data_version = dv
+        return self._conn, True
+
+    def close(self) -> None:
+        if self._conn is not None:
+            with contextlib.suppress(Exception):
+                self._conn.close()
+            self._conn = None
+        self._inode = None
+        self._last_data_version = None
+
+
+def _ro_max_pk(conn: sqlite3.Connection, tables: set[str], table: str, pk_col: str) -> int:
+    if table not in tables:
+        return 0
+    with contextlib.suppress(sqlite3.Error):
+        row = conn.execute(f"SELECT COALESCE(MAX({pk_col}), 0) FROM {table}").fetchone()
+        return int(row[0]) if row is not None else 0
+    return 0
+
+
+def _init_poll_cursor_sync(
+    paths: LabPaths,
+    lab_id: str,
+    *,
+    db_watcher: _RoDbVersionWatcher | None = None,
+    lease_watcher: _RoDbVersionWatcher | None = None,
+) -> dict[str, Any]:
     cursor: dict[str, Any] = {
         "eval_id": 0,
         "decision_id": 0,
@@ -2583,29 +2835,24 @@ def _init_poll_cursor_sync(paths: LabPaths, lab_id: str) -> dict[str, Any]:
         "live_jobs": _scan_live_jobs_signatures(paths),
         "capacity_wait": _scan_capacity_wait_signature(paths),
     }
-    conn = _open_ro_sqlite(paths.db_path)
+    owned_conn: sqlite3.Connection | None = None
+    if db_watcher is not None:
+        db_watcher.close()
+        conn, _ = db_watcher.acquire_if_changed()
+    else:
+        owned_conn = _open_ro_sqlite(paths.db_path)
+        conn = owned_conn
     if conn is not None:
         try:
             tables = _ro_table_names(conn)
-            evals = _ro_list_evals(conn, tables)
-            decisions = _ro_list_decisions(conn, tables)
-            egress = _ro_list_egress(conn, tables)
+            cursor["eval_id"] = _ro_max_pk(conn, tables, "evals", "eval_id")
+            cursor["decision_id"] = _ro_max_pk(conn, tables, "decisions", "decision_id")
+            cursor["turn_id"] = _ro_max_pk(conn, tables, "turns", "id")
+            cursor["egress_id"] = _ro_max_pk(conn, tables, "egress_audit", "audit_id")
+            cursor["steering_note_id"] = _ro_max_pk(conn, tables, "steering_notes", "note_id")
             mirrors = _ro_list_mirrors(conn, tables)
             branches = _ro_list_branches(conn, tables)
             rounds = _ro_list_rounds(conn, tables)
-            if "turns" in tables:
-                with contextlib.suppress(sqlite3.Error):
-                    row = conn.execute("SELECT COALESCE(MAX(id), 0) FROM turns").fetchone()
-                    cursor["turn_id"] = int(row[0]) if row is not None else 0
-            if "steering_notes" in tables:
-                with contextlib.suppress(sqlite3.Error):
-                    row = conn.execute(
-                        "SELECT COALESCE(MAX(note_id), 0) FROM steering_notes"
-                    ).fetchone()
-                    cursor["steering_note_id"] = int(row[0]) if row is not None else 0
-            cursor["eval_id"] = max((e.eval_id for e in evals), default=0)
-            cursor["decision_id"] = max((d.decision_id or 0 for d in decisions), default=0)
-            cursor["egress_id"] = max((r.audit_id or 0 for r in egress), default=0)
             cursor["mirrors"] = {
                 (m.mirror_id, m.synced_at.isoformat(), m.verified) for m in mirrors
             }
@@ -2620,9 +2867,15 @@ def _init_poll_cursor_sync(paths: LabPaths, lab_id: str) -> dict[str, Any]:
                 if allocs and all(a.status in {"completed", "pruned", "failed"} for a in allocs)
             }
         finally:
-            conn.close()
+            if owned_conn is not None:
+                owned_conn.close()
 
-    leases, _live, _cost = _load_lab_leases(paths, lab_id)
+    if lease_watcher is not None:
+        lease_watcher.close()
+        gconn, _ = lease_watcher.acquire_if_changed()
+        leases = _load_lab_leases_from_conn(gconn, lab_id)[0] if gconn is not None else []
+    else:
+        leases, _live, _cost = _load_lab_leases(paths, lab_id)
     cursor["leases"] = {
         ls.lease_id: (ls.state.value, ls.estimated_cost, ls.last_activity_at.isoformat())
         for ls in leases
@@ -2634,13 +2887,22 @@ def _poll_sqlite_changes_sync(
     paths: LabPaths,
     lab_id: str,
     cursor: dict[str, Any],
+    *,
+    db_watcher: _RoDbVersionWatcher | None = None,
+    lease_watcher: _RoDbVersionWatcher | None = None,
 ) -> list[tuple[str, dict[str, Any]]]:
     events: list[tuple[str, dict[str, Any]]] = []
-    conn = _open_ro_sqlite(paths.db_path)
-    if conn is not None:
+    owned_conn: sqlite3.Connection | None = None
+    db_changed = True
+    if db_watcher is not None:
+        conn, db_changed = db_watcher.acquire_if_changed()
+    else:
+        owned_conn = _open_ro_sqlite(paths.db_path)
+        conn = owned_conn
+    if conn is not None and db_changed:
         try:
             tables = _ro_table_names(conn)
-            for ev in _ro_list_evals(conn, tables):
+            for ev in _ro_list_evals(conn, tables, after_eval_id=int(cursor["eval_id"])):
                 if ev.eval_id > cursor["eval_id"]:
                     cursor["eval_id"] = ev.eval_id
                     events.append(
@@ -2659,7 +2921,9 @@ def _poll_sqlite_changes_sync(
                         )
                     )
 
-            for dec in _ro_list_decisions(conn, tables):
+            for dec in _ro_list_decisions(
+                conn, tables, after_decision_id=int(cursor["decision_id"])
+            ):
                 dec_id = dec.decision_id or 0
                 if dec_id > cursor["decision_id"]:
                     cursor["decision_id"] = dec_id
@@ -2712,7 +2976,9 @@ def _poll_sqlite_changes_sync(
                     )
                 )
 
-            for rec in _ro_list_egress(conn, tables):
+            for rec in _ro_list_egress(
+                conn, tables, after_audit_id=int(cursor["egress_id"])
+            ):
                 aid = rec.audit_id or 0
                 if aid > cursor["egress_id"]:
                     cursor["egress_id"] = aid
@@ -2824,7 +3090,9 @@ def _poll_sqlite_changes_sync(
                             )
                         )
 
-            for note in _ro_list_steering_notes(conn, tables):
+            for note in _ro_list_steering_notes(
+                conn, tables, after_note_id=int(cursor.get("steering_note_id", 0))
+            ):
                 nid = int(note["note_id"] or 0)
                 if nid > int(cursor.get("steering_note_id", 0)):
                     cursor["steering_note_id"] = nid
@@ -2842,25 +3110,34 @@ def _poll_sqlite_changes_sync(
                         )
                     )
         finally:
-            conn.close()
+            if owned_conn is not None:
+                owned_conn.close()
 
-    all_leases, _live_leases, _lease_cost = _load_lab_leases(paths, lab_id)
-    for ls in all_leases:
-        sig = (ls.state.value, ls.estimated_cost, ls.last_activity_at.isoformat())
-        if cursor["leases"].get(ls.lease_id) != sig:
-            cursor["leases"][ls.lease_id] = sig
-            events.append(
-                (
-                    "lease",
-                    {
-                        "event_type": "lease",
-                        "lab_id": lab_id,
-                        "message": f"Lease {ls.lease_id} -> {ls.state.value}",
-                        "data": ls.model_dump(mode="json"),
-                        "timestamp": ls.last_activity_at.isoformat(),
-                    },
+    leases_changed = True
+    all_leases: list[LeaseRecord] = []
+    if lease_watcher is not None:
+        gconn, leases_changed = lease_watcher.acquire_if_changed()
+        if gconn is not None and leases_changed:
+            all_leases = _load_lab_leases_from_conn(gconn, lab_id)[0]
+    else:
+        all_leases, _live_leases, _lease_cost = _load_lab_leases(paths, lab_id)
+    if leases_changed:
+        for ls in all_leases:
+            sig = (ls.state.value, ls.estimated_cost, ls.last_activity_at.isoformat())
+            if cursor["leases"].get(ls.lease_id) != sig:
+                cursor["leases"][ls.lease_id] = sig
+                events.append(
+                    (
+                        "lease",
+                        {
+                            "event_type": "lease",
+                            "lab_id": lab_id,
+                            "message": f"Lease {ls.lease_id} -> {ls.state.value}",
+                            "data": ls.model_dump(mode="json"),
+                            "timestamp": ls.last_activity_at.isoformat(),
+                        },
+                    )
                 )
-            )
 
     live_sigs = _scan_live_jobs_signatures(paths)
     prev_live_sigs = cursor.get("live_jobs")
@@ -2921,6 +3198,11 @@ async def _open_control_subscription(
 ) -> tuple[asyncio.StreamReader, asyncio.StreamWriter] | None:
     if not _is_valid_control_sock(control_sock):
         return None
+    sub_payload: dict[str, Any] = {"action": "subscribe"}
+    tok = _read_control_token(control_sock)
+    if tok is not None:
+        sub_payload["token"] = tok
+    sub_line = (json.dumps(sub_payload, separators=(",", ":")) + "\n").encode("utf-8")
     writer: asyncio.StreamWriter | None = None
     try:
         async with asyncio.timeout(_CONTROL_CONNECT_TIMEOUT_S):
@@ -2928,7 +3210,7 @@ async def _open_control_subscription(
                 str(control_sock),
                 limit=_CONTROL_STREAM_LIMIT,
             )
-            writer.write(b'{"action":"subscribe"}\n')
+            writer.write(sub_line)
             await writer.drain()
             raw_ack = await reader.readline()
             if not raw_ack:
@@ -2949,18 +3231,27 @@ async def stream_lab_events(
     is_disconnected: Any,
     stop_signal: Any,
     asyncio_stop: asyncio.Event | None = None,
-    poll_interval_s: float = 0.25,
+    poll_interval_s: float = 1.0,
     keepalive_interval_s: float = 15.0,
 ) -> AsyncGenerator[str, None]:
     """Stream SSE events from `control.sock` when live, falling back to SQLite polling."""
-    lab_id = paths.lab_home.name
+    policy = await asyncio.to_thread(_load_display_policy, paths)
+    lab_id = policy.lab_id if policy is not None else paths.lab_home.name
     control_sock = paths.run_dir / "control.sock"
+    db_watcher = _RoDbVersionWatcher(paths.db_path)
+    lease_watcher = _RoDbVersionWatcher(paths.global_leases_db)
 
     def _should_stop() -> bool:
         return bool(stop_signal.is_set()) or (asyncio_stop is not None and asyncio_stop.is_set())
 
     sub = await _open_control_subscription(control_sock)
-    cursor = await asyncio.to_thread(_init_poll_cursor_sync, paths, lab_id)
+    cursor = await asyncio.to_thread(
+        _init_poll_cursor_sync,
+        paths,
+        lab_id,
+        db_watcher=db_watcher,
+        lease_watcher=lease_watcher,
+    )
     try:
         if sub is not None:
             yield ": connected\n\n"
@@ -3011,7 +3302,13 @@ async def stream_lab_events(
                             if active_writer is not None:
                                 await _close_stream_writer(active_writer)
                                 active_writer = None
-                            cursor = await asyncio.to_thread(_init_poll_cursor_sync, paths, lab_id)
+                            cursor = await asyncio.to_thread(
+                                _init_poll_cursor_sync,
+                                paths,
+                                lab_id,
+                                db_watcher=db_watcher,
+                                lease_watcher=lease_watcher,
+                            )
                             yield _format_sse_event(
                                 "status",
                                 {
@@ -3045,7 +3342,14 @@ async def stream_lab_events(
                 last_emit = asyncio.get_running_loop().time()
                 continue
 
-            new_events = await asyncio.to_thread(_poll_sqlite_changes_sync, paths, lab_id, cursor)
+            new_events = await asyncio.to_thread(
+                _poll_sqlite_changes_sync,
+                paths,
+                lab_id,
+                cursor,
+                db_watcher=db_watcher,
+                lease_watcher=lease_watcher,
+            )
             if new_events:
                 for ev_type, payload in new_events:
                     yield _format_sse_event(ev_type, payload)
@@ -3062,6 +3366,8 @@ async def stream_lab_events(
             else:
                 await asyncio.sleep(poll_interval_s)
     finally:
+        db_watcher.close()
+        lease_watcher.close()
         if sub is not None:
             _reader, pending_writer = sub
             await _close_stream_writer(pending_writer)

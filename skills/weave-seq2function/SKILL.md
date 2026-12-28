@@ -31,7 +31,7 @@ python predict.py --input <unlabeled.parquet> --checkpoint <dir> --output <preds
 
 ## Evaluation Axes, Calibration & Split Integrity
 
-- **Axes:** `fragment_all`, `fragment_sense`, `fragment_antisense`, `feature_all` (group-mean per valid locus), `allelic_delta` (paired `alt - ref` difference correlations and `sign_accuracy`), `rc_consistency` (`f(x)` vs `f(rc(x))`), 10-decile OLS calibration, centered/scaled clustered paired bootstrap 95% CIs, and Simple Baseline Strength (`sbs_score`).
+- **Axes:** `fragment_all`, `fragment_sense`, `fragment_antisense`, `feature_all` (group-mean per valid locus), `allelic_delta` (paired `alt - ref` difference correlations and `sign_accuracy`), `rc_consistency` (`f(x)` vs `f(rc(x))`), 10-decile OLS calibration, centered/scaled clustered paired bootstrap 95% CIs, and Scaled Benchmark Score (`sbs_score`).
 - **Split-leakage audit (fail-closed at `weave init`):** checks exact sequence, canonical RC, `group_col`, `chrom_col`, and streaming OPH MinHash k-mer Jaccard homology (`k=11` for median `<=500 bp`, `k=15` for `>500 bp`; default `0.5`). Pass `--strand-aware` for directional assays (RC warning + forward k-mers), or pre-clean frozen holdouts with `weave clean-splits`.
 - **Cluster ID hygiene:** `None`, `NaN`, empty strings, `"nan"`, and `"none"` are treated as ungrouped singletons during audits, feature aggregation, and clustered bootstrap—mirror this in local CV splits.
 

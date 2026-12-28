@@ -675,7 +675,15 @@ export function createLedgerView(hostEl, handlers = {}) {
         reasonInput.value = "";
         budgetInput.removeAttribute("aria-invalid");
         evalsInput.removeAttribute("aria-invalid");
-        setStatus(budgetStatus, "Budget and eval ceilings updated.", "ok");
+        if (res.data && res.data.amended === false) {
+          setStatus(
+            budgetStatus,
+            "No ceiling change needed (already at or above target).",
+            "ok"
+          );
+        } else {
+          setStatus(budgetStatus, "Budget and eval ceilings updated.", "ok");
+        }
         if (refreshFn) {
           await refreshFn();
         }

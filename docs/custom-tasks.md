@@ -165,7 +165,7 @@ my_domain = "my_pkg.task:TASK"
 "my_pkg" = ["brief.md"]
 ```
 
-After installing your package into the Weave environment (`pixi add --pypi -e /path/to/my_pkg` or `pip install -e .`), verify lazy discovery:
+After installing your package into the Weave environment (`pixi add --pypi my_pkg --path /path/to/my_pkg --editable` or `pip install -e .`), verify lazy discovery:
 
 ```bash
 pixi run weave doctor --json

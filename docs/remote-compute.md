@@ -10,7 +10,7 @@ The `colab` connector runs remote GPU/TPU jobs via `google-colab-cli`, either di
 
 ### Prerequisites & Configuration
 
-1. Install and authenticate [`google-colab-cli`](https://github.com/google/colab-cli) (via `colab` on `PATH` or an Apptainer `.sif` image).
+1. Install and authenticate [`google-colab-cli`](https://github.com/googlecolab/google-colab-cli) (via `colab` on `PATH` or an Apptainer `.sif` image).
 2. Point Weave at your Colab container (if using Apptainer):
    ```bash
    export WEAVE_COLAB_SIF=/path/to/google-colab-cli.sif
@@ -101,7 +101,7 @@ pixi run weave init \
 
 How `SshConnector` operates:
 - Multiplexes connections with OpenSSH `ControlMaster=auto` (`ControlPersist=120`, `ServerAliveInterval=30`, `BatchMode=yes`).
-- Stages datasets and checkpoints via resumable `rsync -az --partial --append-verify` with full-tree SHA-256 verification, symlink rejection, and `<remote_root>/.weave_cache/datasets/<sha256>` reuse.
+- Stages datasets and checkpoints via resumable `rsync -az -s --partial` with full-tree SHA-256 verification, symlink rejection, and `<remote_root>/.weave_cache/datasets/<sha256>` reuse.
 - Launches detached jobs via `supervisor.py --daemon` and cleans lingering remote PGIDs on teardown or before isolated remote evaluation.
 
 ---

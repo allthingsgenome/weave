@@ -3,6 +3,9 @@ include README.md
 include SECURITY.md
 include plugin.json
 include pixi.toml
+recursive-include docs *.md
+prune docs/superpowers
+prune .superpowers
 recursive-include skills *
 recursive-include containers *
 recursive-include assets *
@@ -10,3 +13,4 @@ recursive-include src/weave/web/static *
 recursive-include src/weave/connectors/docs *.md
 include src/weave/tasks/seq2function/brief.md
 include src/weave/tasks/seq2initiation/brief.md
+global-exclude __pycache__ *.py[cod]

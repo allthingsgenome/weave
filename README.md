@@ -142,7 +142,7 @@ Inside Zone 2, the agent runs jobs, evaluates checkpoints, and commits decisions
 
 ```bash
 weave exec --backend colab --gpu L4 --detach --upload train.py --checkpoint-dir checkpoints -- python3 train.py
-weave eval --checkpoint remote:checkpoints/best.pt --backend colab --gpu L4
+weave eval --checkpoint remote:/content/weave/checkpoints --backend colab --gpu L4
 weave decide keep --eval-id 8 --promote --rationale "RC-equivariant head lifts validation r (+0.033)"
 ```
 

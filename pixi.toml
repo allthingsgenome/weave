@@ -24,7 +24,7 @@ pytest-asyncio = "*"
 ruff = "*"
 mypy = "*"
 pip = "*"
-setuptools = "*"
+setuptools = ">=77.0.3"
 
 [pypi-dependencies]
 weave = { path = ".", editable = true }

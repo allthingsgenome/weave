@@ -1149,7 +1149,7 @@ def test_web_live_ccu_accrual_and_hard_ttl_capping(sandbox_tmp_dir: Path) -> Non
         last_activity_at=ten_hours_ago,
     )
     idle_lease = LeaseRecord(
-        lease_id="lease-idle-skip",
+        lease_id="lease-idle-warm",
         lab_id="lab-ccu",
         idempotency_key="k2",
         backend="colab",
@@ -1163,9 +1163,59 @@ def test_web_live_ccu_accrual_and_hard_ttl_capping(sandbox_tmp_dir: Path) -> Non
         created_at=two_hours_ago,
         last_activity_at=two_hours_ago,
     )
-    accrued_delta, burn_rate = _compute_live_lease_accrual([capped_lease, idle_lease], now)
-    assert accrued_delta == pytest.approx(2.0, abs=1e-6)
-    assert burn_rate == pytest.approx(4.0, abs=1e-6)
+    terminating_lease = LeaseRecord(
+        lease_id="lease-terminating-warm",
+        lab_id="lab-ccu",
+        idempotency_key="k3",
+        backend="colab",
+        gpu_shape="T4",
+        state=LeaseState.TERMINATING,
+        hard_ttl_s=43200,
+        idle_reap_s=300,
+        max_budget=10.0,
+        estimated_cost=0.5,
+        burn_rate_per_hr=1.0,
+        created_at=two_hours_ago,
+        last_activity_at=two_hours_ago,
+    )
+    provisioning_lease = LeaseRecord(
+        lease_id="lease-provisioning-skip",
+        lab_id="lab-ccu",
+        idempotency_key="k4",
+        backend="colab",
+        gpu_shape="L4",
+        state=LeaseState.PROVISIONING,
+        hard_ttl_s=43200,
+        idle_reap_s=300,
+        max_budget=10.0,
+        estimated_cost=0.0,
+        burn_rate_per_hr=3.0,
+        created_at=two_hours_ago,
+        last_activity_at=two_hours_ago,
+    )
+    terminated_lease = LeaseRecord(
+        lease_id="lease-terminated-skip",
+        lab_id="lab-ccu",
+        idempotency_key="k5",
+        backend="colab",
+        gpu_shape="L4",
+        state=LeaseState.TERMINATED,
+        hard_ttl_s=43200,
+        idle_reap_s=300,
+        max_budget=10.0,
+        estimated_cost=1.0,
+        burn_rate_per_hr=3.0,
+        created_at=two_hours_ago,
+        last_activity_at=two_hours_ago,
+    )
+    # ACTIVE capped (2.0 delta, 4.0/hr) + IDLE warm (3.0 - 1.25 = 1.75 delta, 1.5/hr)
+    # + TERMINATING warm (2.0 - 0.5 = 1.5 delta, 1.0/hr); PROVISIONING & TERMINATED skipped.
+    accrued_delta, burn_rate = _compute_live_lease_accrual(
+        [capped_lease, idle_lease, terminating_lease, provisioning_lease, terminated_lease],
+        now,
+    )
+    assert accrued_delta == pytest.approx(2.0 + 1.75 + 1.5, abs=1e-6)
+    assert burn_rate == pytest.approx(4.0 + 1.5 + 1.0, abs=1e-6)
 
     # End-to-end verification across /summary, /leases, and /live.
     weave_home = sandbox_tmp_dir / ".weave_ccu"
@@ -1193,6 +1243,11 @@ def test_web_live_ccu_accrual_and_hard_ttl_capping(sandbox_tmp_dir: Path) -> Non
     finally:
         gdb.close()
 
+    # _seed_lab also inserts warm IDLE `lease-lab-ccu-1` (2h old, hard_ttl_s=3600s -> capped 1h
+    # at 1.5/hr = 1.50 vs 0.75 recorded -> +0.75 delta, +1.5/hr burn).
+    expected_delta = 5.46 + 0.75
+    expected_burn = 2.73 + 1.5
+
     token = "ccu-accrual-token"
     headers = {"Authorization": f"Bearer {token}"}
     app = create_web_app(weave_home, token)
@@ -1200,31 +1255,31 @@ def test_web_live_ccu_accrual_and_hard_ttl_capping(sandbox_tmp_dir: Path) -> Non
         summary = client.get("/api/labs/lab-ccu/summary", headers=headers).json()
         assert summary["compute_used"] == pytest.approx(3.5)
         assert summary["live_compute_used"] > summary["compute_used"]
-        assert summary["active_lease_accrued_cost"] == pytest.approx(5.46, abs=0.05)
-        assert summary["live_compute_used"] == pytest.approx(3.5 + 5.46, abs=0.05)
-        assert summary["active_burn_rate_per_hr"] == pytest.approx(2.73)
+        assert summary["active_lease_accrued_cost"] == pytest.approx(expected_delta, abs=0.05)
+        assert summary["live_compute_used"] == pytest.approx(3.5 + expected_delta, abs=0.05)
+        assert summary["active_burn_rate_per_hr"] == pytest.approx(expected_burn)
         assert summary["resources"]["live_compute_used"] == pytest.approx(
             summary["live_compute_used"]
         )
         assert summary["resources"]["active_lease_accrued_cost"] == pytest.approx(
             summary["active_lease_accrued_cost"]
         )
-        assert summary["resources"]["active_burn_rate_per_hr"] == pytest.approx(2.73)
+        assert summary["resources"]["active_burn_rate_per_hr"] == pytest.approx(expected_burn)
 
         leases_data = client.get("/api/labs/lab-ccu/leases", headers=headers).json()
-        assert leases_data["active_burn_rate_per_hr"] == pytest.approx(2.73)
-        assert leases_data["active_lease_accrued_cost"] == pytest.approx(5.46, abs=0.05)
-        assert leases_data["live_total_estimated_cost"] == pytest.approx(0.75 + 5.46, abs=0.05)
+        assert leases_data["active_burn_rate_per_hr"] == pytest.approx(expected_burn)
+        assert leases_data["active_lease_accrued_cost"] == pytest.approx(expected_delta, abs=0.05)
+        assert leases_data["live_total_estimated_cost"] == pytest.approx(1.5 + 5.46, abs=0.05)
         by_id = {row["lease_id"]: row for row in leases_data["leases"]}
         assert by_id["lease-ccu-active"]["live_estimated_cost"] == pytest.approx(5.46, abs=0.05)
-        assert by_id["lease-lab-ccu-1"]["live_estimated_cost"] == pytest.approx(0.75)
+        assert by_id["lease-lab-ccu-1"]["live_estimated_cost"] == pytest.approx(1.5, abs=0.05)
 
         live_resp = client.get("/api/labs/lab-ccu/live", headers=headers)
         assert live_resp.status_code == 200
         live = live_resp.json()
         assert live["compute"]["recorded_used"] == pytest.approx(3.5)
-        assert live["compute"]["live_used"] == pytest.approx(3.5 + 5.46, abs=0.05)
-        assert live["compute"]["active_burn_rate_per_hr"] == pytest.approx(2.73)
+        assert live["compute"]["live_used"] == pytest.approx(3.5 + expected_delta, abs=0.05)
+        assert live["compute"]["active_burn_rate_per_hr"] == pytest.approx(expected_burn)
         assert live["compute"]["active_leases"] >= 1
 
 

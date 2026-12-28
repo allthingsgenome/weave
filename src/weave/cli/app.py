@@ -483,19 +483,90 @@ def _build_broker_client(
     return BrokerClient.from_env(timeout_s=timeout_s)
 
 
+def _validate_optional_finite_float(
+    value: float | None,
+    flag_name: str,
+    *,
+    min_value: float | None = None,
+    strict_min: bool = False,
+) -> float | None:
+    if value is None:
+        return None
+    if isinstance(value, bool) or not math.isfinite(float(value)):
+        raise _fail(f"{flag_name} must be a finite number, got {value!r}")
+    fval = float(value)
+    if min_value is not None:
+        if strict_min and fval <= min_value:
+            raise _fail(f"{flag_name} must be > {min_value:g}, got {value!r}")
+        if not strict_min and fval < min_value:
+            raise _fail(f"{flag_name} must be >= {min_value:g}, got {value!r}")
+    return fval
+
+
+def _validate_output_path_no_symlinks(raw: Path, label: str) -> Path:
+    """Normalize an output path and reject symlinks at the target or any ancestor component."""
+    expanded = raw.expanduser()
+    abs_path = expanded if expanded.is_absolute() else Path.cwd() / expanded
+    cur = Path(abs_path.anchor) if abs_path.anchor else Path("/")
+    for part in abs_path.parts[1:]:
+        if part in {"", "."}:
+            continue
+        if part == "..":
+            cur = cur.parent
+            continue
+        cur = cur / part
+        if os.path.islink(cur):
+            raise SymlinkViolationError(f"Symlink disallowed for {label} path: {cur}")
+    if os.path.lexists(cur) and cur.is_dir():
+        raise IsADirectoryError(f"{label} path is a directory, expected a file: {cur}")
+    return cur
+
+
+def _read_control_token(control_sock: Path) -> str | None:
+    """Safely read optional `control.token` beside `control.sock` via `O_NOFOLLOW | O_NONBLOCK`."""
+    token_path = control_sock.parent / "control.token"
+    try:
+        fd = os.open(
+            token_path,
+            os.O_RDONLY | os.O_NOFOLLOW | getattr(os, "O_NONBLOCK", 0),
+        )
+    except OSError:
+        return None
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            return None
+        with os.fdopen(fd, "rb", closefd=False) as fh:
+            raw = fh.read(4096)
+    except OSError:
+        return None
+    finally:
+        with contextlib.suppress(OSError):
+            os.close(fd)
+    try:
+        tok = raw.decode("utf-8").strip()
+    except UnicodeDecodeError:
+        return None
+    return tok if tok else None
+
+
 def _probe_control_sock(
     control_sock: Path,
     command: str = "ping",
     *,
     timeout_s: float = 1.0,
 ) -> dict[str, Any] | None:
-    if not control_sock.exists():
+    if os.path.islink(control_sock) or not control_sock.exists():
         return None
+    payload: dict[str, Any] = {"command": command}
+    tok = _read_control_token(control_sock)
+    if tok is not None:
+        payload["token"] = tok
     try:
         with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as sock:
             sock.settimeout(timeout_s)
             sock.connect(str(control_sock))
-            sock.sendall((json.dumps({"command": command}) + "\n").encode("utf-8"))
+            sock.sendall((json.dumps(payload) + "\n").encode("utf-8"))
             with sock.makefile("r", encoding="utf-8") as reader:
                 raw_line = reader.readline()
     except OSError:
@@ -1380,6 +1451,9 @@ def _execute_research_campaign(
         raise _fail(
             f"--session-mode must be 'auto', 'continuous', or 'episodic', got {session_mode!r}"
         )
+    acquire_interval_s = _validate_optional_finite_float(
+        acquire_interval_s, "--acquire-interval-s", min_value=0.0
+    )
 
     if agent.strip().lower() == "agy":
         typer.echo(f"Note: {AGY_TIER_B_CLEANROOM_CAVEAT}", err=True)
@@ -1732,6 +1806,15 @@ def resume_cmd(
         raise _fail(
             f"--session-mode must be 'auto', 'continuous', or 'episodic', got {session_mode!r}"
         )
+    add_budget = _validate_optional_finite_float(
+        add_budget, "--add-budget", min_value=0.0, strict_min=True
+    )
+    max_compute_budget = _validate_optional_finite_float(
+        max_compute_budget, "--max-compute-budget", min_value=0.0, strict_min=True
+    )
+    acquire_interval_s = _validate_optional_finite_float(
+        acquire_interval_s, "--acquire-interval-s", min_value=0.0
+    )
 
     has_amendment = any(
         val is not None for val in (add_budget, max_compute_budget, add_evals, max_val_evals)
@@ -1968,6 +2051,12 @@ def exec_cmd(
             or float(acquire_timeout) < 0.0
         ):
             raise _fail(f"--acquire-timeout must be finite and >= 0, got {acquire_timeout!r}")
+        sync_interval_min = _validate_optional_finite_float(
+            sync_interval_min, "--sync-interval-min", min_value=0.0, strict_min=True
+        )
+        timeout_s = _validate_optional_finite_float(
+            timeout_s, "--timeout-s", min_value=0.0, strict_min=True
+        )
         params["cmd"] = resolved_cmd
         params["backend"] = backend
         params["request_id"] = request_id
@@ -2160,6 +2249,7 @@ def eval_cmd(
         or float(acquire_timeout) < 0.0
     ):
         raise _fail(f"--acquire-timeout must be finite and >= 0, got {acquire_timeout!r}")
+    oof_score = _validate_optional_finite_float(oof_score, "--oof-score")
 
     request_id = f"req-{uuid.uuid4().hex[:12]}"
     params: dict[str, Any] = {"backend": backend, "request_id": request_id}
@@ -2644,6 +2734,9 @@ def eval_test_cmd(
     json_out: Annotated[bool, typer.Option("--json", help="Emit JSON output.")] = False,
 ) -> None:
     """Host-only sealed OOD/test replay grading for an archived evaluation."""
+    acquire_interval_s = _validate_optional_finite_float(
+        acquire_interval_s, "--acquire-interval-s", min_value=0.0
+    )
     try:
         paths = _resolve_host_lab_paths(lab_id=lab_id, lab_home=lab_home, labs_root=labs_root)
     except Exception as exc:
@@ -3090,21 +3183,64 @@ def doctor_cmd(
 # ---------------------------------------------------------------------------
 
 
-def _build_reap_connectors(backends: set[str], weave_home: Path) -> dict[str, ComputeConnector]:
+def _select_reap_local_sandbox() -> tuple[Any | None, str | None]:
+    """Select BwrapSandbox or ApptainerSandbox (via WEAVE_SANDBOX_SIF) for local reap."""
+    bwrap_err: str | None = None
+    try:
+        bwrap = BwrapSandbox()
+        if bwrap.is_available():
+            return bwrap, None
+    except Exception as exc:
+        bwrap_err = str(exc)
+
+    env_sif = os.environ.get("WEAVE_SANDBOX_SIF", "").strip()
+    if env_sif:
+        try:
+            sif_path = Path(env_sif).expanduser()
+            apptainer = ApptainerSandbox(sif_path=sif_path)
+            if apptainer.is_available():
+                return apptainer, None
+            apptainer_err = f"ApptainerSandbox unavailable for WEAVE_SANDBOX_SIF={sif_path}"
+        except Exception as exc:
+            apptainer_err = f"ApptainerSandbox init failed for {env_sif!r}: {exc}"
+    else:
+        apptainer_err = "WEAVE_SANDBOX_SIF is not set"
+
+    detail = (
+        f"BwrapSandbox unavailable ({bwrap_err}); {apptainer_err}"
+        if bwrap_err
+        else f"BwrapSandbox unavailable; {apptainer_err}"
+    )
+    return None, detail
+
+
+def _build_reap_connectors(
+    backends: set[str],
+    weave_home: Path,
+    *,
+    errors: dict[str, str] | None = None,
+) -> dict[str, ComputeConnector]:
     connectors: dict[str, ComputeConnector] = {}
+    err_map = errors if errors is not None else {}
     for backend in sorted(backends):
         if backend == "local":
-            sandbox = BwrapSandbox() if BwrapSandbox().is_available() else None
-            if sandbox is not None:
-                with contextlib.suppress(Exception):
-                    connectors["local"] = get_connector(
-                        "local",
-                        sandbox,
-                        state_root=weave_home / "reap_scratch",
-                    )
+            sandbox, sandbox_err = _select_reap_local_sandbox()
+            if sandbox is None:
+                err_map["local"] = sandbox_err or "No local sandbox backend available"
+                continue
+            try:
+                connectors["local"] = get_connector(
+                    "local",
+                    sandbox,
+                    state_root=weave_home / "reap_scratch",
+                )
+            except Exception as exc:
+                err_map["local"] = str(exc)
             continue
-        with contextlib.suppress(Exception):
+        try:
             connectors[backend] = get_connector(backend)
+        except Exception as exc:
+            err_map[backend] = str(exc)
     return connectors
 
 
@@ -3225,6 +3361,16 @@ def reap_cmd(
     dry_run: Annotated[
         bool, typer.Option("--dry-run", help="Inspect reapable leases without mutating.")
     ] = False,
+    force_db_only: Annotated[
+        bool,
+        typer.Option(
+            "--force-db-only",
+            help=(
+                "Allow transitioning leases to TERMINATED in global_leases.db even when "
+                "their backend connector cannot be instantiated."
+            ),
+        ),
+    ] = False,
     json_out: Annotated[bool, typer.Option("--json", help="Emit JSON output.")] = False,
 ) -> None:
     """Reconcile `global_leases.db` and terminate orphaned or expired leases."""
@@ -3321,6 +3467,8 @@ def reap_cmd(
 
         reaped_ids: list[str] = []
         skipped_active_ids = []
+        skipped_connector_error_ids: list[str] = []
+        connector_errors: dict[str, str] = {}
 
         for lid, leases in sorted(by_lab_rw.items()):
             candidates = _candidate_control_socks_for_reap(
@@ -3346,7 +3494,13 @@ def reap_cmd(
                 continue
 
             # No live LabDaemon owns this lab -> every live lease is orphaned.
-            connectors = _build_reap_connectors({lease.backend for lease in leases}, weave_home)
+            lab_connector_errors: dict[str, str] = {}
+            connectors = _build_reap_connectors(
+                {lease.backend for lease in leases},
+                weave_home,
+                errors=lab_connector_errors,
+            )
+            connector_errors.update(lab_connector_errors)
             mgr = LeaseManager(
                 gdb,
                 lid,
@@ -3359,18 +3513,29 @@ def reap_cmd(
                 auto_start_reaper=False,
             )
             for lease in leases:
+                if lease.backend not in connectors and not force_db_only:
+                    connector_errors.setdefault(
+                        lease.backend,
+                        f"Backend connector {lease.backend!r} unavailable",
+                    )
+                    skipped_connector_error_ids.append(lease.lease_id)
+                    continue
                 if mgr.terminate_lease(lease.lease_id, final_state=LeaseState.TERMINATED):
                     reaped_ids.append(lease.lease_id)
 
         remaining = len(gdb.list_live_leases(lab_id=effective_lab_id))
         payload: dict[str, Any] = {
+            "ok": len(skipped_connector_error_ids) == 0,
             "global_leases_db": str(global_leases_db),
             "lab_id": effective_lab_id,
             "dry_run": False,
+            "force_db_only": force_db_only,
             "live_leases_before": len(live_leases),
             "reapable_lease_ids": reaped_ids,
             "reaped_lease_ids": reaped_ids,
             "skipped_active_lease_ids": skipped_active_ids,
+            "skipped_connector_error_lease_ids": skipped_connector_error_ids,
+            "connector_errors": connector_errors,
             "remaining_live_leases": remaining,
         }
     finally:
@@ -3380,6 +3545,9 @@ def reap_cmd(
         typer.echo(json.dumps(payload, indent=2, sort_keys=True, allow_nan=False))
     else:
         render_reap_report(_console(), payload)
+
+    if skipped_connector_error_ids:
+        raise typer.Exit(code=1)
 
 
 # ---------------------------------------------------------------------------
@@ -3426,8 +3594,17 @@ def clean_splits_cmd(
     if not (0.0 < homology_threshold <= 1.0):
         raise _fail(f"--homology-threshold must be in (0, 1], got {homology_threshold}")
 
-    train_path = train.expanduser().resolve()
-    val_path = val.expanduser().resolve()
+    try:
+        train_path = _validate_existing_input_path(train, "Training dataset")
+        val_path = _validate_existing_input_path(val, "Validation dataset")
+        out_path = _validate_output_path_no_symlinks(out, "--out")
+        manifest_path = (
+            _validate_output_path_no_symlinks(manifest, "--manifest")
+            if manifest is not None
+            else None
+        )
+    except Exception as exc:
+        raise _fail(str(exc)) from exc
     if not train_path.is_file():
         raise _fail(f"Training dataset not found: {train_path}")
     if not val_path.is_file():
@@ -3453,10 +3630,10 @@ def clean_splits_cmd(
         report = clean_fn(
             train_path,
             val_path,
-            out,
+            out_path,
             task_config=task_config,
             homology_threshold=homology_threshold,
-            manifest_path=manifest,
+            manifest_path=manifest_path,
         )
     except Exception as exc:
         raise _fail(f"Split cleaning failed: {exc}") from exc

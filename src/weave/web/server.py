@@ -97,7 +97,15 @@ def _is_loopback_host(host: str) -> bool:
         return False
 
 
-def _extract_hostname_from_host_header(raw_host: str | None) -> str | None:
+def _canonicalize_authority_host(hostname: str) -> str:
+    cleaned = hostname.strip().strip("[]").lower()
+    try:
+        return str(ipaddress.ip_address(cleaned))
+    except ValueError:
+        return cleaned
+
+
+def _parse_host_authority(raw_host: str | None) -> tuple[str, int | None] | None:
     if not raw_host or not isinstance(raw_host, str):
         return None
     cleaned = raw_host.strip()
@@ -109,15 +117,37 @@ def _extract_hostname_from_host_header(raw_host: str | None) -> str | None:
             return None
         addr = cleaned[1:end_idx]
         rest = cleaned[end_idx + 1 :]
-        if rest and (not rest.startswith(":") or not rest[1:].isdigit()):
+        if not rest:
+            return addr, None
+        if not rest.startswith(":"):
             return None
-        return addr
+        port_part = rest[1:]
+        if not port_part or not port_part.isascii() or not port_part.isdigit():
+            return None
+        port_num = int(port_part)
+        if not (1 <= port_num <= 65535):
+            return None
+        return addr, port_num
     if ":" in cleaned:
         host_part, port_part = cleaned.rsplit(":", 1)
-        if not host_part or ":" in host_part or not port_part.isdigit():
+        if (
+            not host_part
+            or ":" in host_part
+            or not port_part
+            or not port_part.isascii()
+            or not port_part.isdigit()
+        ):
             return None
-        return host_part
-    return cleaned
+        port_num = int(port_part)
+        if not (1 <= port_num <= 65535):
+            return None
+        return host_part, port_num
+    return cleaned, None
+
+
+def _extract_hostname_from_host_header(raw_host: str | None) -> str | None:
+    parsed = _parse_host_authority(raw_host)
+    return parsed[0] if parsed is not None else None
 
 
 def _is_allowed_loopback_authority(hostname: str | None, *, client_host: str | None) -> bool:
@@ -126,6 +156,34 @@ def _is_allowed_loopback_authority(hostname: str | None, *, client_host: str | N
     if _is_loopback_host(hostname):
         return True
     return hostname.lower() == "testserver" and client_host == "testclient"
+
+
+class _GuardedSSEResponse(StreamingResponse):
+    """StreamingResponse ensuring SSE cleanup and slot release even on early disconnect."""
+
+    def __init__(
+        self,
+        content: Any,
+        *,
+        inner_stream: Any,
+        on_close: Callable[[], None],
+        headers: dict[str, str] | None = None,
+    ) -> None:
+        super().__init__(content, media_type="text/event-stream", headers=headers)
+        self._inner_stream = inner_stream
+        self._on_close = on_close
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        try:
+            await super().__call__(scope, receive, send)
+        finally:
+            try:
+                aclose = getattr(self._inner_stream, "aclose", None)
+                if callable(aclose):
+                    with contextlib.suppress(Exception):
+                        await aclose()
+            finally:
+                self._on_close()
 
 
 class _WebHardeningMiddleware:
@@ -142,6 +200,8 @@ class _WebHardeningMiddleware:
 
         request = Request(scope, receive=receive)
         client_host = request.client.host if request.client is not None else None
+        req_scheme = str(scope.get("scheme") or "http").lower()
+        host_authority = _parse_host_authority(request.headers.get("host"))
 
         sec_fetch_site = (request.headers.get("sec-fetch-site") or "").strip().lower()
         if sec_fetch_site == "cross-site":
@@ -158,11 +218,20 @@ class _WebHardeningMiddleware:
                 return
             try:
                 parsed_origin = urlsplit(origin_clean)
+                origin_port = parsed_origin.port
             except ValueError:
                 resp = _error_response("Forbidden: malformed Origin header", status_code=403)
                 await resp(scope, receive, send)
                 return
-            if parsed_origin.scheme not in {"http", "https"} or not parsed_origin.hostname:
+            if (
+                parsed_origin.scheme not in {"http", "https"}
+                or not parsed_origin.hostname
+                or parsed_origin.username is not None
+                or parsed_origin.password is not None
+                or parsed_origin.path not in {"", "/"}
+                or parsed_origin.query
+                or parsed_origin.fragment
+            ):
                 resp = _error_response("Forbidden: invalid Origin header", status_code=403)
                 await resp(scope, receive, send)
                 return
@@ -172,10 +241,39 @@ class _WebHardeningMiddleware:
                 resp = _error_response("Forbidden: non-loopback Origin header", status_code=403)
                 await resp(scope, receive, send)
                 return
+            if host_authority is None:
+                resp = _error_response(
+                    "Forbidden: missing or invalid Host header for Origin check",
+                    status_code=403,
+                )
+                await resp(scope, receive, send)
+                return
+            host_name, host_port = host_authority
+            eff_origin_port = (
+                origin_port
+                if origin_port is not None
+                else (443 if parsed_origin.scheme == "https" else 80)
+            )
+            eff_host_port = (
+                host_port if host_port is not None else (443 if req_scheme == "https" else 80)
+            )
+            if (
+                _canonicalize_authority_host(parsed_origin.hostname),
+                eff_origin_port,
+            ) != (
+                _canonicalize_authority_host(host_name),
+                eff_host_port,
+            ):
+                resp = _error_response(
+                    "Forbidden: Origin authority does not match Host header",
+                    status_code=403,
+                )
+                await resp(scope, receive, send)
+                return
 
         if not self.allow_remote:
-            host_name = _extract_hostname_from_host_header(request.headers.get("host"))
-            if not _is_allowed_loopback_authority(host_name, client_host=client_host):
+            req_host_name = host_authority[0] if host_authority is not None else None
+            if not _is_allowed_loopback_authority(req_host_name, client_host=client_host):
                 resp = _error_response("Forbidden: non-loopback Host header", status_code=403)
                 await resp(scope, receive, send)
                 return
@@ -558,6 +656,19 @@ def create_web_app(
         except LabNotFoundError as exc:
             return _error_response(str(exc), status_code=404)
 
+        headers = {
+            "Cache-Control": "no-cache, no-transform",
+            "X-Accel-Buffering": "no",
+            **_SECURITY_HEADERS,
+        }
+        if request.method == "HEAD":
+            return Response(
+                content=b"",
+                status_code=200,
+                media_type="text/event-stream",
+                headers=headers,
+            )
+
         with sse_lock:
             if active_sse_connections >= max_sse_connections:
                 return _error_response(
@@ -565,33 +676,42 @@ def create_web_app(
                 )
             active_sse_connections += 1
 
-        asyncio_stop = getattr(request.app.state, "asyncio_stop", None)
-        inner_stream = stream_lab_events(
-            paths,
-            is_disconnected=request.is_disconnected,
-            stop_signal=stop_signal,
-            asyncio_stop=asyncio_stop,
-        )
+        released = False
 
-        async def _guarded_stream() -> Any:
-            nonlocal active_sse_connections
-            try:
-                async for item in inner_stream:
-                    yield item
-            finally:
-                with contextlib.suppress(Exception):
-                    await inner_stream.aclose()
-                with sse_lock:
+        def _release_sse_slot() -> None:
+            nonlocal active_sse_connections, released
+            with sse_lock:
+                if not released:
+                    released = True
                     active_sse_connections = max(0, active_sse_connections - 1)
 
-        headers = {
-            "Cache-Control": "no-cache, no-transform",
-            "X-Accel-Buffering": "no",
-            **_SECURITY_HEADERS,
-        }
-        return StreamingResponse(
-            _guarded_stream(), media_type="text/event-stream", headers=headers
-        )
+        try:
+            asyncio_stop = getattr(request.app.state, "asyncio_stop", None)
+            inner_stream = stream_lab_events(
+                paths,
+                is_disconnected=request.is_disconnected,
+                stop_signal=stop_signal,
+                asyncio_stop=asyncio_stop,
+            )
+
+            async def _guarded_stream() -> Any:
+                try:
+                    async for item in inner_stream:
+                        yield item
+                finally:
+                    with contextlib.suppress(Exception):
+                        await inner_stream.aclose()
+                    _release_sse_slot()
+
+            return _GuardedSSEResponse(
+                _guarded_stream(),
+                inner_stream=inner_stream,
+                on_close=_release_sse_slot,
+                headers=headers,
+            )
+        except Exception:
+            _release_sse_slot()
+            raise
 
     async def _run_csrf_post(request: Request, action_fn: Callable[..., Any]) -> Response:
         auth = _authenticate(request)
@@ -688,7 +808,7 @@ def create_web_app(
         Route("/api/labs/{lab_id}/egress", api_lab_egress, methods=["GET"]),
         Route("/api/labs/{lab_id}/live", api_lab_live, methods=["GET"]),
         Route("/api/labs/{lab_id}/steering", api_lab_steering, methods=["GET"]),
-        Route("/api/labs/{lab_id}/events", api_lab_events, methods=["GET"]),
+        Route("/api/labs/{lab_id}/events", api_lab_events, methods=["GET", "HEAD"]),
         Route("/api/labs/{lab_id}/stop", api_lab_stop, methods=["POST"]),
         Route("/api/labs/{lab_id}/reap", api_lab_reap, methods=["POST"]),
         Route("/api/labs/{lab_id}/steer", api_lab_steer, methods=["POST"]),
