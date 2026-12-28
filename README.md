@@ -226,13 +226,14 @@ my_agent = "my_pkg.agent:MyAgentAdapter"    # implements weave.agents.base.Agent
 Weave currently ships with two genomics task packs (new domains can be added via `weave.tasks` entry points):
 
 - **`seq2function`** — Predicts scalar or multi-target regulatory activity from DNA/RNA sequences (e.g., promoter/enhancer MPRAs, STARR-seq, variant effect assays). Hill-climbs held-out prediction accuracy (`fragment_all.pearson_r` by default) while tracking strand balance, reverse-complement consistency, variant (`alt − ref`) effects, calibration, and homology leakage.
+
 - **`seq2initiation`** — Predicts base-resolution (1 bp), strand-specific transcription initiation profiles from DNA (e.g., csRNA-seq, PRO-cap, CAGE, GRO-cap). Hill-climbs combined shape and magnitude accuracy (`profile.geom_mean` or `epic.geom_mean` for EPIC benchmarks) while enforcing reverse-complement equivariance, repeat soft-masking, and contig-level split separation.
 
 ---
 
 ## Public Models Built with Weave
 
-- **[Helixa](https://github.com/allthingsgenome/helixa)** ([Hugging Face weights](https://huggingface.co/allthingsgenome/helixa-k562)) — Open-source PyTorch package, CLI, and `safetensors` model family for quantitative human promoter activity prediction, variant effect scoring, and nucleotide-resolution regulatory grammar discovery. Built using Weave's `seq2function` lab, its compact **517k-parameter** fragment-native hybrid CNN–Transformer (`HelixaNet`, 5-fold ensemble) outperforms the larger published 5-fold PARM baseline (742k params/fold) across all four GSE301246 K562 benchmarks — including held-out test fragment Pearson *r* (**0.872** vs. 0.836), saturated mutagenesis ISM (**0.418** vs. 0.399), motif insertion grammar (**0.421** vs. 0.166), and synthetic promoters (Spearman *ρ* **0.773** vs. 0.739).
+- **[Helixa](https://github.com/allthingsgenome/helixa)** (Hugging Face Weights: [K562](https://huggingface.co/allthingsgenome/helixa-k562)) — Open-source PyTorch package, CLI, and `safetensors` model family for quantitative human promoter activity prediction, variant effect scoring, and nucleotide-resolution regulatory grammar discovery. Built using Weave's `seq2function` lab, its compact **517k-parameter** fragment-native hybrid CNN–Transformer (`HelixaNet`, 5-fold ensemble) outperforms the larger published 5-fold PARM baseline (742k params/fold) across all four GSE301246 K562 benchmarks — including held-out test fragment Pearson *r* (**0.872** vs. 0.836), saturated mutagenesis ISM (**0.418** vs. 0.399), motif insertion grammar (**0.421** vs. 0.166), and synthetic promoters (Spearman *ρ* **0.773** vs. 0.739).
 
 ---
 
