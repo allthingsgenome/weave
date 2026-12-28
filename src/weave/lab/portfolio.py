@@ -9,6 +9,7 @@ import hashlib
 import math
 import os
 import secrets
+import shutil
 import stat
 import threading
 import time
@@ -514,13 +515,34 @@ class PortfolioOrchestrator:
                 )
         return budget_cap, eval_cap
 
+    def _next_runnable_round(self, *, min_round: int) -> int | None:
+        """Return the lowest `round_id >= min_round` with pending/running work on live branches."""
+        branch_map = {b.branch_id: b for b in self.daemon.db.list_branches()}
+        candidates: list[int] = []
+        for alloc in self.daemon.db.list_round_allocations():
+            if alloc.round_id < min_round:
+                continue
+            if alloc.status not in {"pending", "running"}:
+                continue
+            br = branch_map.get(alloc.branch_id)
+            if br is None or br.state in _TERMINAL_BRANCH_STATES:
+                continue
+            candidates.append(int(alloc.round_id))
+        return min(candidates) if candidates else None
+
     def _resolve_default_target_round(self) -> int:
+        active_round = getattr(self.daemon, "_active_round_id", None)
+        min_round = (
+            int(active_round) + 1
+            if (active_round is not None and active_round > 0)
+            else 1
+        )
+        next_r = self._next_runnable_round(min_round=min_round)
+        if next_r is not None:
+            return next_r
         max_rid = int(self.daemon.db.max_round_id())
-        if max_rid <= 0:
-            return 1
-        cur_allocs = self.daemon.db.list_round_allocations(round_id=max_rid)
-        if any(a.status in {"pending", "running"} for a in cur_allocs):
-            return max_rid
+        if max_rid < min_round:
+            return min_round
         return max_rid + 1
 
     # ------------------------------------------------------------------
@@ -696,6 +718,38 @@ class PortfolioOrchestrator:
                     f"in terminal state {branch.state.value!r}"
                 )
 
+            active_round = getattr(self.daemon, "_active_round_id", None)
+            if active_round is not None and active_round > 0 and round_id <= active_round:
+                raise PortfolioError(
+                    f"Cannot allocate_round for past/current round {round_id} "
+                    f"(active round is {active_round}); allocate a future round (> {active_round})"
+                )
+
+            existing_alloc = self.daemon.db.get_round_allocation(round_id, safe_branch)
+            if existing_alloc is not None and existing_alloc.status in _TERMINAL_ALLOC_STATUSES:
+                raise PortfolioError(
+                    f"Cannot re-allocate completed/terminal round {round_id} for branch "
+                    f"{safe_branch!r} (status={existing_alloc.status!r})"
+                )
+
+            round_allocs = self.daemon.db.list_round_allocations(round_id=round_id)
+            if round_allocs and all(a.status in _TERMINAL_ALLOC_STATUSES for a in round_allocs):
+                raise PortfolioError(
+                    f"Cannot allocate_round for already-completed round {round_id}; "
+                    f"allocate a future round (> {round_id})"
+                )
+
+            all_allocs = self.daemon.db.list_round_allocations()
+            if any(
+                a.round_id > round_id
+                and a.status in {"running", *_TERMINAL_ALLOC_STATUSES}
+                for a in all_allocs
+            ):
+                raise PortfolioError(
+                    f"Cannot allocate_round for past round {round_id}: a later round has "
+                    "already started or completed"
+                )
+
             budget_cap, eval_cap = self._validate_caps_against_global(
                 params.get("budget_cap", 0.0),
                 params.get("eval_cap", 0),
@@ -710,7 +764,6 @@ class PortfolioOrchestrator:
                 round_budget_cap=budget_cap,
                 round_eval_cap=eval_cap,
             )
-            existing_alloc = self.daemon.db.get_round_allocation(round_id, safe_branch)
             alloc = RoundAllocation(
                 round_id=round_id,
                 branch_id=safe_branch,
@@ -783,6 +836,8 @@ class PortfolioOrchestrator:
                     )
 
             self.daemon.request_branch_stop(safe_branch)
+            cancel_jobs_fn = getattr(self.daemon, "cancel_branch_jobs", None)
+            cancelled_jobs = int(cancel_jobs_fn(safe_branch)) if callable(cancel_jobs_fn) else 0
             released_leases = int(self.daemon.lease_manager.release_branch_leases(safe_branch))
 
             event_data: dict[str, Any] = {
@@ -790,6 +845,7 @@ class PortfolioOrchestrator:
                 "round_id": current_round,
                 "pruned_round": current_round,
                 "rationale": rationale,
+                "cancelled_jobs": cancelled_jobs,
                 "released_leases": released_leases,
             }
             self.daemon.ledger.record_portfolio_event(
@@ -821,7 +877,12 @@ class PortfolioOrchestrator:
             branches = self.daemon.db.list_branches()
             sanitized_evals = self.daemon.db.list_sanitized_evals(phase="research")
             decisions = self.daemon.db.list_decisions()
-            anchors = self.daemon.db.get_anchors()
+            get_san_anchors = getattr(self.daemon.ledger, "get_sanitized_anchors", None)
+            anchors = (
+                get_san_anchors()
+                if callable(get_san_anchors)
+                else self.daemon.db.get_anchors()
+            )
             pairs = self.daemon.db.list_eval_diversity_pairs(
                 primary_metric=policy.primary_metric
             )
@@ -1109,6 +1170,7 @@ class PortfolioOrchestrator:
 
         prev_round_id = self.daemon._active_round_id
         self.daemon._active_round_id = round_id
+        staged_mem_root: Path | None = None
         try:
             with self._scoped_broker_token(BrokerTokenContext(role="coordinator")) as coord_token:
                 branches = self.daemon.db.list_branches()
@@ -1134,6 +1196,13 @@ class PortfolioOrchestrator:
                     shared_memory_dir=self.daemon.paths.shared_memory_dir,
                     branch_memory_dirs=branch_memory_dirs,
                 )
+                if ctx.branch_memory_dirs:
+                    first_staged = next(iter(ctx.branch_memory_dirs.values()))
+                    cand_root = first_staged.parent.parent
+                    scratch_res = self.daemon.paths.scratch_dir.expanduser().resolve()
+                    with contextlib.suppress(OSError, ValueError):
+                        if cand_root.expanduser().resolve().is_relative_to(scratch_res):
+                            staged_mem_root = cand_root
                 if round_id >= 1 or self.daemon.db.count_evals() > 0:
                     self.refresh_verified_evidence(round_id=round_id)
                 findings_path = self.daemon.paths.shared_findings_path()
@@ -1155,7 +1224,7 @@ class PortfolioOrchestrator:
                     branch_specs=policy.portfolio_branch_specs,
                     shared_findings_path=findings_path if has_findings else None,
                     verified_evidence_path=evidence_path if has_evidence else None,
-                    branch_memory_dirs=branch_memory_dirs or None,
+                    branch_memory_dirs=ctx.branch_memory_dirs or None,
                     remaining_budget=remaining_budget,
                     remaining_evals=remaining_evals,
                     shared_eda_enabled=bool(policy.shared_eda_enabled),
@@ -1183,6 +1252,8 @@ class PortfolioOrchestrator:
                             self.daemon.ledger.refresh_ro_mirror()
                 return res
         finally:
+            if staged_mem_root is not None and not os.path.islink(staged_mem_root):
+                shutil.rmtree(staged_mem_root, ignore_errors=True)
             self.daemon._active_round_id = prev_round_id
 
     def persist_round_cost_spent(self, branch_id: str, round_id: int) -> float:
@@ -1279,6 +1350,7 @@ class PortfolioOrchestrator:
                 BrokerTokenContext(role="branch", branch_id=branch_id)
             ) as branch_token:
                 consecutive_noop_errors = 0
+                consecutive_noops = 0
                 while True:
                     if self.daemon.stop_requested or self.daemon.is_branch_stop_requested(
                         branch_id
@@ -1458,12 +1530,20 @@ class PortfolioOrchestrator:
                     consecutive_noop_errors = 0
 
                     if evals_delta == 0 and decisions_delta == 0 and not workspace_changed:
-                        break
+                        consecutive_noops += 1
+                        if consecutive_noops >= 3:
+                            break
+                    else:
+                        consecutive_noops = 0
         except Exception:
             unhandled_error = True
             raise
         finally:
             self.daemon._clear_branch_round_base_cost(branch_id)
+            cancel_jobs_fn = getattr(self.daemon, "cancel_branch_jobs", None)
+            if callable(cancel_jobs_fn):
+                with contextlib.suppress(Exception):
+                    cancel_jobs_fn(branch_id)
             with contextlib.suppress(Exception):
                 self.daemon.lease_manager.release_branch_leases(branch_id)
 
@@ -1552,7 +1632,7 @@ class PortfolioOrchestrator:
 
         best_eval_id = self.daemon.db.get_best_eval_id()
         best_rec = self.daemon.db.get_eval(best_eval_id) if best_eval_id is not None else None
-        if best_rec is None:
+        if best_rec is None or best_rec.phase == "baseline":
             research_evals = self.daemon.db.list_evals(phase="research")
             best_rec = _select_best_receipt(
                 research_evals,
@@ -1588,11 +1668,22 @@ class PortfolioOrchestrator:
             "winner_branch_id": winner_branch_id,
             "winner_commit": winner_commit,
         }
+        sanitized_complete_payload: dict[str, Any] | None = None
+        if policy.feedback_mode != FeedbackMode.FULL:
+            sanitized_complete_payload = {
+                "stop_reason": stop_reason,
+                "best_eval_id": None,
+                "winner_branch_id": None,
+                "winner_commit": None,
+                "redacted": True,
+                "feedback_mode": policy.feedback_mode.value,
+            }
         self.daemon.ledger.record_portfolio_event(
             "portfolio_campaign_completed",
             complete_payload,
             lab_id=policy.lab_id,
             isolation_tier=isolation_tier,
+            sanitized_payload=sanitized_complete_payload,
         )
         if winner_branch_id is not None and best_eval_id is not None:
             winner_summary = f"winner={winner_branch_id} eval=#{best_eval_id}"
@@ -1780,9 +1871,19 @@ class PortfolioOrchestrator:
                                         stop_reason = "coordinator_no_branches"
                                     proceed_to_rounds = False
                                 else:
-                                    current_round = max(1, int(self.daemon.db.max_round_id()))
+                                    next_r = self._next_runnable_round(min_round=1)
+                                    current_round = (
+                                        next_r
+                                        if next_r is not None
+                                        else max(1, int(self.daemon.db.max_round_id()))
+                                    )
                         else:
-                            current_round = max(1, current_round)
+                            next_r = self._next_runnable_round(min_round=1)
+                            current_round = (
+                                next_r
+                                if next_r is not None
+                                else max(1, current_round)
+                            )
 
                         # Step B & C: Main Multi-Round Successive Halving Loop
                         while proceed_to_rounds:
@@ -1931,23 +2032,12 @@ class PortfolioOrchestrator:
                                 error_msg = barrier_res.error
                                 break
 
-                            next_round = int(self.daemon.db.max_round_id())
-                            if next_round > current_round:
-                                next_branch_map = {
-                                    b.branch_id: b for b in self.daemon.db.list_branches()
-                                }
-                                next_allocs = self.daemon.db.list_round_allocations(
-                                    round_id=next_round
-                                )
-                                has_next_work = any(
-                                    a.status == "pending"
-                                    and (br := next_branch_map.get(a.branch_id)) is not None
-                                    and br.state not in _TERMINAL_BRANCH_STATES
-                                    for a in next_allocs
-                                )
-                                if has_next_work:
-                                    current_round = next_round
-                                    continue
+                            next_round = self._next_runnable_round(
+                                min_round=current_round + 1
+                            )
+                            if next_round is not None:
+                                current_round = next_round
+                                continue
 
                             stop_reason = "agent_completed"
                             break

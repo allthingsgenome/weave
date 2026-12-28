@@ -332,7 +332,7 @@ def _seed_portfolio_lab(
             ledger.append_decision(dec)
 
         t0 = datetime.now(UTC)
-        note = db.insert_steering_note(
+        note, _ = ledger.append_steering_note(
             lab_id=lab_id,
             message="prioritize low latency conv blocks",
             author="operator",

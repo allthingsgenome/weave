@@ -14,6 +14,7 @@ import posixpath
 import re
 import secrets
 import shlex
+import shutil
 import signal
 import socket
 import stat
@@ -92,6 +93,7 @@ from weave.paths import (
     assert_contained_within,
     assert_no_symlinks,
     atomic_write_text,
+    copy_tree_nofollow,
     hash_directory_tree,
     open_dir_nofollow,
     validate_branch_id,
@@ -213,15 +215,93 @@ class BudgetAmendmentResult(BaseModel):
     ledger_seq: int | None = None
 
 
+def _read_control_token_safe(sock_path: Path) -> str | None:
+    """Safely read `control.token` next to `sock_path` via `O_NOFOLLOW | O_NONBLOCK`."""
+    token_path = sock_path.parent / "control.token"
+    if not os.path.lexists(token_path) or os.path.islink(token_path):
+        return None
+    try:
+        fd = os.open(token_path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    except OSError:
+        return None
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode) or st.st_size > 4096:
+            return None
+        raw = os.read(fd, 4096)
+    except OSError:
+        return None
+    finally:
+        with contextlib.suppress(OSError):
+            os.close(fd)
+    try:
+        tok = raw.decode("utf-8").strip()
+    except UnicodeDecodeError:
+        return None
+    return tok or None
+
+
+def _is_daemon_lock_held(lock_path: Path) -> bool:
+    """Return True if another daemon holds an exclusive `flock` on `daemon.lock`."""
+    if not os.path.lexists(lock_path) or os.path.islink(lock_path):
+        return False
+    try:
+        fd = os.open(lock_path, os.O_RDWR | os.O_NOFOLLOW)
+    except OSError:
+        return False
+    try:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError as exc:
+            return exc.errno in (errno.EACCES, errno.EAGAIN)
+        with contextlib.suppress(OSError):
+            fcntl.flock(fd, fcntl.LOCK_UN)
+        return False
+    finally:
+        with contextlib.suppress(OSError):
+            os.close(fd)
+
+
+def _acquire_daemon_lock(lock_path: Path) -> int:
+    """Acquire non-blocking exclusive `fcntl.flock` on `daemon.lock`; fail closed if held."""
+    if os.path.islink(lock_path):
+        raise SymlinkViolationError(f"Symlink disallowed at daemon lock path: {lock_path}")
+    lock_path.parent.mkdir(parents=True, exist_ok=True)
+    fd = os.open(lock_path, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600)
+    try:
+        os.fchmod(fd, 0o600)
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError as exc:
+            if exc.errno in (errno.EACCES, errno.EAGAIN):
+                raise RuntimeError(
+                    f"Another LabDaemon is already active (exclusive lock held: {lock_path})"
+                ) from exc
+            raise
+        with contextlib.suppress(OSError):
+            os.ftruncate(fd, 0)
+            os.lseek(fd, 0, os.SEEK_SET)
+            os.write(fd, f"{os.getpid()}\n".encode("ascii"))
+        return fd
+    except BaseException:
+        with contextlib.suppress(OSError):
+            os.close(fd)
+        raise
+
+
 def _probe_control_sock_active(sock_path: Path, *, timeout_s: float = 0.5) -> bool:
     """Return True if a live `LabDaemon` responds to `ping` on `control.sock`."""
     if not os.path.lexists(sock_path) or os.path.islink(sock_path):
         return False
+    tok = _read_control_token_safe(sock_path)
+    req_payload: dict[str, Any] = {"action": "ping"}
+    if tok is not None:
+        req_payload["token"] = tok
     sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
     try:
         sock.settimeout(timeout_s)
         sock.connect(str(sock_path))
-        sock.sendall(b'{"action":"ping"}\n')
+        sock.sendall((json.dumps(req_payload) + "\n").encode("utf-8"))
         chunks: list[bytes] = []
         total = 0
         while total < 4096:
@@ -236,7 +316,14 @@ def _probe_control_sock_active(sock_path: Path, *, timeout_s: float = 0.5) -> bo
         if not line:
             return False
         parsed = json.loads(line.decode("utf-8"))
-        return isinstance(parsed, dict) and parsed.get("ok") is True
+        if not isinstance(parsed, dict):
+            return False
+        if parsed.get("ok") is True:
+            return True
+        return (
+            parsed.get("ok") is False
+            and "unauthorized" in str(parsed.get("error", "")).lower()
+        )
     except (OSError, TimeoutError, UnicodeDecodeError, json.JSONDecodeError):
         return False
     finally:
@@ -378,7 +465,8 @@ def amend_lab_budget(
     )
 
     control_sock = paths.run_dir / "control.sock"
-    if _probe_control_sock_active(control_sock):
+    daemon_lock = paths.run_dir / "daemon.lock"
+    if _is_daemon_lock_held(daemon_lock) or _probe_control_sock_active(control_sock):
         raise RuntimeError(
             f"Cannot amend policy for lab {paths.lab_home.name!r} while a daemon is actively "
             "running; stop the active campaign before running `weave resume`."
@@ -395,7 +483,7 @@ def amend_lab_budget(
                 f"Another policy amendment is currently in progress for {paths.lab_home.name!r}"
             ) from exc
 
-        if _probe_control_sock_active(control_sock):
+        if _is_daemon_lock_held(daemon_lock) or _probe_control_sock_active(control_sock):
             raise RuntimeError(
                 f"Cannot amend policy for lab {paths.lab_home.name!r} while a daemon is actively "
                 "running; stop the active campaign before running `weave resume`."
@@ -716,6 +804,7 @@ class _TrackedExecJob:
         color_slot: int | None = None,
         worktree_dir: Path | None = None,
         ephemeral_local: bool = False,
+        staging_dir: Path | None = None,
     ) -> None:
         self.job_id = job_id
         self.lease_id = lease_id
@@ -735,6 +824,7 @@ class _TrackedExecJob:
         self.color_slot = color_slot
         self.worktree_dir = worktree_dir
         self.ephemeral_local = ephemeral_local
+        self.staging_dir = staging_dir
         self.detached = False
         self.live_telemetry_enabled = False
         self.telemetry_stop = threading.Event()
@@ -1140,6 +1230,7 @@ class LabDaemon(PortfolioBrokerHandler):
         self._egress_proxy: HostEgressProxy | None = None
         self._llm_relay: HostLlmRelay | None = None
         self._broker_server: LabBrokerServer | None = None
+        self._daemon_lock_fd: int | None = None
         self._broker_token: str = secrets.token_urlsafe(32)
 
         self._jobs: dict[str, _TrackedExecJob] = {}
@@ -1204,6 +1295,10 @@ class LabDaemon(PortfolioBrokerHandler):
     @property
     def control_sock(self) -> Path:
         return self.paths.run_dir / "control.sock"
+
+    @property
+    def daemon_lock_path(self) -> Path:
+        return self.paths.run_dir / "daemon.lock"
 
     @property
     def llm_relay_sock(self) -> Path | None:
@@ -1566,28 +1661,41 @@ class LabDaemon(PortfolioBrokerHandler):
         """Fail closed if host `policy.json`/`policy.sha256` or ledger chains are corrupted."""
         disk_policy = self._load_and_verify_disk_policy()
         if self._ledger is not None:
-            ok, count, err = self._ledger.verify_chain(None)
-            if not ok:
-                raise ValueError(
-                    f"Corrupted host ledger {self.paths.ledger_path} "
-                    f"(verified={count}): {err}"
+            with self._ledger._lock:
+                ok, count, err = self._ledger.verify_chain(
+                    None,
+                    expected_lab_id=disk_policy.lab_id,
                 )
-            db_has_records = self._db is not None and (
-                self._db.count_evals() > 0 or bool(self._db.list_decisions())
-            )
-            if disk_policy.feedback_mode in (FeedbackMode.LADDER, FeedbackMode.THRESHOLDOUT) and (
-                self.paths.sanitized_ledger_path.exists()
-                or os.path.islink(self.paths.sanitized_ledger_path)
-                or db_has_records
-            ):
-                ok_san, count_san, err_san = self._ledger.verify_chain(
-                    self.paths.sanitized_ledger_path
-                )
-                if not ok_san:
+                if not ok:
                     raise ValueError(
-                        f"Corrupted sanitized ledger {self.paths.sanitized_ledger_path} "
-                        f"(verified={count_san}): {err_san}"
+                        f"Corrupted host ledger {self.paths.ledger_path} "
+                        f"(verified={count}): {err}"
                     )
+                db_has_records = self._ledger._db_has_ledgered_records()
+                if disk_policy.feedback_mode in (
+                    FeedbackMode.LADDER,
+                    FeedbackMode.THRESHOLDOUT,
+                ) and (
+                    self.paths.sanitized_ledger_path.exists()
+                    or os.path.islink(self.paths.sanitized_ledger_path)
+                    or db_has_records
+                    or count > 0
+                ):
+                    ok_san, count_san, err_san = self._ledger.verify_chain(
+                        self.paths.sanitized_ledger_path,
+                        expected_lab_id=disk_policy.lab_id,
+                    )
+                    if not ok_san:
+                        raise ValueError(
+                            f"Corrupted sanitized ledger {self.paths.sanitized_ledger_path} "
+                            f"(verified={count_san}): {err_san}"
+                        )
+                    parity_err = self._ledger.verify_sanitized_parity()
+                    if parity_err is not None:
+                        raise ValueError(
+                            f"Corrupted sanitized ledger {self.paths.sanitized_ledger_path}: "
+                            f"{parity_err}"
+                        )
         return disk_policy
 
     def _set_integrity_error(self, exc: Exception) -> None:
@@ -1723,39 +1831,50 @@ class LabDaemon(PortfolioBrokerHandler):
                 return self
 
             self.paths.ensure_dirs(create_worktree=False)
-            self._stop_requested = False
-            self._stop_reason = None
-            self._agent_stop_requested = False
-            self._stop_event.clear()
-            with self._waits_lock:
-                self._wait_stops.clear()
-                self._wait_owners.clear()
-                self._active_waits.clear()
-                self._unlink_capacity_wait_file()
-            self._integrity_error = None
-            self._branch_stop_flags.clear()
-            self._branch_round_base_cost.clear()
-            self._branch_budget_locks.clear()
-            with self._telemetry_lock:
-                self._session_turn_count = 0
-                self._session_context_tokens = 0
-                self._session_context_window = None
-                self._session_tokens_in = 0
-                self._session_tokens_cached = 0
-                self._session_tokens_out = 0
-                self._session_api_cost_usd = 0.0
-                self._session_max_turns = None
-                self._branch_telemetry.clear()
-            with self._adapters_lock:
-                self._active_adapters.clear()
-                self._active_adapters_snapshot = ()
-            self._broker_token = secrets.token_urlsafe(32)
-
-            policy = self._load_and_verify_disk_policy()
-            self._policy = policy
-            self._policy_sha256 = policy.canonical_sha256()
+            lock_fd = _acquire_daemon_lock(self.daemon_lock_path)
+            if _probe_control_sock_active(self.control_sock):
+                with contextlib.suppress(OSError):
+                    fcntl.flock(lock_fd, fcntl.LOCK_UN)
+                with contextlib.suppress(OSError):
+                    os.close(lock_fd)
+                raise RuntimeError(
+                    f"Another LabDaemon is already active on {self.control_sock}"
+                )
+            self._daemon_lock_fd = lock_fd
 
             try:
+                self._stop_requested = False
+                self._stop_reason = None
+                self._agent_stop_requested = False
+                self._stop_event.clear()
+                with self._waits_lock:
+                    self._wait_stops.clear()
+                    self._wait_owners.clear()
+                    self._active_waits.clear()
+                    self._unlink_capacity_wait_file()
+                self._integrity_error = None
+                self._branch_stop_flags.clear()
+                self._branch_round_base_cost.clear()
+                self._branch_budget_locks.clear()
+                with self._telemetry_lock:
+                    self._session_turn_count = 0
+                    self._session_context_tokens = 0
+                    self._session_context_window = None
+                    self._session_tokens_in = 0
+                    self._session_tokens_cached = 0
+                    self._session_tokens_out = 0
+                    self._session_api_cost_usd = 0.0
+                    self._session_max_turns = None
+                    self._branch_telemetry.clear()
+                with self._adapters_lock:
+                    self._active_adapters.clear()
+                    self._active_adapters_snapshot = ()
+                self._broker_token = secrets.token_urlsafe(32)
+
+                policy = self._load_and_verify_disk_policy()
+                self._policy = policy
+                self._policy_sha256 = policy.canonical_sha256()
+
                 self._db = _DaemonLabDB(
                     self.paths.db_path,
                     on_egress_audit=self._on_egress_audit_event,
@@ -1830,6 +1949,7 @@ class LabDaemon(PortfolioBrokerHandler):
                     n_bootstrap_resamples=self._n_bootstrap_resamples,
                     seed=self._seed,
                     policy_lock=self._policy_amend_lock,
+                    has_active_local_worktree_writer=self.has_active_local_worktree_writer,
                 )
 
                 self._control_server = LabControlServer(
@@ -2101,6 +2221,13 @@ class LabDaemon(PortfolioBrokerHandler):
                 self._active_adapters_snapshot = ()
             self._portfolio = None
             self._active_round_id = None
+            if self._daemon_lock_fd is not None:
+                lock_fd = self._daemon_lock_fd
+                self._daemon_lock_fd = None
+                with contextlib.suppress(OSError):
+                    fcntl.flock(lock_fd, fcntl.LOCK_UN)
+                with contextlib.suppress(OSError):
+                    os.close(lock_fd)
 
     def __enter__(self) -> LabDaemon:
         return self.start()
@@ -2540,30 +2667,13 @@ class LabDaemon(PortfolioBrokerHandler):
 
             note_rec = None
             if clean_note is not None:
-                self.ledger.assert_mirror_paths_safe()
-                inserted = self.db.insert_steering_note(
+                note_rec, note_entry = self.ledger.append_steering_note(
                     lab_id=policy.lab_id,
                     author=clean_author,
                     target_branch=clean_branch,
                     message=clean_note,
-                )
-                note_payload: dict[str, Any] = {
-                    "event": "steering_note",
-                    "note_id": inserted.note_id,
-                    "author": inserted.author,
-                    "target_branch": inserted.target_branch,
-                    "message": inserted.message,
-                }
-                note_entry = self.ledger.append_event(
-                    "event",
-                    policy.lab_id,
-                    note_payload,
                     isolation_tier=self._current_isolation_tier(),
-                    timestamp=inserted.created_at,
                 )
-                assert inserted.note_id is not None
-                self.db.update_steering_note_seq(inserted.note_id, note_entry.seq)
-                note_rec = inserted.model_copy(update={"ledger_seq": note_entry.seq})
 
                 branch_desc = f" branch={clean_branch}" if clean_branch else ""
                 preview = " ".join(clean_note.splitlines()).strip()
@@ -3453,12 +3563,74 @@ class LabDaemon(PortfolioBrokerHandler):
                         "(allow_high_burn=False)"
                     )
 
+    def _snapshot_branch_memory_dirs(
+        self,
+        branch_memory_dirs: Mapping[str, Path] | None = None,
+        *,
+        staging_root: Path | None = None,
+    ) -> tuple[dict[str, Path], Path | None]:
+        """Snapshot branch `memory/` trees into a Zone 1 `0o700` dir via `copy_tree_nofollow`."""
+        sources: dict[str, Path] = {}
+        if branch_memory_dirs is not None:
+            for bid, raw_path in sorted(branch_memory_dirs.items()):
+                safe_bid = validate_branch_id(bid)
+                sources[safe_bid] = raw_path.expanduser()
+        elif self._db is not None:
+            for br in self._db.list_branches():
+                safe_bid = validate_branch_id(br.branch_id)
+                sources[safe_bid] = self.paths.branch_worktree_dir(safe_bid) / "memory"
+
+        if not sources:
+            return {}, None
+
+        created_root = staging_root is None
+        root = (
+            staging_root
+            if staging_root is not None
+            else self.paths.scratch_dir / f"coord_mem_{uuid.uuid4().hex[:8]}"
+        )
+        staged: dict[str, Path] = {}
+        root_initialized = False
+        try:
+            for safe_bid, src_mem in sources.items():
+                if os.path.islink(src_mem):
+                    raise SymlinkViolationError(
+                        f"Symlink disallowed in branch memory directory: {src_mem}"
+                    )
+                if not os.path.lexists(src_mem):
+                    continue
+                st = os.lstat(src_mem)
+                if not stat.S_ISDIR(st.st_mode):
+                    continue
+                if not root_initialized:
+                    if os.path.islink(root):
+                        raise SymlinkViolationError(
+                            f"Symlink disallowed at memory staging dir: {root}"
+                        )
+                    root.mkdir(parents=True, exist_ok=True)
+                    os.chmod(root, 0o700)
+                    root_initialized = True
+                dst_mem = root / safe_bid / "memory"
+                copy_tree_nofollow(src_mem, dst_mem, anchor_root=root)
+                os.chmod(dst_mem.parent, 0o700)
+                os.chmod(dst_mem, 0o700)
+                staged[safe_bid] = dst_mem
+        except BaseException:
+            if created_root and root_initialized and not os.path.islink(root):
+                shutil.rmtree(root, ignore_errors=True)
+            raise
+
+        if not root_initialized:
+            return {}, None
+        return staged, root
+
     def _build_local_exec_mounts(
         self,
         *,
         worktree_dir: Path | None = None,
         branch_id: str | None = None,
         role: str = "single",
+        coord_mem_staging_root: Path | None = None,
     ) -> list[MountSpec]:
         prepared = self._resolve_prepared_splits()
         effective_wt = worktree_dir if worktree_dir is not None else self.paths.worktree_dir
@@ -3526,16 +3698,17 @@ class LabDaemon(PortfolioBrokerHandler):
                 )
             )
         if role == "coordinator" and self._db is not None:
-            for br in self._db.list_branches():
-                mem_dir = self.paths.branch_worktree_dir(br.branch_id) / "memory"
-                if mem_dir.is_dir() and not os.path.islink(mem_dir):
-                    mounts.append(
-                        MountSpec(
-                            host_path=mem_dir,
-                            container_path=f"/lab/branches/{br.branch_id}/memory",
-                            read_only=True,
-                        )
+            staged_mems, _ = self._snapshot_branch_memory_dirs(
+                staging_root=coord_mem_staging_root
+            )
+            for safe_bid, staged_mem_dir in sorted(staged_mems.items()):
+                mounts.append(
+                    MountSpec(
+                        host_path=staged_mem_dir,
+                        container_path=f"/lab/branches/{safe_bid}/memory",
+                        read_only=True,
                     )
+                )
         _ = branch_id
         return mounts
 
@@ -3859,7 +4032,14 @@ class LabDaemon(PortfolioBrokerHandler):
                             self.lease_manager.touch_activity(job.lease_id)
                         last_touch = now_m
                 else:
-                    # Leave downloads + _finalize_exec_job to _handle_exec_status to prevent races.
+                    try:
+                        self._finalize_detached_job_if_terminal(job, status, blocking=False)
+                    except Exception as exc:
+                        logger.warning(
+                            "Auto-finalization stage-out error for detached job %s: %s",
+                            job.job_id,
+                            exc,
+                        )
                     break
 
         thr = threading.Thread(
@@ -3869,6 +4049,85 @@ class LabDaemon(PortfolioBrokerHandler):
         )
         job.telemetry_thread = thr
         thr.start()
+
+    def _finalize_detached_job_if_terminal(
+        self,
+        job: _TrackedExecJob,
+        status: JobStatus,
+        *,
+        blocking: bool = True,
+    ) -> bool:
+        """Atomically stage-out downloads and finalize a terminal detached job exactly once."""
+        if status.state not in _TERMINAL_JOB_STATES:
+            return False
+        acquired = job.finalize_lock.acquire(blocking=blocking)
+        if not acquired:
+            return False
+        try:
+            with job.lock:
+                if job.finalized:
+                    return False
+                job.finalizing = True
+            try:
+                if status.state == JobState.SUCCEEDED and job.backend != "local":
+                    anchor = (
+                        job.worktree_dir
+                        if job.worktree_dir is not None
+                        else self.paths.worktree_dir
+                    )
+                    for remote_src, local_dl in job.resolved_downloads:
+                        dir_fd = open_dir_nofollow(
+                            local_dl.parent, create=True, anchor_root=anchor
+                        )
+                        os.close(dir_fd)
+                        _call_stage_out(
+                            job.connector,
+                            job.handle,
+                            remote_src,
+                            local_dl,
+                            anchor_root=anchor,
+                        )
+            finally:
+                try:
+                    self._finalize_exec_job(
+                        job,
+                        status,
+                        sync_final_mirror=(status.state == JobState.SUCCEEDED),
+                    )
+                finally:
+                    with job.lock:
+                        job.finalizing = False
+            return True
+        finally:
+            job.finalize_lock.release()
+
+    def has_active_local_worktree_writer(self, worktree_dir: Path) -> bool:
+        """Return True if any live local job currently holds RW access to `worktree_dir`."""
+        target = worktree_dir.expanduser().resolve()
+        with self._jobs_lock:
+            tracked_jobs = list(self._jobs.values())
+        for job in tracked_jobs:
+            if job.backend != "local":
+                continue
+            with job.lock:
+                if job.finalized or job.cancelled:
+                    continue
+            job_wt = (
+                job.worktree_dir if job.worktree_dir is not None else self.paths.worktree_dir
+            ).expanduser().resolve()
+            if job_wt != target:
+                continue
+            # If the OS process already finished before the poller ticked, auto-finalize it.
+            try:
+                status = job.connector.poll(job.ref)
+            except Exception:
+                return True
+            if status.state in _TERMINAL_JOB_STATES:
+                with contextlib.suppress(Exception):
+                    self._finalize_detached_job_if_terminal(job, status, blocking=True)
+                continue
+            return True
+        return False
 
     def _finalize_exec_job(
         self,
@@ -3961,6 +4220,9 @@ class LabDaemon(PortfolioBrokerHandler):
                             job.job_id,
                             estimated_cost=job_cost,
                         )
+                if job.staging_dir is not None and not os.path.islink(job.staging_dir):
+                    shutil.rmtree(job.staging_dir, ignore_errors=True)
+                    job.staging_dir = None
         if (
             transitioned_finalized
             and job.branch_id is not None
@@ -4018,41 +4280,7 @@ class LabDaemon(PortfolioBrokerHandler):
         self._assert_job_access(job, auth_ctx)
         status = job.connector.poll(job.ref)
         if status.state in _TERMINAL_JOB_STATES:
-            with job.finalize_lock:
-                with job.lock:
-                    already_finalized = job.finalized
-                    if not already_finalized:
-                        job.finalizing = True
-                if not already_finalized:
-                    try:
-                        if status.state == JobState.SUCCEEDED and job.backend != "local":
-                            anchor = (
-                                job.worktree_dir
-                                if job.worktree_dir is not None
-                                else self.paths.worktree_dir
-                            )
-                            for remote_src, local_dl in job.resolved_downloads:
-                                dir_fd = open_dir_nofollow(
-                                    local_dl.parent, create=True, anchor_root=anchor
-                                )
-                                os.close(dir_fd)
-                                _call_stage_out(
-                                    job.connector,
-                                    job.handle,
-                                    remote_src,
-                                    local_dl,
-                                    anchor_root=anchor,
-                                )
-                    finally:
-                        try:
-                            self._finalize_exec_job(
-                                job,
-                                status,
-                                sync_final_mirror=(status.state == JobState.SUCCEEDED),
-                            )
-                        finally:
-                            with job.lock:
-                                job.finalizing = False
+            self._finalize_detached_job_if_terminal(job, status, blocking=True)
         else:
             if not job.ephemeral_local:
                 with contextlib.suppress(Exception):
@@ -4087,19 +4315,11 @@ class LabDaemon(PortfolioBrokerHandler):
             "bytes": len(chunk),
         }
 
-    def _handle_exec_cancel(
-        self, params: dict[str, Any], auth_ctx: BrokerTokenContext | None = None
-    ) -> dict[str, Any]:
-        job_id = str(params.get("job_id", "")).strip()
-        if not job_id:
-            raise ValueError("exec cancel requires non-empty 'job_id'")
-        with self._jobs_lock:
-            job = self._jobs.get(job_id)
-        if job is None:
-            raise KeyError(f"Unknown job_id: {job_id}")
-        if auth_ctx is not None:
-            self._assert_job_access(job, auth_ctx)
+    def _cancel_tracked_job(self, job: _TrackedExecJob) -> bool:
+        """Cancel and finalize a single tracked job; return True if newly cancelled."""
         with job.lock:
+            if job.finalized:
+                return False
             job.cancelled = True
             job.telemetry_stop.set()
         try:
@@ -4119,11 +4339,49 @@ class LabDaemon(PortfolioBrokerHandler):
             else:
                 self.lease_manager.terminate_lease(job.lease_id, final_state=LeaseState.TERMINATED)
         finally:
-            self._finalize_exec_job(
-                job,
-                JobStatus(job_id=job_id, state=JobState.CANCELLED, exit_code=-15),
-                sync_final_mirror=False,
-            )
+            with job.finalize_lock:
+                self._finalize_exec_job(
+                    job,
+                    JobStatus(job_id=job.job_id, state=JobState.CANCELLED, exit_code=-15),
+                    sync_final_mirror=False,
+                )
+        return True
+
+    def cancel_branch_jobs(self, branch_id: str) -> int:
+        """Cancel and finalize all live tracked exec jobs belonging to `branch_id`."""
+        safe_branch = validate_branch_id(branch_id)
+        with self._jobs_lock:
+            branch_jobs = [j for j in self._jobs.values() if j.branch_id == safe_branch]
+        cancelled_count = 0
+        for job in branch_jobs:
+            with job.lock:
+                if job.finalized:
+                    continue
+            try:
+                if self._cancel_tracked_job(job):
+                    cancelled_count += 1
+            except Exception as exc:
+                logger.warning(
+                    "Failed to cancel branch %s job %s: %s",
+                    safe_branch,
+                    job.job_id,
+                    exc,
+                )
+        return cancelled_count
+
+    def _handle_exec_cancel(
+        self, params: dict[str, Any], auth_ctx: BrokerTokenContext | None = None
+    ) -> dict[str, Any]:
+        job_id = str(params.get("job_id", "")).strip()
+        if not job_id:
+            raise ValueError("exec cancel requires non-empty 'job_id'")
+        with self._jobs_lock:
+            job = self._jobs.get(job_id)
+        if job is None:
+            raise KeyError(f"Unknown job_id: {job_id}")
+        if auth_ctx is not None:
+            self._assert_job_access(job, auth_ctx)
+        self._cancel_tracked_job(job)
         return {"job_id": job_id, "cancelled": True, "state": JobState.CANCELLED.value}
 
     @staticmethod
@@ -4282,6 +4540,7 @@ class LabDaemon(PortfolioBrokerHandler):
         branch_id: str | None = None,
         remote_work_dir: str | None = None,
         role: str = "single",
+        coord_mem_staging_root: Path | None = None,
     ) -> JobSpec:
         effective_wt = worktree_dir if worktree_dir is not None else self.paths.worktree_dir
         effective_remote_wd = remote_work_dir or handle.work_dir
@@ -4330,6 +4589,7 @@ class LabDaemon(PortfolioBrokerHandler):
                     worktree_dir=effective_wt,
                     branch_id=branch_id,
                     role=role,
+                    coord_mem_staging_root=coord_mem_staging_root,
                 ),
                 network_none=True,
                 egress_sock=self.egress_sock if use_egress else None,
@@ -4947,6 +5207,11 @@ class LabDaemon(PortfolioBrokerHandler):
         if not ephemeral_local:
             self.lease_manager.begin_job(handle.lease_id, job_id)
         mirror_worker: CheckpointMirrorWorker | None = None
+        coord_mem_staging: Path | None = (
+            self.paths.scratch_dir / f"coord_exec_mem_{job_id}"
+            if (backend == "local" and auth_ctx.role == "coordinator")
+            else None
+        )
         try:
             job_spec = self._build_exec_job_spec(
                 job_id=job_id,
@@ -4964,6 +5229,7 @@ class LabDaemon(PortfolioBrokerHandler):
                 branch_id=effective_branch_id,
                 remote_work_dir=remote_work_dir,
                 role=auth_ctx.role,
+                coord_mem_staging_root=coord_mem_staging,
             )
             if remote_ckpt_dir is not None and local_sync_dir is not None and backend != "local":
                 mirror_worker = self._start_checkpoint_mirror(
@@ -4978,6 +5244,8 @@ class LabDaemon(PortfolioBrokerHandler):
                 )
             ref = connector.submit(handle, job_spec)
         except BaseException:
+            if coord_mem_staging is not None and not os.path.islink(coord_mem_staging):
+                shutil.rmtree(coord_mem_staging, ignore_errors=True)
             if mirror_worker is not None:
                 with contextlib.suppress(Exception):
                     mirror_worker.stop(timeout_s=1.0)
@@ -5007,6 +5275,11 @@ class LabDaemon(PortfolioBrokerHandler):
             color_slot=effective_color_slot,
             worktree_dir=effective_wt,
             ephemeral_local=ephemeral_local,
+            staging_dir=(
+                coord_mem_staging
+                if (coord_mem_staging is not None and coord_mem_staging.exists())
+                else None
+            ),
         )
         with self._jobs_lock:
             self._jobs[job_id] = tracked
@@ -5378,7 +5651,19 @@ class LabDaemon(PortfolioBrokerHandler):
         action = DecisionAction(str(raw_action).strip().lower())
         rationale = str(params.get("rationale") or "")
         raw_eval_id = params.get("eval_id")
-        eval_id = int(raw_eval_id) if raw_eval_id is not None else None
+        eval_id: int | None = None
+        linked_ev: EvalReceipt | None = None
+        if raw_eval_id is not None:
+            if isinstance(raw_eval_id, bool):
+                raise ValueError(f"eval_id must be a positive integer, got {raw_eval_id!r}")
+            eval_id = int(raw_eval_id)
+            if eval_id < 1:
+                raise ValueError(f"eval_id must be >= 1, got {eval_id}")
+            linked_ev = self.db.get_eval(eval_id)
+            if linked_ev is None:
+                raise ValueError(
+                    f"Unknown eval_id #{eval_id}: evaluation does not exist in LabDB"
+                )
         promote = bool(params.get("promote", False))
 
         effective_branch_id: str | None = None
@@ -5396,17 +5681,15 @@ class LabDaemon(PortfolioBrokerHandler):
             assert auth_ctx.branch_id is not None
             effective_branch_id = auth_ctx.branch_id
             _, _, active_round_id = self._require_active_branch_scope(effective_branch_id)
-            if eval_id is not None:
-                linked_ev = self.db.get_eval(eval_id)
-                if (
-                    linked_ev is not None
-                    and linked_ev.branch_id is not None
-                    and linked_ev.branch_id != effective_branch_id
-                ):
-                    raise PermissionError(
-                        f"Branch {effective_branch_id!r} cannot reference eval #{eval_id} "
-                        f"owned by sibling branch {linked_ev.branch_id!r}"
-                    )
+            if (
+                linked_ev is not None
+                and linked_ev.branch_id is not None
+                and linked_ev.branch_id != effective_branch_id
+            ):
+                raise PermissionError(
+                    f"Branch {effective_branch_id!r} cannot reference eval #{eval_id} "
+                    f"owned by sibling branch {linked_ev.branch_id!r}"
+                )
             target_ws = self.workspace.for_branch(effective_branch_id)
 
         with self._decide_lock:
@@ -5905,6 +6188,12 @@ class CampaignEngine:
             if branch_id is not None
             else self.daemon.build_meter_snapshot
         )
+        staged_branch_memory_dirs: dict[str, Path] = {}
+        if branch_memory_dirs:
+            staged_branch_memory_dirs, _ = self.daemon._snapshot_branch_memory_dirs(
+                branch_memory_dirs
+            )
+
         ctx_kwargs: dict[str, Any] = {
             "lab_id": self.daemon.policy.lab_id,
             "session_mode": session_mode,
@@ -5931,7 +6220,7 @@ class CampaignEngine:
             "lab_home": self.daemon.paths.lab_home,
             "branch_id": branch_id,
             "shared_memory_dir": shared_memory_dir,
-            "branch_memory_dirs": dict(branch_memory_dirs) if branch_memory_dirs else {},
+            "branch_memory_dirs": staged_branch_memory_dirs,
             "initial_meter": self.daemon.build_meter_snapshot(branch_id=branch_id),
             "meter_provider": meter_provider,
         }
@@ -6296,11 +6585,36 @@ class CampaignEngine:
                 }
                 anchors["auto_baseline"] = anchor_payload
                 self.daemon.ledger.write_anchors(anchors)
+                sanitized_anchor_event: dict[str, Any] | None = None
+                if policy.feedback_mode != FeedbackMode.FULL:
+                    san_auto = self.daemon.ledger.sanitize_anchors_for_mirror(anchors).get(
+                        "auto_baseline"
+                    )
+                    if isinstance(san_auto, Mapping):
+                        sanitized_anchor_event = {"anchor": "auto_baseline", **dict(san_auto)}
+                    else:
+                        sanitized_anchor_event = {
+                            "anchor": "auto_baseline",
+                            "eval_id": None,
+                            "primary_score": None,
+                            "redacted": True,
+                            "feedback_mode": policy.feedback_mode.value,
+                        }
                 self.daemon.ledger.append_event(
                     "anchor",
                     policy.lab_id,
                     {"anchor": "auto_baseline", **anchor_payload},
                     isolation_tier=resolved_adapter.capabilities.isolation_tier,
+                    sanitized_payload=sanitized_anchor_event,
+                )
+                anchor_log_msg = (
+                    f"Anchored auto_baseline: {best_base.primary_metric}=REDACTED "
+                    f"({policy.feedback_mode.value})"
+                    if policy.feedback_mode != FeedbackMode.FULL
+                    else (
+                        f"Anchored auto_baseline eval #{best_base.eval_id}: "
+                        f"{best_base.primary_metric}={best_base.primary_score}"
+                    )
                 )
                 self.daemon._publish_event(
                     "anchor",
@@ -6308,6 +6622,7 @@ class CampaignEngine:
                         f"Anchored auto_baseline eval #{best_base.eval_id}: "
                         f"{best_base.primary_metric}={best_base.primary_score}"
                     ),
+                    campaign_log_message=anchor_log_msg,
                     data={"anchor": "auto_baseline", **anchor_payload},
                 )
                 anchor_written = True
@@ -6364,7 +6679,7 @@ class CampaignEngine:
         research_evals = self.daemon.db.list_evals(phase="research")
         best_eval_id = self.daemon.db.get_best_eval_id()
         best_rec = self.daemon.db.get_eval(best_eval_id) if best_eval_id is not None else None
-        if best_rec is None:
+        if best_rec is None or best_rec.phase == "baseline":
             best_rec = _select_best_receipt(
                 research_evals,
                 primary_metric=policy.primary_metric,
@@ -6680,6 +6995,15 @@ class CampaignEngine:
         task_config_overrides: Mapping[str, Any] | None = None,
     ) -> dict[str, Any]:
         """Replay archived `eval_id` against sealed OOD suites without modifying `/lab/records/`."""
+        if not self.daemon.is_running and (
+            _is_daemon_lock_held(self.daemon.daemon_lock_path)
+            or _probe_control_sock_active(self.daemon.control_sock)
+        ):
+            raise RuntimeError(
+                f"Cannot run sealed OOD test for lab {self.daemon.paths.lab_home.name!r} while "
+                "another LabDaemon is active (daemon.lock / control.sock in use); "
+                "stop the active campaign first."
+            )
         with self._ensure_daemon_running():
             self.daemon.verify_integrity()
             resolved_suites = dict(suites) if suites is not None else None

@@ -21,21 +21,36 @@ from weave.types import (
     index_decisions_by_eval,
 )
 
-# Match explicit eval references (`eval #12`, `eval#12`, `eval_id=12`, `eval_id: 12`, `eval 12`)
-# without false-matching markdown headings (`# 1. Heading`), PR/issue `#42`, or ordinary numbers.
+# Match explicit eval references (`eval #12`, `eval#12`, `eval #0`, `eval_id=12`, `eval_id: 12`,
+# `eval 12`) without false-matching markdown headings (`# 1. Heading`), PR/issue `#42`,
+# decimal values (`eval 1.5`), or prose quantities (`eval 200 samples`).
+_EVAL_COUNT_UNITS = (
+    r"samples?|rows?|examples?|sequences?|seqs?|items?|cases?|records?|points?|"
+    r"loci|locus|genes?|peaks?|regions?|windows?|bins?|promoters?|variants?|snps?|"
+    r"chroms?|chromosomes?|contigs?|fragments?|reads?|tracks?|targets?|tasks?|"
+    r"batches?|steps?|epochs?|iters?|iterations?|rounds?|trials?|models?|folds?|"
+    r"splits?|times?|bp|kb|mb|gb|mib|gib|ms|sec|secs|seconds?|min|mins|minutes?|"
+    r"hrs?|hours?"
+)
 _EXPLICIT_EVAL_RE = re.compile(
-    r"(?<![A-Za-z0-9_])(?:eval_id\s*[:=]\s*#?|eval(?:\s*#|\s+))([1-9][0-9]*)\b",
+    r"(?<![A-Za-z0-9_])(?:"
+    r"(?:eval_id\s*[:=]\s*#?|eval\s*#)([0-9]+)\b"
+    r"|"
+    r"eval\s+([0-9]+)\b(?![.,][0-9]|%|\s+(?:" + _EVAL_COUNT_UNITS + r")\b)"
+    r")",
     re.IGNORECASE,
 )
 
 
 def extract_explicit_eval_citations(content: str) -> list[int]:
-    """Return sorted unique positive eval IDs explicitly referenced in `content`."""
+    """Return sorted unique eval IDs explicitly referenced in `content`."""
     if not content:
         return []
     found: set[int] = set()
     for match in _EXPLICIT_EVAL_RE.finditer(content):
-        found.add(int(match.group(1)))
+        raw_num = match.group(1) if match.group(1) is not None else match.group(2)
+        if raw_num is not None:
+            found.add(int(raw_num))
     return sorted(found)
 
 

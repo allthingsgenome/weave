@@ -802,15 +802,24 @@ class LabDB(_BaseSqliteStore):
                 return None
             return DecisionRecord.model_validate_json(str(row["record_json"]))
 
-    def get_best_eval_id(self, branch_id: str | None = None) -> int | None:
+    def get_best_eval_id(
+        self,
+        branch_id: str | None = None,
+        *,
+        include_baseline: bool = False,
+    ) -> int | None:
         """Return global `best_eval_id`, or per-branch best when `branch_id` is provided."""
+        phase_clause = "" if include_baseline else "AND e.phase != 'baseline'"
         with self._read_conn() as conn:
             if branch_id is None:
                 row = conn.execute(
-                    """
-                    SELECT best_eval_id FROM decisions
-                    WHERE best_eval_id IS NOT NULL
-                    ORDER BY decision_id DESC LIMIT 1
+                    f"""
+                    SELECT d.best_eval_id
+                    FROM decisions d
+                    JOIN evals e ON e.eval_id = d.best_eval_id
+                    WHERE d.best_eval_id IS NOT NULL
+                      {phase_clause}
+                    ORDER BY d.decision_id DESC LIMIT 1
                     """
                 ).fetchone()
                 if row is None or row["best_eval_id"] is None:
@@ -818,40 +827,51 @@ class LabDB(_BaseSqliteStore):
                 return int(row["best_eval_id"])
 
             branch_row = conn.execute(
-                """
-                SELECT best_eval_id FROM branches
-                WHERE branch_id = ? AND best_eval_id IS NOT NULL
+                f"""
+                SELECT b.best_eval_id
+                FROM branches b
+                JOIN evals e ON e.eval_id = b.best_eval_id
+                WHERE b.branch_id = ? AND b.best_eval_id IS NOT NULL
+                  {phase_clause}
                 """,
                 (branch_id,),
             ).fetchone()
             if branch_row is not None and branch_row["best_eval_id"] is not None:
                 return int(branch_row["best_eval_id"])
 
-            promoted_row = conn.execute(
+            promoted_rows = conn.execute(
                 """
                 SELECT eval_id, best_eval_id FROM decisions
                 WHERE branch_id = ? AND promoted = 1
-                ORDER BY decision_id DESC LIMIT 1
+                ORDER BY decision_id DESC
                 """,
                 (branch_id,),
-            ).fetchone()
-            if promoted_row is not None:
+            ).fetchall()
+            for promoted_row in promoted_rows:
                 if promoted_row["eval_id"] is not None:
-                    return int(promoted_row["eval_id"])
+                    cand_eval = conn.execute(
+                        f"SELECT eval_id FROM evals e WHERE e.eval_id = ? {phase_clause}",
+                        (int(promoted_row["eval_id"]),),
+                    ).fetchone()
+                    if cand_eval is not None:
+                        return int(cand_eval["eval_id"])
                 if promoted_row["best_eval_id"] is not None:
                     own_eval = conn.execute(
-                        "SELECT eval_id FROM evals WHERE eval_id = ? AND branch_id = ?",
+                        f"""
+                        SELECT eval_id FROM evals e
+                        WHERE e.eval_id = ? AND e.branch_id = ? {phase_clause}
+                        """,
                         (int(promoted_row["best_eval_id"]), branch_id),
                     ).fetchone()
                     if own_eval is not None:
                         return int(own_eval["eval_id"])
 
             linked_row = conn.execute(
-                """
+                f"""
                 SELECT d.best_eval_id
                 FROM decisions d
                 JOIN evals e ON e.eval_id = d.best_eval_id
-                WHERE d.branch_id = ? AND e.branch_id = ?
+                WHERE d.branch_id = ? AND e.branch_id = ? {phase_clause}
                 ORDER BY d.decision_id DESC LIMIT 1
                 """,
                 (branch_id, branch_id),
@@ -1899,20 +1919,41 @@ class GlobalLeaseDB(_BaseSqliteStore):
 
             if max_concurrent_leases is not None:
                 live_list = ",".join(f"'{s.value}'" for s in sorted(_LIVE_LEASE_STATES, key=str))
-                count_row = conn.execute(
-                    f"SELECT COUNT(*) FROM leases WHERE state IN ({live_list}) AND lab_id = ?",
+                warm_row = conn.execute(
+                    f"""
+                    SELECT COUNT(*) FROM leases
+                    WHERE state IN ({live_list}) AND lab_id = ?
+                      AND COALESCE(json_extract(metadata_json, '$.ephemeral_eval_vm'), 0) != 1
+                    """,
                     (lease.lab_id,),
                 ).fetchone()
-                live_count = int(count_row[0]) if count_row is not None else 0
+                ephemeral_row = conn.execute(
+                    f"""
+                    SELECT COUNT(*) FROM leases
+                    WHERE state IN ({live_list}) AND lab_id = ?
+                      AND COALESCE(json_extract(metadata_json, '$.ephemeral_eval_vm'), 0) = 1
+                    """,
+                    (lease.lab_id,),
+                ).fetchone()
+                warm_live_count = int(warm_row[0]) if warm_row is not None else 0
+                ephemeral_live_count = int(ephemeral_row[0]) if ephemeral_row is not None else 0
                 is_ephemeral_eval = bool(lease.metadata.get("ephemeral_eval_vm"))
-                effective_cap = max_concurrent_leases + (
-                    ephemeral_eval_headroom
-                    if (is_ephemeral_eval and ephemeral_eval_headroom > 0)
-                    else 0
-                )
-                if live_count >= effective_cap:
+                if ephemeral_eval_headroom > 0:
+                    if is_ephemeral_eval:
+                        if ephemeral_live_count >= ephemeral_eval_headroom:
+                            raise LeaseConflictError(
+                                f"Concurrent live lease limit ({max_concurrent_leases} + "
+                                f"{ephemeral_eval_headroom} ephemeral eval headroom) reached "
+                                f"for lab {lease.lab_id!r}"
+                            )
+                    elif warm_live_count >= max_concurrent_leases:
+                        raise LeaseConflictError(
+                            f"Concurrent live lease limit ({max_concurrent_leases}) reached "
+                            f"for lab {lease.lab_id!r}"
+                        )
+                elif warm_live_count + ephemeral_live_count >= max_concurrent_leases:
                     raise LeaseConflictError(
-                        f"Concurrent live lease limit ({effective_cap}) reached "
+                        f"Concurrent live lease limit ({max_concurrent_leases}) reached "
                         f"for lab {lease.lab_id!r}"
                     )
 

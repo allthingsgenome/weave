@@ -92,8 +92,9 @@ def compute_pareto_frontier(
     strict_web_redaction: bool = False,
 ) -> dict[str, Any]:
     """Compute passive Pareto frontiers (`score` vs `infer_s` and `ckpt_mb`) with redaction."""
+    eff_has_redacted = has_redacted_evals or any(ev.redacted for ev in evals)
     should_redact = feedback_mode == FeedbackMode.THRESHOLDOUT or (
-        feedback_mode == FeedbackMode.LADDER and (strict_web_redaction or has_redacted_evals)
+        feedback_mode == FeedbackMode.LADDER and (strict_web_redaction or eff_has_redacted)
     )
     if should_redact:
         return {

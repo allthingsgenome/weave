@@ -26,6 +26,7 @@ import pandas as pd
 
 from weave.connectors.base import (
     ComputeConnector,
+    ConnectorCancelledError,
     JobSpec,
     JobState,
     JobStatus,
@@ -439,6 +440,26 @@ def _preflight_branch_remote_checkpoint_path(
             )
 
 
+def _resolve_single_branch_remote_checkpoint_path(
+    remote_path: str,
+    *,
+    handle: WorkerHandle,
+) -> str:
+    """Resolve relative or `/workspace`-prefixed `remote:` paths against `handle.work_dir`."""
+    norm = _validate_remote_posix_path(remote_path)
+    base_wd = _validate_remote_posix_path(handle.work_dir).rstrip("/")
+    if not base_wd:
+        base_wd = "/"
+    if norm == "/workspace":
+        return base_wd
+    if norm.startswith("/workspace/"):
+        rel = norm.removeprefix("/workspace/")
+        return _validate_remote_posix_path(posixpath.join(base_wd, rel))
+    if not norm.startswith("/"):
+        return _validate_remote_posix_path(posixpath.join(base_wd, norm))
+    return norm
+
+
 def _resolve_worktree_artifact_no_symlinks(raw_path: str | Path, worktree_root: Path) -> Path:
     """Validate containment inside `worktree_root` and reject any symlink component or leaf."""
     root = worktree_root.expanduser().resolve()
@@ -496,22 +517,57 @@ def _copy_tree_or_file_nofollow(src: Path, dst: Path) -> Path:
     raise PathContainmentError(f"Unsupported artifact file type: {src}")
 
 
-def _compute_size_mb(path: Path | None) -> float:
+def _compute_size_mb(
+    path: Path | None,
+    *,
+    exclude_dirs: frozenset[str] = frozenset({".git"}),
+) -> float:
     """Return total byte size in MiB for a regular file or directory tree."""
     if path is None or not path.exists():
         return 0.0
-    assert_no_symlinks(path)
+    if os.path.islink(path):
+        raise SymlinkViolationError(f"Symlink disallowed in checkpoint: {path}")
     if path.is_file():
-        return float(path.stat().st_size) / (1024.0 * 1024.0)
+        return float(path.lstat().st_size) / (1024.0 * 1024.0)
     total_bytes = 0
-    for dirpath, _dirnames, filenames in os.walk(path, followlinks=False):
+    for dirpath, dirnames, filenames in os.walk(path, followlinks=False):
         cur = Path(dirpath)
+        kept_dirs: list[str] = []
+        for dname in dirnames:
+            dpath = cur / dname
+            if os.path.islink(dpath):
+                raise SymlinkViolationError(f"Symlink disallowed in checkpoint: {dpath}")
+            if dname in exclude_dirs:
+                continue
+            kept_dirs.append(dname)
+        dirnames[:] = kept_dirs
         for fname in filenames:
             fpath = cur / fname
             if os.path.islink(fpath):
                 raise SymlinkViolationError(f"Symlink disallowed in checkpoint: {fpath}")
-            total_bytes += fpath.stat().st_size
+            total_bytes += fpath.lstat().st_size
     return float(total_bytes) / (1024.0 * 1024.0)
+
+
+def _compute_bundle_size_mb(
+    code_snapshot_dir: Path | None,
+    ckpt_src: Path | None,
+) -> float:
+    """Return combined MiB size of `code_snapshot_dir` + `ckpt_src` without double-counting."""
+    has_code = code_snapshot_dir is not None and code_snapshot_dir.exists()
+    has_ckpt = ckpt_src is not None and ckpt_src.exists()
+    if has_code and has_ckpt:
+        assert code_snapshot_dir is not None and ckpt_src is not None
+        code_res = code_snapshot_dir.expanduser().resolve()
+        ckpt_res = ckpt_src.expanduser().resolve()
+        if ckpt_res == code_res or ckpt_res.is_relative_to(code_res):
+            return _compute_size_mb(code_snapshot_dir)
+        if code_res.is_relative_to(ckpt_res):
+            return _compute_size_mb(ckpt_src)
+        return _compute_size_mb(code_snapshot_dir) + _compute_size_mb(ckpt_src)
+    if has_code:
+        return _compute_size_mb(code_snapshot_dir)
+    return _compute_size_mb(ckpt_src)
 
 
 def _load_tabular(path: Path) -> pd.DataFrame:
@@ -704,6 +760,7 @@ class BlindedGrader:
         remote_poll_interval_s: float = 0.2,
         thresholdout_rng: np.random.Generator | None = None,
         policy_lock: threading.RLock | None = None,
+        has_active_local_worktree_writer: Callable[[Path], bool] | None = None,
     ) -> None:
         self.paths = paths
         self.policy = policy
@@ -723,14 +780,47 @@ class BlindedGrader:
         self._thresholdout_rng = (
             thresholdout_rng if thresholdout_rng is not None else np.random.default_rng()
         )
-        self._thresholdout_state = ThresholdoutState(
-            max_above_threshold_queries=max(
-                1, int(policy.max_val_evals) + int(policy.baseline_max_evals)
-            )
-        )
+        self._thresholdout_state = self._load_thresholdout_state()
         self._eval_lock = threading.Lock()
+        self._inflight_baseline_evals = 0
+        self._inflight_research_evals = 0
+        self._inflight_branch_round_evals: dict[tuple[str, int], int] = {}
         self._policy_lock = policy_lock if policy_lock is not None else threading.RLock()
+        self._has_active_local_worktree_writer = has_active_local_worktree_writer
         self.paths.ensure_dirs()
+
+    def _load_thresholdout_state(self) -> ThresholdoutState:
+        """Reload persisted Sparse Vector Technique state from Zone 1 `campaign_meta`."""
+        max_queries = max(
+            1, int(self.policy.max_val_evals) + int(self.policy.baseline_max_evals)
+        )
+        raw = self.ledger.db.get_meta("thresholdout_state")
+        if isinstance(raw, Mapping):
+            raw_gamma = raw.get("gamma")
+            gamma = safe_finite_float(raw_gamma) if raw_gamma is not None else None
+            raw_cnt = raw.get("above_threshold_count", 0)
+            above_cnt = (
+                int(raw_cnt)
+                if isinstance(raw_cnt, int) and not isinstance(raw_cnt, bool) and raw_cnt >= 0
+                else 0
+            )
+            return ThresholdoutState(
+                gamma=gamma,
+                above_threshold_count=above_cnt,
+                max_above_threshold_queries=max_queries,
+            )
+        return ThresholdoutState(max_above_threshold_queries=max_queries)
+
+    def _persist_thresholdout_state(self) -> None:
+        """Persist Sparse Vector Technique `gamma` and `above_threshold_count` in Zone 1 DB."""
+        state = self._thresholdout_state
+        self.ledger.db.set_meta(
+            "thresholdout_state",
+            {
+                "gamma": safe_finite_float(state.gamma),
+                "above_threshold_count": int(state.above_threshold_count),
+            },
+        )
 
     def update_policy(self, policy: CampaignPolicy) -> None:
         """Atomically refresh the in-memory `CampaignPolicy` under `_policy_lock`."""
@@ -860,7 +950,13 @@ class BlindedGrader:
                         "(allow_high_burn=False)"
                     )
 
-    def _validate_eval_preflight(self, req: EvalRequest) -> None:
+    def _validate_eval_preflight(
+        self,
+        req: EvalRequest,
+        *,
+        inflight_baseline: int = 0,
+        inflight_research: int = 0,
+    ) -> None:
         """Fail closed on policy tampering, eval caps, backend rules, and feedback preconditions."""
         self._verify_policy_integrity()
 
@@ -870,7 +966,7 @@ class BlindedGrader:
             raise GraderError(str(exc)) from exc
 
         if req.phase == "baseline":
-            used_base = self.ledger.db.count_evals(phases=("baseline",))
+            used_base = self.ledger.db.count_evals(phases=("baseline",)) + inflight_baseline
             if used_base >= self.policy.baseline_max_evals:
                 raise EvalLimitExceededError(
                     f"Baseline eval cap reached ({used_base}/{self.policy.baseline_max_evals})"
@@ -880,7 +976,7 @@ class BlindedGrader:
                     f"Baseline phase evaluations must run on backend='local', got {req.backend!r}"
                 )
         else:
-            used_research = self.ledger.db.count_evals(phases=("research",))
+            used_research = self.ledger.db.count_evals(phases=("research",)) + inflight_research
             if used_research >= self.policy.max_val_evals:
                 raise EvalLimitExceededError(
                     f"Validation eval budget exhausted "
@@ -915,11 +1011,21 @@ class BlindedGrader:
                     "Pre-computed predictions (--preds) are disallowed in strict-blind mode; "
                     "submit a checkpoint for blinded Zone 3 / remote GPU execution instead"
                 )
-        elif req.preds is not None and req.backend != "local":
-            raise PredictionValidationError(
-                "Pre-computed predictions (--preds) in public-val-inputs mode are graded on host "
-                "without remote GPU execution (use backend='local')"
-            )
+        elif req.preds is not None:
+            if req.backend != "local":
+                raise PredictionValidationError(
+                    "Pre-computed predictions (--preds) in public-val-inputs mode are graded on "
+                    "host without remote GPU execution (use backend='local')"
+                )
+            if (
+                self.policy.eval_limits.max_infer_s is not None
+                or self.policy.eval_limits.max_ckpt_mb is not None
+            ):
+                raise PredictionValidationError(
+                    "Pre-computed predictions (--preds) are disallowed when eval_limits "
+                    "max_infer_s or max_ckpt_mb is configured; submit a checkpoint for "
+                    "measured predict.py execution instead"
+                )
 
     def _resolve_effective_workspace(
         self, req: EvalRequest
@@ -1034,6 +1140,16 @@ class BlindedGrader:
         mount_pixi = False
         mount_venv = False
         if mount_workspace_envs:
+            if (
+                self._has_active_local_worktree_writer is not None
+                and self._has_active_local_worktree_writer(env_wt)
+            ):
+                raise GraderError(
+                    f"Cannot run local Zone 3 evaluation while a live local job has "
+                    f"read-write access to worktree {env_wt}: wait for or cancel the "
+                    "detached local job (weave exec --status / --cancel) before running "
+                    "weave eval"
+                )
             for env_name in (".pixi", ".venv"):
                 host_env = env_wt / env_name
                 if os.path.islink(host_env):
@@ -1258,11 +1374,12 @@ class BlindedGrader:
         connector: ComputeConnector,
         warm_handle: WorkerHandle,
         remote_ckpt_path: str,
-        eval_id: int,
+        eval_id: int | str,
         dest_dir: Path,
     ) -> Path:
         """Pull `remote_ckpt_path` from an active warm worker into Zone 1 with lease billing."""
-        pull_job_id = f"pullckpt-{eval_id:04d}-{uuid.uuid4().hex[:6]}"
+        tag_str = f"{eval_id:04d}" if isinstance(eval_id, int) else str(eval_id)
+        pull_job_id = f"pullckpt-{tag_str}-{uuid.uuid4().hex[:6]}"
         self.lease_manager.begin_job(warm_handle.lease_id, pull_job_id)
         t_pull_start = time.monotonic()
         try:
@@ -1833,6 +1950,7 @@ class BlindedGrader:
             rng=self._thresholdout_rng,
             state=state,
         )
+        self._persist_thresholdout_state()
         return raw_receipt.model_copy(
             update={
                 "primary_score": reported_score,
@@ -1927,47 +2045,74 @@ class BlindedGrader:
         on_wait_event: Callable[[dict[str, Any]], None] | None = None,
     ) -> tuple[EvalReceipt, EvalReceipt]:
         """Execute blinded validation eval, score in `python -I`, commit ledger, return receipts."""
+        slot_reserved = False
+        slot_phase = req.phase
+        slot_branch_key: tuple[str, int] | None = None
+
+        def _release_reserved_slot_locked() -> None:
+            nonlocal slot_reserved
+            if not slot_reserved:
+                return
+            if slot_phase == "baseline":
+                self._inflight_baseline_evals = max(0, self._inflight_baseline_evals - 1)
+            else:
+                self._inflight_research_evals = max(0, self._inflight_research_evals - 1)
+            if slot_branch_key is not None:
+                rem = self._inflight_branch_round_evals.get(slot_branch_key, 0) - 1
+                if rem <= 0:
+                    self._inflight_branch_round_evals.pop(slot_branch_key, None)
+                else:
+                    self._inflight_branch_round_evals[slot_branch_key] = rem
+            slot_reserved = False
+
+        # Phase 1 (short lock): preflight integrity/caps, stop check, and in-flight slot reservation
         with self._eval_lock:
-            return self._run_val_eval_locked(
+            if stop_event is not None and stop_event.is_set():
+                raise ConnectorCancelledError("Evaluation cancelled before start")
+            self._validate_eval_preflight(
                 req,
-                stop_event=stop_event,
-                on_wait_event=on_wait_event,
+                inflight_baseline=self._inflight_baseline_evals,
+                inflight_research=self._inflight_research_evals,
             )
-
-    def _run_val_eval_locked(
-        self,
-        req: EvalRequest,
-        *,
-        stop_event: threading.Event | None = None,
-        on_wait_event: Callable[[dict[str, Any]], None] | None = None,
-    ) -> tuple[EvalReceipt, EvalReceipt]:
-        self._validate_eval_preflight(req)
-        effective_ws, effective_wt, effective_branch_id = self._resolve_effective_workspace(req)
-        if (
-            effective_branch_id is not None
-            and req.round_id is not None
-            and req.branch_round_eval_cap is not None
-        ):
-            used_branch_round = self.ledger.db.count_evals(
-                phases=("research",),
-                branch_id=effective_branch_id,
-                round_id=req.round_id,
-            )
-            if used_branch_round >= req.branch_round_eval_cap:
-                raise EvalLimitExceededError(
-                    f"Branch {effective_branch_id!r} round {req.round_id} eval cap reached "
-                    f"({used_branch_round}/{req.branch_round_eval_cap})"
+            effective_ws, effective_wt, effective_branch_id = self._resolve_effective_workspace(req)
+            if (
+                effective_branch_id is not None
+                and req.round_id is not None
+                and req.branch_round_eval_cap is not None
+            ):
+                slot_branch_key = (effective_branch_id, req.round_id)
+                used_branch_round = self.ledger.db.count_evals(
+                    phases=("research",),
+                    branch_id=effective_branch_id,
+                    round_id=req.round_id,
+                ) + self._inflight_branch_round_evals.get(slot_branch_key, 0)
+                if used_branch_round >= req.branch_round_eval_cap:
+                    raise EvalLimitExceededError(
+                        f"Branch {effective_branch_id!r} round {req.round_id} eval cap reached "
+                        f"({used_branch_round}/{req.branch_round_eval_cap})"
+                    )
+            prepared = self._resolve_prepared_splits()
+            if slot_phase == "baseline":
+                self._inflight_baseline_evals += 1
+            else:
+                self._inflight_research_evals += 1
+            if slot_branch_key is not None:
+                self._inflight_branch_round_evals[slot_branch_key] = (
+                    self._inflight_branch_round_evals.get(slot_branch_key, 0) + 1
                 )
-        prepared = self._resolve_prepared_splits()
-        eval_id = self.ledger.db.next_eval_id()
+            slot_reserved = True
 
-        eval_scratch = self.paths.scratch_dir / f"eval_{eval_id:04d}_{uuid.uuid4().hex[:8]}"
+        run_tag = uuid.uuid4().hex[:8]
+        eval_scratch = self.paths.scratch_dir / f"eval_run_{run_tag}"
         eval_scratch.mkdir(parents=True, exist_ok=True)
         os.chmod(eval_scratch, 0o700)
 
-        archived_eval_dir: Path | None = None
-        eval_committed = False
         try:
+            # Phase 2 (unlocked): snapshot code/ckpt, GPU capacity waits, VM provisioning,
+            # predict.py execution, and isolated `python -I` prediction validation.
+            if stop_event is not None and stop_event.is_set():
+                raise ConnectorCancelledError("Evaluation cancelled before execution")
+
             # 1. Validate inputs/checkpoint upfront BEFORE snapshotting or provisioning VMs
             remote_ckpt_path: str | None = None
             local_ckpt_src: Path | None = None
@@ -2126,11 +2271,16 @@ class BlindedGrader:
                                 handle=warm_handle,
                                 branch_id=effective_branch_id,
                             )
+                        else:
+                            remote_ckpt_path = _resolve_single_branch_remote_checkpoint_path(
+                                remote_ckpt_path,
+                                handle=warm_handle,
+                            )
                         pulled_ckpt = self._pull_remote_checkpoint_from_warm(
                             connector,
                             warm_handle,
                             remote_ckpt_path,
-                            eval_id,
+                            run_tag,
                             eval_scratch / "pulled_remote_ckpt",
                         )
                         ckpt_snapshot_dir = pulled_ckpt
@@ -2140,7 +2290,7 @@ class BlindedGrader:
                     ephemeral_handle = self._provision_ephemeral_eval_worker(
                         connector,
                         resource_spec,
-                        eval_tag=eval_id,
+                        eval_tag=run_tag,
                         branch_id=effective_branch_id,
                         max_lease_budget=req.max_lease_budget,
                         gpu_pool=target_pool,
@@ -2157,7 +2307,7 @@ class BlindedGrader:
                         times = self._run_remote_eval_passes(
                             connector,
                             ephemeral_handle,
-                            eval_tag=eval_id,
+                            eval_tag=run_tag,
                             code_snapshot_dir=code_snapshot_dir,
                             local_ckpt=ckpt_snapshot_dir,
                             remote_ckpt_path=None,
@@ -2207,11 +2357,18 @@ class BlindedGrader:
                                         handle=active_warm,
                                         branch_id=effective_branch_id,
                                     )
+                                else:
+                                    remote_ckpt_path = (
+                                        _resolve_single_branch_remote_checkpoint_path(
+                                            remote_ckpt_path,
+                                            handle=active_warm,
+                                        )
+                                    )
                                 pulled_ckpt = self._pull_remote_checkpoint_from_warm(
                                     connector,
                                     active_warm,
                                     remote_ckpt_path,
-                                    eval_id,
+                                    run_tag,
                                     eval_scratch / "pulled_remote_ckpt",
                                 )
                                 ckpt_snapshot_dir = pulled_ckpt
@@ -2229,12 +2386,18 @@ class BlindedGrader:
                             max_burn_rate_per_hr=max_burn_rate_per_hr,
                             reuse_any_gpu=False,
                         )
-                    if effective_branch_id is not None and remote_ckpt_path is not None:
-                        remote_ckpt_path = _resolve_branch_remote_checkpoint_path(
-                            remote_ckpt_path,
-                            handle=warm_handle,
-                            branch_id=effective_branch_id,
-                        )
+                    if remote_ckpt_path is not None:
+                        if effective_branch_id is not None:
+                            remote_ckpt_path = _resolve_branch_remote_checkpoint_path(
+                                remote_ckpt_path,
+                                handle=warm_handle,
+                                branch_id=effective_branch_id,
+                            )
+                        else:
+                            remote_ckpt_path = _resolve_single_branch_remote_checkpoint_path(
+                                remote_ckpt_path,
+                                handle=warm_handle,
+                            )
                     if self._resolve_global_db() is not None:
                         eval_lease_id = warm_handle.lease_id
                     resolved_gpu = normalize_gpu_shape(warm_handle.gpu_shape) or primary_gpu
@@ -2243,13 +2406,13 @@ class BlindedGrader:
                             connector,
                             warm_handle,
                             remote_ckpt_path,
-                            eval_id,
+                            run_tag,
                             eval_scratch / "pulled_remote_ckpt",
                         )
                         ckpt_snapshot_dir = pulled_ckpt
                         archive_ckpt_src = pulled_ckpt
                         remote_ckpt_path = None
-                    job_id = f"eval-{eval_id:04d}-{uuid.uuid4().hex[:6]}"
+                    job_id = f"eval-{run_tag}-{uuid.uuid4().hex[:6]}"
                     self.lease_manager.begin_job(warm_handle.lease_id, job_id)
                     t_remote_start = time.monotonic()
                     try:
@@ -2257,7 +2420,7 @@ class BlindedGrader:
                             times = self._run_remote_eval_passes(
                                 connector,
                                 warm_handle,
-                                eval_tag=eval_id,
+                                eval_tag=run_tag,
                                 code_snapshot_dir=code_snapshot_dir,
                                 local_ckpt=ckpt_snapshot_dir,
                                 remote_ckpt_path=None,
@@ -2274,245 +2437,274 @@ class BlindedGrader:
                             estimated_cost=compute_cost,
                         )
 
-            # 4. Strictly validate prediction schema against example_submission & un-permute
+            # 4. Strictly validate prediction schema & un-permute strictly inside `python -I`
             unpermuted_val_target = eval_scratch / f"val_preds_unpermuted{pred_ext}"
-            validator_hook = getattr(self.task, "validate_and_unpermute_predictions", None)
-            if callable(validator_hook):
-                val_resp = self._invoke_grade_worker(
+            val_resp = self._invoke_grade_worker(
+                {
+                    "mode": "validate",
+                    "task_name": self.task.name,
+                    "prepared_splits": prepared.model_dump(mode="json"),
+                    "raw_preds_path": str(raw_val_preds),
+                    "unpermuted_out_path": str(unpermuted_val_target),
+                    "is_rc": False,
+                    "task_config": dict(self.policy.task_config),
+                },
+                eval_scratch,
+            )
+            unpermuted_val_preds = Path(str(val_resp["unpermuted_path"]))
+            unpermuted_rc_preds: Path | None = None
+            if raw_rc_preds is not None:
+                unpermuted_rc_target = eval_scratch / f"rc_preds_unpermuted{pred_ext}"
+                rc_resp = self._invoke_grade_worker(
                     {
                         "mode": "validate",
                         "task_name": self.task.name,
                         "prepared_splits": prepared.model_dump(mode="json"),
-                        "raw_preds_path": str(raw_val_preds),
-                        "unpermuted_out_path": str(unpermuted_val_target),
-                        "is_rc": False,
+                        "raw_preds_path": str(raw_rc_preds),
+                        "unpermuted_out_path": str(unpermuted_rc_target),
+                        "is_rc": True,
                         "task_config": dict(self.policy.task_config),
                     },
                     eval_scratch,
                 )
-                unpermuted_val_preds = Path(str(val_resp["unpermuted_path"]))
-                unpermuted_rc_preds: Path | None = None
-                if raw_rc_preds is not None:
-                    unpermuted_rc_target = eval_scratch / f"rc_preds_unpermuted{pred_ext}"
-                    rc_resp = self._invoke_grade_worker(
+                unpermuted_rc_preds = Path(str(rc_resp["unpermuted_path"]))
+
+            # Measure total shipped bundle (code_snapshot + checkpoint) without double-counting.
+            ckpt_mb = _compute_bundle_size_mb(code_snapshot_dir, archive_ckpt_src)
+
+            if stop_event is not None and stop_event.is_set():
+                raise ConnectorCancelledError("Evaluation cancelled before commit")
+
+            # Phase 3 (serialized commit lock): allocate sequential eval_id, archive, score, commit
+            with self._eval_lock:
+                if stop_event is not None and stop_event.is_set():
+                    raise ConnectorCancelledError("Evaluation cancelled before commit")
+                self._verify_policy_integrity()
+                try:
+                    self.ledger._verify_writable_chains()
+                except (ValueError, SymlinkViolationError) as exc:
+                    raise GraderError(str(exc)) from exc
+
+                eval_id = self.ledger.db.next_eval_id()
+                archived_eval_dir: Path | None = None
+                eval_committed = False
+                try:
+                    # 5. Archive code snapshot, checkpoint, lockfiles, and Zone 1 unpermuted preds
+                    eval_archive_dir = self.paths.archive_dir / f"eval_{eval_id:04d}"
+                    if os.path.islink(eval_archive_dir):
+                        raise SymlinkViolationError(
+                            f"Symlink disallowed in archive dir: {eval_archive_dir}"
+                        )
+                    archived_eval_dir = eval_archive_dir
+                    archive_manifest = effective_ws.archive_eval_artifacts(
+                        eval_id,
+                        code_snapshot_dir,
+                        archive_ckpt_src,
+                        effective_wt,
+                    )
+                    archived_preds_dst = (
+                        archive_manifest.archive_dir / f"val_preds_unpermuted{pred_ext}"
+                    )
+                    _copy_regular_file_nofollow(
+                        unpermuted_val_preds, archived_preds_dst, mode=0o444
+                    )
+                    for stale_preds in archive_manifest.archive_dir.glob(
+                        "val_preds_unpermuted.*"
+                    ):
+                        if stale_preds != archived_preds_dst and not os.path.islink(stale_preds):
+                            stale_preds.unlink(missing_ok=True)
+
+                    # 6. Score strictly on Zone 1 inside isolated `python -I` subprocess
+                    anchors = self.ledger.db.get_anchors()
+                    trivial_score = _extract_anchor_score(anchors, "trivial")
+                    if self.policy.reference_score is not None:
+                        reference_score: float | None = self.policy.reference_score
+                    else:
+                        ref_anchor = _extract_anchor_score(anchors, "reference")
+                        reference_score = (
+                            ref_anchor
+                            if ref_anchor is not None
+                            else _extract_anchor_score(anchors, "auto_baseline")
+                        )
+                    baseline_preds_path = self._resolve_baseline_preds_path(prepared)
+                    signature_scratch_path = eval_scratch / "error_signature.npz"
+                    prior_evals_for_div = self._collect_prior_evals_for_diversity(
+                        current_eval_id=eval_id,
+                        prepared=prepared,
+                    )
+
+                    worker_resp = self._invoke_grade_worker(
                         {
-                            "mode": "validate",
+                            "mode": "val",
                             "task_name": self.task.name,
                             "prepared_splits": prepared.model_dump(mode="json"),
-                            "raw_preds_path": str(raw_rc_preds),
-                            "unpermuted_out_path": str(unpermuted_rc_target),
-                            "is_rc": True,
+                            "predictions_path": str(unpermuted_val_preds),
+                            "primary_metric": self.policy.primary_metric,
+                            "baseline_predictions_path": (
+                                str(baseline_preds_path)
+                                if baseline_preds_path is not None
+                                else None
+                            ),
+                            "rc_predictions_path": (
+                                str(unpermuted_rc_preds)
+                                if unpermuted_rc_preds is not None
+                                else None
+                            ),
+                            "trivial_score": trivial_score,
+                            "reference_score": reference_score,
+                            "n_resamples": self._n_bootstrap_resamples,
+                            "seed": self._seed,
                             "task_config": dict(self.policy.task_config),
+                            "signature_out_path": str(signature_scratch_path),
+                            "prior_evals": prior_evals_for_div,
+                            "branch_id": effective_branch_id,
                         },
                         eval_scratch,
                     )
-                    unpermuted_rc_preds = Path(str(rc_resp["unpermuted_path"]))
-            else:
-                unpermuted_val_preds = _validate_and_unpermute_predictions(
-                    prepared,
-                    raw_val_preds,
-                    unpermuted_val_target,
-                )
-                unpermuted_rc_preds = None
-                if raw_rc_preds is not None:
-                    unpermuted_rc_preds = _validate_and_unpermute_predictions(
-                        prepared,
-                        raw_rc_preds,
-                        eval_scratch / f"rc_preds_unpermuted{pred_ext}",
+                    report = EvalReport.model_validate(worker_resp["report"])
+
+                    # 7. Archive signature & construct Zone 1 raw + sanitized receipts
+                    secondary: dict[str, Any] = dict(report.secondary_metrics)
+                    if report.calibration and "calibration" not in secondary:
+                        secondary["calibration"] = report.calibration
+
+                    max_err_corr: float | None = None
+                    most_comp_id: int | None = None
+                    most_comp_corr: float | None = None
+                    diversity_pairs: list[dict[str, Any]] = []
+                    div_raw = worker_resp.get("diversity")
+                    if isinstance(div_raw, Mapping) and report.primary_score is not None:
+                        if (
+                            signature_scratch_path.is_file()
+                            and not os.path.islink(signature_scratch_path)
+                        ):
+                            _copy_regular_file_nofollow(
+                                signature_scratch_path,
+                                archive_manifest.archive_dir / "error_signature.npz",
+                                mode=0o444,
+                            )
+                        max_err_corr = safe_finite_float(
+                            div_raw.get("max_error_corr_to_prior")
+                        )
+                        raw_comp_id = div_raw.get("most_complementary_eval_id")
+                        if (
+                            isinstance(raw_comp_id, int)
+                            and not isinstance(raw_comp_id, bool)
+                            and raw_comp_id >= 1
+                        ):
+                            most_comp_id = raw_comp_id
+                        most_comp_corr = safe_finite_float(
+                            div_raw.get("most_complementary_error_corr")
+                        )
+                        secondary["diversity"] = {
+                            "max_error_corr_to_prior": max_err_corr,
+                            "most_complementary_eval_id": most_comp_id,
+                            "most_complementary_error_corr": most_comp_corr,
+                            "binned_error_corr_to_complementary": safe_finite_float(
+                                div_raw.get("binned_error_corr_to_complementary")
+                            ),
+                            "n_prior_compared": int(div_raw.get("n_prior_compared") or 0),
+                            "signature_kind": div_raw.get("signature_kind"),
+                        }
+                        raw_pairs = div_raw.get("pairs")
+                        if isinstance(raw_pairs, list):
+                            diversity_pairs = [
+                                dict(p) for p in raw_pairs if isinstance(p, Mapping)
+                            ]
+
+                    secondary_clean = cast(dict[str, Any], sanitize_json_numbers(secondary))
+
+                    oof_val_gap: float | None = None
+                    if req.oof_score is not None and report.primary_score is not None:
+                        oof_val_gap = float(req.oof_score - report.primary_score)
+                    oof_val_gap_band = _classify_oof_val_gap_band(
+                        req.oof_score, report.primary_score
                     )
 
-            # 5. Archive code snapshot, checkpoint, lockfiles, and Zone 1 unpermuted predictions
-            ckpt_mb = _compute_size_mb(archive_ckpt_src)
-            eval_archive_dir = self.paths.archive_dir / f"eval_{eval_id:04d}"
-            if os.path.islink(eval_archive_dir):
-                raise SymlinkViolationError(
-                    f"Symlink disallowed in archive dir: {eval_archive_dir}"
-                )
-            archived_eval_dir = eval_archive_dir
-            archive_manifest = effective_ws.archive_eval_artifacts(
-                eval_id,
-                code_snapshot_dir,
-                archive_ckpt_src,
-                effective_wt,
-            )
-            archived_preds_dst = archive_manifest.archive_dir / f"val_preds_unpermuted{pred_ext}"
-            _copy_regular_file_nofollow(unpermuted_val_preds, archived_preds_dst, mode=0o444)
-            for stale_preds in archive_manifest.archive_dir.glob("val_preds_unpermuted.*"):
-                if stale_preds != archived_preds_dst and not os.path.islink(stale_preds):
-                    stale_preds.unlink(missing_ok=True)
+                    combined_audit_flags = list(report.audit_flags)
+                    for flag in check_eval_limits(
+                        self.policy.eval_limits,
+                        infer_s=infer_s,
+                        ckpt_mb=ckpt_mb,
+                        secondary_metrics=secondary_clean,
+                    ):
+                        if flag not in combined_audit_flags:
+                            combined_audit_flags.append(flag)
 
-            # 6. Score strictly on Zone 1 inside isolated `python -I` subprocess
-            anchors = self.ledger.db.get_anchors()
-            trivial_score = _extract_anchor_score(anchors, "trivial")
-            if self.policy.reference_score is not None:
-                reference_score: float | None = self.policy.reference_score
-            else:
-                ref_anchor = _extract_anchor_score(anchors, "reference")
-                reference_score = (
-                    ref_anchor
-                    if ref_anchor is not None
-                    else _extract_anchor_score(anchors, "auto_baseline")
-                )
-            baseline_preds_path = self._resolve_baseline_preds_path(prepared)
-            signature_scratch_path = eval_scratch / "error_signature.npz"
-            prior_evals_for_div = self._collect_prior_evals_for_diversity(
-                current_eval_id=eval_id,
-                prepared=prepared,
-            )
-
-            worker_resp = self._invoke_grade_worker(
-                {
-                    "mode": "val",
-                    "task_name": self.task.name,
-                    "prepared_splits": prepared.model_dump(mode="json"),
-                    "predictions_path": str(unpermuted_val_preds),
-                    "primary_metric": self.policy.primary_metric,
-                    "baseline_predictions_path": (
-                        str(baseline_preds_path) if baseline_preds_path is not None else None
-                    ),
-                    "rc_predictions_path": (
-                        str(unpermuted_rc_preds) if unpermuted_rc_preds is not None else None
-                    ),
-                    "trivial_score": trivial_score,
-                    "reference_score": reference_score,
-                    "n_resamples": self._n_bootstrap_resamples,
-                    "seed": self._seed,
-                    "task_config": dict(self.policy.task_config),
-                    "signature_out_path": str(signature_scratch_path),
-                    "prior_evals": prior_evals_for_div,
-                    "branch_id": effective_branch_id,
-                },
-                eval_scratch,
-            )
-            report = EvalReport.model_validate(worker_resp["report"])
-
-            # 7. Archive signature if generated & construct Zone 1 raw + sanitized receipts
-            secondary: dict[str, Any] = dict(report.secondary_metrics)
-            if report.calibration and "calibration" not in secondary:
-                secondary["calibration"] = report.calibration
-
-            max_err_corr: float | None = None
-            most_comp_id: int | None = None
-            most_comp_corr: float | None = None
-            diversity_pairs: list[dict[str, Any]] = []
-            div_raw = worker_resp.get("diversity")
-            if isinstance(div_raw, Mapping) and report.primary_score is not None:
-                if (
-                    signature_scratch_path.is_file()
-                    and not os.path.islink(signature_scratch_path)
-                ):
-                    _copy_regular_file_nofollow(
-                        signature_scratch_path,
-                        archive_manifest.archive_dir / "error_signature.npz",
-                        mode=0o444,
+                    phase_lit: Literal["baseline", "research"] = (
+                        "baseline" if req.phase == "baseline" else "research"
                     )
-                max_err_corr = safe_finite_float(div_raw.get("max_error_corr_to_prior"))
-                raw_comp_id = div_raw.get("most_complementary_eval_id")
-                if (
-                    isinstance(raw_comp_id, int)
-                    and not isinstance(raw_comp_id, bool)
-                    and raw_comp_id >= 1
-                ):
-                    most_comp_id = raw_comp_id
-                most_comp_corr = safe_finite_float(div_raw.get("most_complementary_error_corr"))
-                secondary["diversity"] = {
-                    "max_error_corr_to_prior": max_err_corr,
-                    "most_complementary_eval_id": most_comp_id,
-                    "most_complementary_error_corr": most_comp_corr,
-                    "binned_error_corr_to_complementary": safe_finite_float(
-                        div_raw.get("binned_error_corr_to_complementary")
-                    ),
-                    "n_prior_compared": int(div_raw.get("n_prior_compared") or 0),
-                    "signature_kind": div_raw.get("signature_kind"),
-                }
-                raw_pairs = div_raw.get("pairs")
-                if isinstance(raw_pairs, list):
-                    diversity_pairs = [dict(p) for p in raw_pairs if isinstance(p, Mapping)]
-
-            secondary_clean = cast(dict[str, Any], sanitize_json_numbers(secondary))
-
-            oof_val_gap: float | None = None
-            if req.oof_score is not None and report.primary_score is not None:
-                oof_val_gap = float(req.oof_score - report.primary_score)
-            oof_val_gap_band = _classify_oof_val_gap_band(req.oof_score, report.primary_score)
-
-            combined_audit_flags = list(report.audit_flags)
-            for flag in check_eval_limits(
-                self.policy.eval_limits,
-                infer_s=infer_s,
-                ckpt_mb=ckpt_mb,
-                secondary_metrics=secondary_clean,
-            ):
-                if flag not in combined_audit_flags:
-                    combined_audit_flags.append(flag)
-
-            phase_lit: Literal["baseline", "research"] = (
-                "baseline" if req.phase == "baseline" else "research"
-            )
-            raw_receipt = EvalReceipt(
-                eval_id=eval_id,
-                lab_id=self.policy.lab_id,
-                branch_id=effective_branch_id,
-                round_id=req.round_id,
-                phase=phase_lit,
-                primary_metric=report.primary_metric,
-                higher_is_better=report.higher_is_better,
-                primary_score=report.primary_score,
-                feedback_mode=self.policy.feedback_mode,
-                redacted=False,
-                feedback_message=None,
-                oof_score=req.oof_score,
-                oof_val_gap=oof_val_gap,
-                oof_val_gap_band=oof_val_gap_band,
-                secondary_metrics=secondary_clean,
-                bootstrap_ci=report.bootstrap_ci,
-                sbs_score=report.sbs_score,
-                max_error_corr_to_prior=max_err_corr,
-                most_complementary_eval_id=most_comp_id,
-                most_complementary_error_corr=most_comp_corr,
-                infer_s=infer_s,
-                ckpt_mb=ckpt_mb,
-                compute_cost=compute_cost,
-                lease_id=eval_lease_id,
-                backend=req.backend,
-                gpu_shape=resolved_gpu,
-                isolation_tier=self.policy.isolation_tier,
-                eval_isolation_mode=self.policy.eval_isolation_mode,
-                git_commit=archive_manifest.git_commit or git_commit,
-                code_tree_sha256=archive_manifest.code_tree_sha256 or code_tree_sha256,
-                checkpoint_sha256=archive_manifest.checkpoint_sha256,
-                audit_flags=combined_audit_flags,
-            )
-            agent_receipt = self._build_agent_receipt(raw_receipt)
-
-            # 8. Commit atomically to SQLite WAL + hash-chained ledger(s) + :ro mirror BEFORE return
-            self.ledger.append_eval(raw_receipt, sanitized_receipt=agent_receipt)
-            eval_committed = True
-            for pair in diversity_pairs:
-                prior_eid = pair.get("eval_id")
-                if (
-                    isinstance(prior_eid, int)
-                    and not isinstance(prior_eid, bool)
-                    and prior_eid >= 1
-                ):
-                    self.ledger.db.upsert_eval_diversity_pair(
-                        eval_id,
-                        prior_eid,
-                        report.primary_metric,
-                        error_corr=safe_finite_float(pair.get("error_corr")),
-                        blend_score=safe_finite_float(pair.get("blend_score")),
-                        best_single_score=safe_finite_float(pair.get("best_single_score")),
-                        blend_gain=safe_finite_float(pair.get("blend_gain")),
+                    raw_receipt = EvalReceipt(
+                        eval_id=eval_id,
+                        lab_id=self.policy.lab_id,
+                        branch_id=effective_branch_id,
+                        round_id=req.round_id,
+                        phase=phase_lit,
+                        primary_metric=report.primary_metric,
+                        higher_is_better=report.higher_is_better,
+                        primary_score=report.primary_score,
+                        feedback_mode=self.policy.feedback_mode,
+                        redacted=False,
+                        feedback_message=None,
+                        oof_score=req.oof_score,
+                        oof_val_gap=oof_val_gap,
+                        oof_val_gap_band=oof_val_gap_band,
+                        secondary_metrics=secondary_clean,
+                        bootstrap_ci=report.bootstrap_ci,
+                        sbs_score=report.sbs_score,
+                        max_error_corr_to_prior=max_err_corr,
+                        most_complementary_eval_id=most_comp_id,
+                        most_complementary_error_corr=most_comp_corr,
+                        infer_s=infer_s,
+                        ckpt_mb=ckpt_mb,
+                        compute_cost=compute_cost,
+                        lease_id=eval_lease_id,
+                        backend=req.backend,
+                        gpu_shape=resolved_gpu,
+                        isolation_tier=self.policy.isolation_tier,
+                        eval_isolation_mode=self.policy.eval_isolation_mode,
+                        git_commit=archive_manifest.git_commit or git_commit,
+                        code_tree_sha256=archive_manifest.code_tree_sha256 or code_tree_sha256,
+                        checkpoint_sha256=archive_manifest.checkpoint_sha256,
+                        audit_flags=combined_audit_flags,
                     )
-            return raw_receipt, agent_receipt
+                    agent_receipt = self._build_agent_receipt(raw_receipt)
+
+                    # 8. Commit atomically to SQLite WAL + hash-chained ledger(s) + :ro mirror
+                    self.ledger.append_eval(raw_receipt, sanitized_receipt=agent_receipt)
+                    eval_committed = True
+                    _release_reserved_slot_locked()
+                    for pair in diversity_pairs:
+                        prior_eid = pair.get("eval_id")
+                        if (
+                            isinstance(prior_eid, int)
+                            and not isinstance(prior_eid, bool)
+                            and prior_eid >= 1
+                        ):
+                            self.ledger.db.upsert_eval_diversity_pair(
+                                eval_id,
+                                prior_eid,
+                                report.primary_metric,
+                                error_corr=safe_finite_float(pair.get("error_corr")),
+                                blend_score=safe_finite_float(pair.get("blend_score")),
+                                best_single_score=safe_finite_float(
+                                    pair.get("best_single_score")
+                                ),
+                                blend_gain=safe_finite_float(pair.get("blend_gain")),
+                            )
+                    return raw_receipt, agent_receipt
+                finally:
+                    if (
+                        archived_eval_dir is not None
+                        and not eval_committed
+                        and not os.path.islink(archived_eval_dir)
+                        and self.ledger.db.get_eval(eval_id) is None
+                    ):
+                        shutil.rmtree(archived_eval_dir, ignore_errors=True)
         finally:
-            if (
-                archived_eval_dir is not None
-                and not eval_committed
-                and not os.path.islink(archived_eval_dir)
-                and self.ledger.db.get_eval(eval_id) is None
-            ):
-                shutil.rmtree(archived_eval_dir, ignore_errors=True)
+            if slot_reserved:
+                with self._eval_lock:
+                    _release_reserved_slot_locked()
             shutil.rmtree(eval_scratch, ignore_errors=True)
 
     # ------------------------------------------------------------------

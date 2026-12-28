@@ -519,7 +519,12 @@ def test_portfolio_multi_round_successive_halving_e2e(sandbox_tmp_dir: Path) -> 
             # Round 1 Barrier: inspect status, prune b3_ssm, write findings, allocate R2 + fork
             assert set(ctx.branch_memory_dirs) == {"b1_dilated", "b2_unet", "b3_ssm"}
             for bid_key, mem_path in ctx.branch_memory_dirs.items():
-                assert mem_path == paths.branch_worktree_dir(bid_key) / "memory"
+                assert mem_path.is_dir()
+                assert mem_path.resolve().is_relative_to(paths.scratch_dir.resolve())
+                assert not mem_path.resolve().is_relative_to(
+                    paths.branch_worktree_dir(bid_key).resolve()
+                )
+                assert (mem_path / "eda.md").is_file()
             assert "round 1 review barrier" in prompt.lower()
             status = client.call("portfolio", {"action": "status"})
             assert status["ok"] is True

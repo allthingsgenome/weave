@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import argparse
 import contextlib
+import gzip
+import io
 import json
 import os
 import stat
@@ -12,6 +14,9 @@ import tempfile
 from collections.abc import Mapping
 from pathlib import Path
 from typing import Any
+
+import numpy as np
+import pandas as pd
 
 from weave.lab.diversity import (
     compute_signature_binned_corr,
@@ -25,6 +30,9 @@ from weave.tasks.registry import get_task
 from weave.tasks.stats import safe_finite_float
 from weave.types import canonical_json
 
+_MAX_UNTRUSTED_TABULAR_BYTES = 512 * 1024 * 1024
+_MAX_UNTRUSTED_TABULAR_DECOMPRESSED_BYTES = 1024 * 1024 * 1024
+
 
 def _assert_regular_no_symlink(path: Path, *, label: str) -> Path:
     if os.path.islink(path):
@@ -35,6 +43,194 @@ def _assert_regular_no_symlink(path: Path, *, label: str) -> Path:
     if not stat.S_ISREG(st.st_mode):
         raise ValueError(f"Expected regular file for {label}: {path}")
     return path
+
+
+def _load_tabular_bounded(
+    path: Path,
+    *,
+    max_bytes: int | None = None,
+    max_decompressed_bytes: int | None = None,
+    label: str = "tabular file",
+) -> pd.DataFrame:
+    """Load Parquet, CSV, or TSV tabular file inside `python -I` with strict size caps."""
+    _assert_regular_no_symlink(path, label=label)
+    st = os.lstat(path)
+    if max_bytes is not None and st.st_size > max_bytes:
+        raise ValueError(
+            f"{label} size ({st.st_size} bytes) exceeds maximum allowed ({max_bytes} bytes): {path}"
+        )
+
+    suffixes = [s.lower() for s in path.suffixes]
+    if not suffixes:
+        raise ValueError(f"Cannot infer tabular format without extension: {path}")
+    last = suffixes[-1]
+    prev = suffixes[-2] if len(suffixes) >= 2 else ""
+
+    try:
+        if last in {".parquet", ".pq"}:
+            if max_decompressed_bytes is not None:
+                try:
+                    import pyarrow.parquet as pq
+                except ImportError:
+                    pq = None
+                if pq is not None:
+                    pf = pq.ParquetFile(path)
+                    meta = pf.metadata
+                    if meta is not None:
+                        uncompressed = sum(
+                            int(meta.row_group(i).total_byte_size)
+                            for i in range(meta.num_row_groups)
+                        )
+                        if uncompressed > max_decompressed_bytes:
+                            raise ValueError(
+                                f"{label} unpacked Parquet size ({uncompressed} bytes) "
+                                f"exceeds maximum allowed ({max_decompressed_bytes} bytes): {path}"
+                            )
+            return pd.read_parquet(path)
+        if last == ".gz" and prev in {".csv", ".tsv", ".txt"}:
+            sep = "\t" if prev in {".tsv", ".txt"} else ","
+            if max_decompressed_bytes is not None:
+                buf = io.BytesIO()
+                total = 0
+                with gzip.open(path, "rb") as gz:
+                    while True:
+                        chunk = gz.read(65536)
+                        if not chunk:
+                            break
+                        total += len(chunk)
+                        if total > max_decompressed_bytes:
+                            raise ValueError(
+                                f"{label} decompressed size exceeds maximum allowed "
+                                f"({max_decompressed_bytes} bytes): {path}"
+                            )
+                        buf.write(chunk)
+                buf.seek(0)
+                return pd.read_csv(buf, sep=sep)
+            return pd.read_csv(path, sep=sep)
+        if last in {".tsv", ".txt"}:
+            return pd.read_csv(path, sep="\t")
+        if last == ".csv":
+            return pd.read_csv(path, sep=",")
+    except ValueError:
+        raise
+    except Exception as exc:
+        raise ValueError(f"Failed to read tabular file {path}: {exc}") from exc
+    raise ValueError(f"Unsupported tabular extension {''.join(suffixes)!r}: {path}")
+
+
+def _validate_and_unpermute_tabular_predictions(
+    prepared: PreparedSplitFiles,
+    raw_preds_path: Path,
+    unpermuted_out_path: Path,
+    *,
+    max_bytes: int = _MAX_UNTRUSTED_TABULAR_BYTES,
+    max_decompressed_bytes: int = _MAX_UNTRUSTED_TABULAR_DECOMPRESSED_BYTES,
+) -> Path:
+    """Validate untrusted tabular predictions against `example_submission` and un-permute."""
+    pred_df = _load_tabular_bounded(
+        raw_preds_path,
+        max_bytes=max_bytes,
+        max_decompressed_bytes=max_decompressed_bytes,
+        label="predictions",
+    )
+    example_df = _load_tabular_bounded(
+        prepared.example_submission_path,
+        label="example_submission",
+    )
+
+    id_col = prepared.id_column
+    target_cols = list(prepared.target_columns)
+    expected_cols = [id_col, *target_cols]
+    example_cols = [str(c) for c in example_df.columns]
+    pred_cols = [str(c) for c in pred_df.columns]
+
+    if len(pred_cols) != len(set(pred_cols)):
+        raise ValueError(f"Predictions contain duplicate column names: {pred_cols}")
+    missing_cols = [c for c in expected_cols if c not in pred_cols]
+    if missing_cols:
+        raise ValueError(
+            f"Predictions missing required column(s) {missing_cols}; expected {example_cols}"
+        )
+    extra_cols = [c for c in pred_cols if c not in example_cols]
+    if extra_cols:
+        raise ValueError(
+            f"Predictions contain unexpected extra column(s) {extra_cols}; expected {example_cols}"
+        )
+    if set(pred_cols) != set(example_cols):
+        raise ValueError(
+            f"Prediction columns {pred_cols} do not match example_submission columns {example_cols}"
+        )
+
+    for col in target_cols:
+        series = pred_df[col]
+        if pd.api.types.is_bool_dtype(series) or not pd.api.types.is_numeric_dtype(series):
+            raise ValueError(
+                f"Prediction target column {col!r} must be numeric, got dtype {series.dtype}"
+            )
+
+    if pred_df[id_col].isna().any():
+        raise ValueError(f"Null/NaN values found in prediction column {id_col!r}")
+    pred_ids = [str(v).strip() for v in pred_df[id_col].tolist()]
+    if any(not v for v in pred_ids):
+        raise ValueError(f"Empty strings found in prediction column {id_col!r}")
+    if len(set(pred_ids)) != len(pred_ids):
+        raise ValueError(f"Duplicate {id_col!r} entries found in predictions")
+
+    example_ids = [str(v).strip() for v in example_df[id_col].tolist()]
+    if len(pred_ids) != len(example_ids):
+        raise ValueError(
+            f"Prediction row count ({len(pred_ids)}) != expected ({len(example_ids)})"
+        )
+    if set(pred_ids) != set(example_ids):
+        missing_ids = sorted(set(example_ids) - set(pred_ids))[:5]
+        extra_ids = sorted(set(pred_ids) - set(example_ids))[:5]
+        raise ValueError(
+            f"Prediction {id_col!r} mismatch (missing={missing_ids}, extra={extra_ids})"
+        )
+
+    val_inputs_df = _load_tabular_bounded(prepared.val_inputs_path, label="val_inputs")
+    val_labels_df = _load_tabular_bounded(prepared.val_labels_path, label="val_labels")
+    val_input_ids = [str(v).strip() for v in val_inputs_df[id_col].tolist()]
+    val_label_ids = [str(v).strip() for v in val_labels_df[id_col].tolist()]
+
+    if prepared.val_permutation_path is None:
+        raise RuntimeError("val_permutation_path is required for tabular prediction validation")
+    _assert_regular_no_symlink(prepared.val_permutation_path, label="val_permutation_path")
+    perm = np.load(prepared.val_permutation_path, allow_pickle=False)
+    if perm.ndim != 1 or len(perm) != len(val_label_ids) or len(perm) != len(val_input_ids):
+        raise RuntimeError(
+            f"Invalid val_row_permutation shape {perm.shape} for n_val={len(val_label_ids)}"
+        )
+    perm_int = perm.astype(np.int64, copy=False)
+    if not np.array_equal(np.sort(perm_int), np.arange(len(val_label_ids), dtype=np.int64)):
+        raise RuntimeError("val_row_permutation.npy is not a valid bijection over 0..n_val-1")
+
+    expected_permuted_ids = [val_label_ids[int(idx)] for idx in perm_int.tolist()]
+    if val_input_ids != expected_permuted_ids:
+        raise RuntimeError(
+            "Host val_inputs_unlabeled.parquet row order does not match val_row_permutation.npy"
+        )
+
+    indexed = pred_df.assign(_weave_norm_id=pred_ids).set_index("_weave_norm_id")
+    permuted_aligned = indexed.loc[val_input_ids, target_cols].copy()
+    permuted_aligned.insert(0, id_col, val_input_ids)
+    permuted_aligned = permuted_aligned.reset_index(drop=True)
+
+    inv_perm = np.argsort(perm_int)
+    unpermuted = permuted_aligned.iloc[inv_perm].reset_index(drop=True)
+    if unpermuted[id_col].tolist() != val_label_ids:
+        raise RuntimeError("Un-permuted prediction row_ids failed canonical alignment check")
+
+    for col in target_cols:
+        unpermuted[col] = unpermuted[col].astype(np.float64)
+
+    if os.path.islink(unpermuted_out_path) or os.path.islink(unpermuted_out_path.parent):
+        raise SymlinkViolationError(
+            f"Symlink disallowed for unpermuted_out_path: {unpermuted_out_path}"
+        )
+    unpermuted_out_path.parent.mkdir(parents=True, exist_ok=True)
+    unpermuted.to_parquet(unpermuted_out_path, index=False)
+    return unpermuted_out_path
 
 
 def _execute_request(req: dict[str, Any]) -> dict[str, Any]:
@@ -227,15 +423,20 @@ def _execute_request(req: dict[str, Any]) -> dict[str, Any]:
                         and isinstance(rep_preds_str, str)
                         and rep_preds_str
                     ):
-                        blend_res = blend_fn(
-                            prepared,
-                            Path(rep_preds_str),
-                            preds_path,
-                            primary_metric=report.primary_metric,
-                            sig_a_path=Path(rep_sig_str) if rep_sig_str else None,
-                            sig_b_path=sig_out_path,
-                            task_config=task_config,
-                        )
+                        try:
+                            blend_res = blend_fn(
+                                prepared,
+                                Path(rep_preds_str),
+                                preds_path,
+                                primary_metric=report.primary_metric,
+                                sig_a_path=Path(rep_sig_str) if rep_sig_str else None,
+                                sig_b_path=sig_out_path,
+                                task_config=task_config,
+                            )
+                        except SymlinkViolationError:
+                            raise
+                        except Exception:
+                            blend_res = None
                         if isinstance(blend_res, Mapping):
                             blend_score = safe_finite_float(blend_res.get("blend_score"))
                             best_single_score = safe_finite_float(
@@ -308,20 +509,44 @@ def _execute_request(req: dict[str, Any]) -> dict[str, Any]:
             )
 
         validator = getattr(task, "validate_and_unpermute_predictions", None)
-        if not callable(validator):
-            raise ValueError(
-                f"Task {task_name!r} does not implement validate_and_unpermute_predictions"
+        if callable(validator):
+            out_path = Path(
+                validator(
+                    prepared,
+                    raw_preds_path,
+                    unpermuted_out_path,
+                    is_rc=bool(req.get("is_rc", False)),
+                    task_config=task_config,
+                )
             )
-
-        out_path = Path(
-            validator(
+        else:
+            raw_max_bytes = req.get("max_pred_bytes")
+            max_bytes = (
+                int(raw_max_bytes)
+                if (
+                    isinstance(raw_max_bytes, int)
+                    and not isinstance(raw_max_bytes, bool)
+                    and raw_max_bytes > 0
+                )
+                else _MAX_UNTRUSTED_TABULAR_BYTES
+            )
+            raw_max_decomp = req.get("max_pred_decompressed_bytes")
+            max_decomp = (
+                int(raw_max_decomp)
+                if (
+                    isinstance(raw_max_decomp, int)
+                    and not isinstance(raw_max_decomp, bool)
+                    and raw_max_decomp > 0
+                )
+                else _MAX_UNTRUSTED_TABULAR_DECOMPRESSED_BYTES
+            )
+            out_path = _validate_and_unpermute_tabular_predictions(
                 prepared,
                 raw_preds_path,
                 unpermuted_out_path,
-                is_rc=bool(req.get("is_rc", False)),
-                task_config=task_config,
+                max_bytes=max_bytes,
+                max_decompressed_bytes=max_decomp,
             )
-        )
         _assert_regular_no_symlink(out_path, label="unpermuted_path")
         return {
             "ok": True,
