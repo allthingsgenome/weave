@@ -267,6 +267,7 @@ STREAMING_CHUNK_SIZE: int = 200_000
 SIGNATURE_MAX_SAMPLE: int = 65_536
 SIGNATURE_NUM_BINS: int = 4096
 _NPY_MAGIC = b"\x93NUMPY"
+_MAX_NPY_HEADER_SIZE: int = 10_000
 _SIGNATURE_REQUIRED_KEYS: tuple[str, ...] = (
     "residual_sample",
     "binned_residuals",
@@ -324,11 +325,19 @@ def read_npy_header(stream: BinaryIO) -> tuple[tuple[int, ...], bool, np.dtype[A
     elif version == (3, 0):
         raw_len = _read_exact(stream, 4)
         header_len = int.from_bytes(raw_len, byteorder="little", signed=False)
+        if header_len > _MAX_NPY_HEADER_SIZE:
+            raise ValueError(
+                f"NPY 3.0 header size ({header_len} bytes) exceeds maximum allowed "
+                f"({_MAX_NPY_HEADER_SIZE} bytes)"
+            )
         header_bytes = _read_exact(stream, header_len)
         header_dict = ast.literal_eval(header_bytes.decode("utf-8"))
         if not isinstance(header_dict, dict):
             raise ValueError("Invalid NPY 3.0 header payload")
-        shape = tuple(int(x) for x in header_dict["shape"])
+        raw_shape = header_dict.get("shape")
+        if not isinstance(raw_shape, tuple):
+            raise ValueError("Invalid NPY 3.0 header shape")
+        shape = tuple(int(x) for x in raw_shape)
         fortran_order = bool(header_dict["fortran_order"])
         dtype = np.dtype(header_dict["descr"])
     else:

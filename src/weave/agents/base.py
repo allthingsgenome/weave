@@ -52,12 +52,15 @@ signal.signal(signal.SIGINT, _shutdown)
 try:
     with tempfile.TemporaryDirectory(prefix="weave_relay_", dir="/tmp") as tmp_dir:
         tmp_root = Path(tmp_dir)
+        net_relay_script = cfg.get("net_relay_script")
         for item in cfg.get("relays", []):
             kind = item["kind"]
             uds = item["uds"]
             port_file = tmp_root / f"{kind}.port"
-            proc = subprocess.Popen(
-                [
+            relay_cmd = (
+                [sys.executable, net_relay_script, "--uds", uds, "--port-file", str(port_file)]
+                if net_relay_script and os.path.isfile(net_relay_script)
+                else [
                     sys.executable,
                     "-m",
                     "weave.sandbox.net_relay",
@@ -65,7 +68,10 @@ try:
                     uds,
                     "--port-file",
                     str(port_file),
-                ],
+                ]
+            )
+            proc = subprocess.Popen(
+                relay_cmd,
                 stdin=subprocess.DEVNULL,
                 stdout=subprocess.DEVNULL,
                 stderr=subprocess.DEVNULL,
@@ -426,7 +432,12 @@ def wrap_zone2_relay_command(
         return list(cmd)
     import json
 
-    cfg_json = json.dumps({"relays": relays}, separators=(",", ":"))
+    cfg: dict[str, Any] = {"relays": relays}
+    if python_exe is None:
+        net_relay_py = Path(__file__).resolve().parent.parent / "sandbox" / "net_relay.py"
+        if net_relay_py.is_file():
+            cfg["net_relay_script"] = str(net_relay_py)
+    cfg_json = json.dumps(cfg, separators=(",", ":"))
     exe = python_exe if python_exe is not None else sys.executable
     return [exe, "-c", _ZONE2_RELAY_RUNNER, cfg_json, *cmd]
 

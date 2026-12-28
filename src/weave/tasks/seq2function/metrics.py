@@ -369,18 +369,31 @@ def _aggregate_allelic_deltas(
             ref_fin = np.isfinite(yt_ref)
             alt_fin = np.isfinite(yt_alt)
             if np.any(ref_fin) and np.any(alt_fin):
+                sub_ref = ref_arr[ref_fin]
+                sub_alt = alt_arr[alt_fin]
                 d_true[p_idx, j] = float(
-                    _stable_group_mean(yt_alt[alt_fin]) - _stable_group_mean(yt_ref[ref_fin])
+                    _stable_group_mean(y_true_2d[sub_alt, j])
+                    - _stable_group_mean(y_true_2d[sub_ref, j])
                 )
-            d_pred[p_idx, j] = float(
-                _stable_group_mean(y_pred_2d[alt_arr, j])
-                - _stable_group_mean(y_pred_2d[ref_arr, j])
-            )
-            if d_base is not None and y_base_2d is not None:
-                d_base[p_idx, j] = float(
-                    _stable_group_mean(y_base_2d[alt_arr, j])
-                    - _stable_group_mean(y_base_2d[ref_arr, j])
+                d_pred[p_idx, j] = float(
+                    _stable_group_mean(y_pred_2d[sub_alt, j])
+                    - _stable_group_mean(y_pred_2d[sub_ref, j])
                 )
+                if d_base is not None and y_base_2d is not None:
+                    d_base[p_idx, j] = float(
+                        _stable_group_mean(y_base_2d[sub_alt, j])
+                        - _stable_group_mean(y_base_2d[sub_ref, j])
+                    )
+            else:
+                d_pred[p_idx, j] = float(
+                    _stable_group_mean(y_pred_2d[alt_arr, j])
+                    - _stable_group_mean(y_pred_2d[ref_arr, j])
+                )
+                if d_base is not None and y_base_2d is not None:
+                    d_base[p_idx, j] = float(
+                        _stable_group_mean(y_base_2d[alt_arr, j])
+                        - _stable_group_mean(y_base_2d[ref_arr, j])
+                    )
 
     return d_true, d_pred, d_base, v_ids, clusters_out
 

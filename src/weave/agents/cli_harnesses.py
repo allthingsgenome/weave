@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import atexit
+import copy
 import json
+import math
 import os
 import shutil
 import subprocess
@@ -224,21 +226,24 @@ def _is_disjoint_from_worktree(target: Path, worktree: Path) -> bool:
     return not target.is_relative_to(worktree) and not worktree.is_relative_to(target)
 
 
-def _build_agy_settings_json(ctx: AgentContext) -> str:
-    """Build session-scoped `agy --settings` JSON for workspace bounds and broker access."""
-    allow_rules: list[str] = []
-    deny_rules: list[str] = []
+def _collect_tier_b_policy_paths(
+    ctx: AgentContext,
+) -> tuple[list[Path], list[Path], list[Path], list[Path]]:
+    """Collect Tier B `(allow_write_paths, allow_read_paths, rw_deny_paths, write_deny_paths)`."""
+    allow_write: list[Path] = []
+    allow_read: list[Path] = []
+    rw_deny: list[Path] = []
+    write_deny: list[Path] = []
 
-    def _add_unique(bucket: list[str], rule: str) -> None:
-        if rule not in bucket:
-            bucket.append(rule)
+    def _add_path(bucket: list[Path], path: Path) -> None:
+        if path not in bucket:
+            bucket.append(path)
 
     if ctx.broker_sock is not None:
-        broker_resolved = ctx.broker_sock.expanduser().resolve()
-        _add_unique(allow_rules, f"write_file({broker_resolved})")
+        _add_path(allow_write, ctx.broker_sock.expanduser().resolve())
 
     # Mount the active Python prefix and Weave package root read-only so `weave` CLI works inside
-    # `agy --sandbox` even when installed in a Pixi env outside the lab worktree.
+    # Tier B sandboxes even when installed in a Pixi env outside the lab worktree.
     env_roots = [
         Path(sys.prefix).expanduser().resolve(),
         Path(sys.executable).resolve().parent.parent,
@@ -246,15 +251,14 @@ def _build_agy_settings_json(ctx: AgentContext) -> str:
     ]
     for root in env_roots:
         if root.exists():
-            _add_unique(allow_rules, f"read_file({root})")
+            _add_path(allow_read, root)
 
     worktree_resolved = ctx.worktree_dir.expanduser().resolve()
-    _add_unique(deny_rules, f"write_file({worktree_resolved / '.git'})")
+    _add_path(write_deny, worktree_resolved / ".git")
 
-    # Explicitly deny Zone 1 secrets/sealed artifacts (closes v1.5.14+ auto-mode read default).
+    # Explicitly deny Zone 1 secrets/sealed artifacts.
     host_state = ctx.host_state_dir.expanduser().resolve()
-    _add_unique(deny_rules, f"read_file({host_state})")
-    _add_unique(deny_rules, f"write_file({host_state})")
+    _add_path(rw_deny, host_state)
 
     lab_home = _infer_zone1_lab_home(ctx)
     readable_records = (
@@ -266,6 +270,9 @@ def _build_agy_settings_json(ctx: AgentContext) -> str:
             "git",
             "git_meta.json",
             "lab.db",
+            "lab.db-wal",
+            "lab.db-shm",
+            "lab.db-journal",
             "policy.json",
             "policy.sha256",
             "ledger.jsonl",
@@ -281,6 +288,8 @@ def _build_agy_settings_json(ctx: AgentContext) -> str:
             "scratch",
             "tmp",
             "run/control.sock",
+            "run/control.token",
+            "run/daemon.lock",
             "run/egress.sock",
             "run/llm_relay.sock",
         ]
@@ -288,17 +297,15 @@ def _build_agy_settings_json(ctx: AgentContext) -> str:
         if readable_records is None or readable_records != raw_records_dir:
             zone1_rels.append("records")
         for rel in zone1_rels:
-            target = lab_home / rel
-            _add_unique(deny_rules, f"read_file({target})")
-            _add_unique(deny_rules, f"write_file({target})")
+            _add_path(rw_deny, lab_home / rel)
 
         lab_shared_memory = lab_home / "shared_memory"
         if _is_disjoint_from_worktree(lab_shared_memory, worktree_resolved):
-            _add_unique(deny_rules, f"write_file({lab_shared_memory})")
+            _add_path(write_deny, lab_shared_memory)
 
         ro_docs_dir = lab_home / "ro_docs"
         if _is_disjoint_from_worktree(ro_docs_dir, worktree_resolved):
-            _add_unique(deny_rules, f"write_file({ro_docs_dir})")
+            _add_path(write_deny, ro_docs_dir)
 
     # Deny writes to read-only lab paths exposed via `--add-dir`.
     ro_candidates: list[Path | None] = [
@@ -321,20 +328,20 @@ def _build_agy_settings_json(ctx: AgentContext) -> str:
             continue
         resolved_ro = ro_cand.expanduser().resolve()
         if _is_disjoint_from_worktree(resolved_ro, worktree_resolved):
-            _add_unique(deny_rules, f"write_file({resolved_ro})")
+            _add_path(write_deny, resolved_ro)
 
     readable_shared_memory: Path | None = None
     if ctx.shared_memory_dir is not None:
         expanded_shared = ctx.shared_memory_dir.expanduser()
         resolved_shared = expanded_shared.resolve()
         if _is_disjoint_from_worktree(resolved_shared, worktree_resolved):
-            _add_unique(deny_rules, f"write_file({resolved_shared})")
+            _add_path(write_deny, resolved_shared)
         if (
             not os.path.islink(expanded_shared)
             and expanded_shared.is_dir()
             and not _directory_exposes_protected_zone1(resolved_shared, host_state)
         ):
-            _add_unique(allow_rules, f"read_file({resolved_shared})")
+            _add_path(allow_read, resolved_shared)
             readable_shared_memory = resolved_shared
 
     readable_branch_memories: list[Path] = []
@@ -343,39 +350,36 @@ def _build_agy_settings_json(ctx: AgentContext) -> str:
         if lab_home is not None:
             base_wt = lab_home / "worktree"
             if _is_disjoint_from_worktree(base_wt, worktree_resolved):
-                _add_unique(deny_rules, f"read_file({base_wt})")
-                _add_unique(deny_rules, f"write_file({base_wt})")
+                _add_path(rw_deny, base_wt)
             branches_root = lab_home / "branches"
             own_gitdir_file = branches_root / ctx.branch_id / "gitdir.txt"
             if _is_disjoint_from_worktree(own_gitdir_file, worktree_resolved):
-                _add_unique(deny_rules, f"read_file({own_gitdir_file})")
-                _add_unique(deny_rules, f"write_file({own_gitdir_file})")
+                _add_path(rw_deny, own_gitdir_file)
             if not os.path.islink(branches_root) and branches_root.is_dir():
                 for child in sorted(branches_root.iterdir()):
                     sibling_target = branches_root / child.name
                     if child.name != ctx.branch_id and _is_disjoint_from_worktree(
                         sibling_target, worktree_resolved
                     ):
-                        _add_unique(deny_rules, f"read_file({sibling_target})")
-                        _add_unique(deny_rules, f"write_file({sibling_target})")
+                        _add_path(rw_deny, sibling_target)
     else:
         # Coordinator / single-branch in Tier B: deny writes into branches/, allow reading
         # explicitly provided branch memory dirs while keeping them read-only.
         if lab_home is not None:
             branches_root = lab_home / "branches"
             if _is_disjoint_from_worktree(branches_root, worktree_resolved):
-                _add_unique(deny_rules, f"write_file({branches_root})")
+                _add_path(write_deny, branches_root)
         for _bid, mem_dir in sorted(ctx.branch_memory_dirs.items()):
             expanded_mem = mem_dir.expanduser()
             resolved_mem = expanded_mem.resolve()
             if _is_disjoint_from_worktree(resolved_mem, worktree_resolved):
-                _add_unique(deny_rules, f"write_file({resolved_mem})")
+                _add_path(write_deny, resolved_mem)
             if (
                 not os.path.islink(expanded_mem)
                 and expanded_mem.is_dir()
                 and not _directory_exposes_protected_zone1(resolved_mem, host_state)
             ):
-                _add_unique(allow_rules, f"read_file({resolved_mem})")
+                _add_path(allow_read, resolved_mem)
                 readable_branch_memories.append(resolved_mem)
 
     # Explicitly deny user-global customization directories (and external skill/plugin roots
@@ -391,22 +395,180 @@ def _build_agy_settings_json(ctx: AgentContext) -> str:
     for custom_target in _collect_user_customization_deny_paths(
         home_dir, protected_allow_roots=protected_allow_roots
     ):
-        _add_unique(deny_rules, f"read_file({custom_target})")
-        _add_unique(deny_rules, f"write_file({custom_target})")
+        _add_path(rw_deny, custom_target)
 
-    settings: dict[str, Any] = {
+    return allow_write, allow_read, rw_deny, write_deny
+
+
+def _build_agy_settings_dict(ctx: AgentContext) -> dict[str, Any]:
+    """Build session-scoped `agy --settings` mapping for workspace bounds and broker access."""
+    allow_write, allow_read, rw_deny, write_deny = _collect_tier_b_policy_paths(ctx)
+    allow_rules: list[str] = []
+    deny_rules: list[str] = []
+
+    def _add_unique(bucket: list[str], rule: str) -> None:
+        if rule not in bucket:
+            bucket.append(rule)
+
+    for target in allow_write:
+        _add_unique(allow_rules, f"write_file({target})")
+    for target in allow_read:
+        _add_unique(allow_rules, f"read_file({target})")
+    for target in write_deny:
+        _add_unique(deny_rules, f"write_file({target})")
+    for target in rw_deny:
+        _add_unique(deny_rules, f"read_file({target})")
+        _add_unique(deny_rules, f"write_file({target})")
+
+    return {
         "allowNonWorkspaceAccess": False,
         "permissions": {
             "allow": allow_rules,
             "deny": deny_rules,
         },
     }
-    return json.dumps(settings, separators=(",", ":"), sort_keys=True)
+
+
+def _build_agy_settings_json(ctx: AgentContext) -> str:
+    """Build session-scoped `agy --settings` JSON for workspace bounds and broker access."""
+    return json.dumps(_build_agy_settings_dict(ctx), separators=(",", ":"), sort_keys=True)
+
+
+def _build_claude_settings_dict(ctx: AgentContext) -> dict[str, Any]:
+    """Build Tier B `claude --settings` mapping denying Zone 1 and read-only lab writes."""
+    _allow_write, _allow_read, rw_deny, write_deny = _collect_tier_b_policy_paths(ctx)
+    deny_rules: list[str] = []
+
+    def _add_unique(rule: str) -> None:
+        if rule not in deny_rules:
+            deny_rules.append(rule)
+
+    def _add_tool_path_denies(tools: Sequence[str], target: Path) -> None:
+        target_str = str(target)
+        is_existing_file = target.is_file() and not target.is_symlink()
+        for tool in tools:
+            _add_unique(f"{tool}({target_str})")
+            if not is_existing_file:
+                _add_unique(f"{tool}({target_str}/**)")
+
+    for target in rw_deny:
+        _add_tool_path_denies(("Read", "Edit", "Write"), target)
+    for target in write_deny:
+        _add_tool_path_denies(("Edit", "Write"), target)
+
+    return {
+        "permissions": {
+            "deny": deny_rules,
+        },
+    }
+
+
+def _build_claude_settings_json(ctx: AgentContext) -> str:
+    """Build Tier B `claude --settings` JSON denying Zone 1 and read-only lab writes."""
+    return json.dumps(_build_claude_settings_dict(ctx), separators=(",", ":"), sort_keys=True)
+
+
+def _load_user_settings_payload(raw_val: str) -> dict[str, Any]:
+    """Parse a user `--settings` argument (inline JSON object or JSON file path)."""
+    stripped = raw_val.strip()
+    if stripped.startswith("{"):
+        try:
+            parsed = json.loads(stripped)
+        except json.JSONDecodeError as exc:
+            raise ValueError(f"Invalid inline --settings JSON: {exc}") from exc
+    else:
+        settings_path = Path(stripped).expanduser()
+        if not settings_path.is_file():
+            raise ValueError(
+                f"--settings argument must be a JSON object or existing JSON file: {raw_val!r}"
+            )
+        try:
+            parsed = json.loads(settings_path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError) as exc:
+            raise ValueError(f"Failed to read --settings file {settings_path}: {exc}") from exc
+    if not isinstance(parsed, dict):
+        raise ValueError("--settings JSON payload must be an object")
+    return parsed
+
+
+def _merge_cli_settings(
+    extra_args: Sequence[str],
+    weave_settings: Mapping[str, Any],
+) -> tuple[str, list[str]]:
+    """Extract user `--settings` from `extra_args` and merge without weakening Weave deny rules."""
+    filtered: list[str] = []
+    user_payloads: list[dict[str, Any]] = []
+    idx = 0
+    n = len(extra_args)
+    while idx < n:
+        arg = extra_args[idx]
+        if arg == "--settings":
+            if idx + 1 >= n:
+                raise ValueError("--settings flag in cli_extra_args requires a value")
+            user_payloads.append(_load_user_settings_payload(extra_args[idx + 1]))
+            idx += 2
+            continue
+        if arg.startswith("--settings="):
+            user_payloads.append(_load_user_settings_payload(arg.split("=", 1)[1]))
+            idx += 1
+            continue
+        filtered.append(arg)
+        idx += 1
+
+    if not user_payloads:
+        return json.dumps(dict(weave_settings), separators=(",", ":"), sort_keys=True), filtered
+
+    merged: dict[str, Any] = {}
+    user_perms: dict[str, Any] = {}
+    user_allow: list[str] = []
+    user_deny: list[str] = []
+
+    for payload in user_payloads:
+        for k, v in payload.items():
+            if k == "permissions" and isinstance(v, Mapping):
+                for pk, pv in v.items():
+                    if pk == "allow" and isinstance(pv, list):
+                        user_allow.extend(str(item) for item in pv)
+                    elif pk == "deny" and isinstance(pv, list):
+                        user_deny.extend(str(item) for item in pv)
+                    else:
+                        user_perms[str(pk)] = copy.deepcopy(pv)
+            else:
+                merged[str(k)] = copy.deepcopy(v)
+
+    if "allowNonWorkspaceAccess" in weave_settings:
+        merged["allowNonWorkspaceAccess"] = weave_settings["allowNonWorkspaceAccess"]
+
+    raw_weave_perms = weave_settings.get("permissions")
+    weave_perms: Mapping[str, Any] = (
+        raw_weave_perms if isinstance(raw_weave_perms, Mapping) else {}
+    )
+    weave_deny = [str(x) for x in weave_perms.get("deny", [])]
+    weave_allow = [str(x) for x in weave_perms.get("allow", [])]
+
+    final_deny: list[str] = []
+    for rule in (*weave_deny, *user_deny):
+        if rule not in final_deny:
+            final_deny.append(rule)
+    deny_set = set(final_deny)
+
+    final_perms: dict[str, Any] = dict(user_perms)
+    if "allow" in weave_perms or user_allow:
+        final_allow: list[str] = []
+        for rule in (*weave_allow, *user_allow):
+            if rule not in deny_set and rule not in final_allow:
+                final_allow.append(rule)
+        final_perms["allow"] = final_allow
+    final_perms["deny"] = final_deny
+    merged["permissions"] = final_perms
+
+    return json.dumps(merged, separators=(",", ":"), sort_keys=True), filtered
 
 
 def _extract_usage_from_event(
     payload: Mapping[str, Any],
 ) -> tuple[int, int, int, float, bool, bool]:
+    ev_type = str(payload.get("type") or payload.get("event") or "")
     msg_obj = payload.get("message")
     msg_map: Mapping[str, Any] = msg_obj if isinstance(msg_obj, Mapping) else {}
     res_obj = payload.get("result")
@@ -416,7 +578,10 @@ def _extract_usage_from_event(
 
     is_cum_tokens = False
     usage = payload.get("usage")
-    if not isinstance(usage, Mapping):
+    if isinstance(usage, Mapping):
+        if ev_type == "result":
+            is_cum_tokens = True
+    else:
         usage = msg_map.get("usage")
     if not isinstance(usage, Mapping) and isinstance(res_map.get("usage"), Mapping):
         usage = res_map.get("usage")
@@ -428,17 +593,17 @@ def _extract_usage_from_event(
     cached = 0
     out_tok = 0
     if isinstance(usage, Mapping):
-        in_tok = int(usage.get("input_tokens", usage.get("prompt_tokens", 0)) or 0)
-        cached = int(
-            usage.get(
-                "cached_input_tokens",
-                usage.get(
-                    "cache_read_input_tokens",
-                    usage.get("cache_read_tokens", 0),
-                ),
+        base_in = int(usage.get("input_tokens", usage.get("prompt_tokens", 0)) or 0)
+        if "cache_read_input_tokens" in usage or "cache_creation_input_tokens" in usage:
+            cache_read_anth = int(usage.get("cache_read_input_tokens", 0) or 0)
+            cache_create_anth = int(usage.get("cache_creation_input_tokens", 0) or 0)
+            in_tok = base_in + cache_read_anth + cache_create_anth
+            cached = cache_read_anth
+        else:
+            in_tok = base_in
+            cached = int(
+                usage.get("cached_input_tokens", usage.get("cache_read_tokens", 0)) or 0
             )
-            or 0
-        )
         out_tok = int(usage.get("output_tokens", usage.get("completion_tokens", 0)) or 0)
 
     raw_total_cost = payload.get("total_cost_usd")
@@ -448,7 +613,11 @@ def _extract_usage_from_event(
         raw_total_cost = res_map.get("total_cost_usd")
     if raw_total_cost is None and isinstance(usage, Mapping):
         raw_total_cost = usage.get("total_cost_usd")
-    if isinstance(raw_total_cost, (int, float)) and not isinstance(raw_total_cost, bool):
+    if (
+        isinstance(raw_total_cost, (int, float))
+        and not isinstance(raw_total_cost, bool)
+        and math.isfinite(raw_total_cost)
+    ):
         return in_tok, cached, out_tok, max(0.0, float(raw_total_cost)), True, is_cum_tokens
 
     raw_cost = payload.get("cost_usd")
@@ -460,7 +629,11 @@ def _extract_usage_from_event(
         raw_cost = usage.get("cost_usd")
     cost = (
         float(raw_cost)
-        if isinstance(raw_cost, (int, float)) and not isinstance(raw_cost, bool)
+        if (
+            isinstance(raw_cost, (int, float))
+            and not isinstance(raw_cost, bool)
+            and math.isfinite(raw_cost)
+        )
         else 0.0
     )
     return in_tok, cached, out_tok, max(0.0, cost), False, is_cum_tokens
@@ -724,12 +897,22 @@ class _BaseCliAdapter:
                             api_cost_usd += cost_t
 
                     step_obj = parsed.get("step_update")
-                    if ev_type in {"assistant", "turn.completed", "result", "message"} or (
+                    if ev_type in {"assistant", "turn.completed", "message"} or (
                         ev_type == "step_update"
                         and isinstance(step_obj, Mapping)
                         and step_obj.get("state") == "DONE"
                     ):
                         turns += 1
+                    elif ev_type == "result":
+                        raw_num_turns = parsed.get("num_turns")
+                        if (
+                            isinstance(raw_num_turns, int)
+                            and not isinstance(raw_num_turns, bool)
+                            and raw_num_turns > 0
+                        ):
+                            turns = max(turns, raw_num_turns)
+                        elif turns == 0:
+                            turns = 1
 
                     emit_turn_event(
                         on_event,
@@ -874,6 +1057,9 @@ class AgyAdapter(_BaseCliAdapter):
         return super().run_session(ctx, on_event=_wrapped_on_event)
 
     def build_command(self, ctx: AgentContext) -> list[str]:
+        merged_settings_json, filtered_extra = _merge_cli_settings(
+            ctx.cli_extra_args, _build_agy_settings_dict(ctx)
+        )
         argv = [
             self._resolve_binary(ctx),
             "--print-timeout",
@@ -885,15 +1071,14 @@ class AgyAdapter(_BaseCliAdapter):
             "auto",
             "--dangerously-skip-permissions",
         ]
-        if not _has_cli_flag(ctx.cli_extra_args, "--disable-slash-commands"):
+        if not _has_cli_flag(filtered_extra, "--disable-slash-commands"):
             argv.append("--disable-slash-commands")
-        if not _has_cli_flag(ctx.cli_extra_args, "--settings"):
-            argv.extend(["--settings", _build_agy_settings_json(ctx)])
-        if ctx.model and not _has_cli_flag(ctx.cli_extra_args, "--model"):
+        argv.extend(["--settings", merged_settings_json])
+        if ctx.model and not _has_cli_flag(filtered_extra, "--model"):
             argv.extend(["--model", ctx.model])
         for directory in _collect_readable_lab_dirs(ctx):
             argv.extend(["--add-dir", str(directory)])
-        argv.extend(ctx.cli_extra_args)
+        argv.extend(filtered_extra)
         argv.extend(["-p", self._cli_prompt(ctx)])
         return argv
 
@@ -915,12 +1100,25 @@ class ClaudeCodeAdapter(_BaseCliAdapter):
             "stream-json",
             "--verbose",
         ]
-        if ctx.model and not _has_cli_flag(ctx.cli_extra_args, "--model"):
+        if effective_tier == IsolationTier.TIER_A_STRICT:
+            if ctx.model and not _has_cli_flag(ctx.cli_extra_args, "--model"):
+                argv.extend(["--model", ctx.model])
+            if not _has_cli_flag(
+                ctx.cli_extra_args, "--dangerously-skip-permissions", "--permission-mode"
+            ):
+                argv.append("--dangerously-skip-permissions")
+            argv.extend(ctx.cli_extra_args)
+            return argv
+
+        merged_settings_json, filtered_extra = _merge_cli_settings(
+            ctx.cli_extra_args, _build_claude_settings_dict(ctx)
+        )
+        if ctx.model and not _has_cli_flag(filtered_extra, "--model"):
             argv.extend(["--model", ctx.model])
-        if effective_tier == IsolationTier.TIER_B_EXTERNAL_OAUTH:
-            for directory in _collect_readable_lab_dirs(ctx):
-                argv.extend(["--add-dir", str(directory)])
-        argv.extend(ctx.cli_extra_args)
+        argv.extend(["--settings", merged_settings_json])
+        for directory in _collect_readable_lab_dirs(ctx):
+            argv.extend(["--add-dir", str(directory)])
+        argv.extend(filtered_extra)
         return argv
 
 
@@ -939,6 +1137,9 @@ class CodexAdapter(_BaseCliAdapter):
         if effective_tier == IsolationTier.TIER_A_STRICT:
             argv.extend(["--cd", "/workspace"])
         else:
+            # Validate containment of configured lab dirs without passing `--add-dir`:
+            # Codex `--add-dir` grants *writable* access under `--sandbox workspace-write`.
+            _collect_readable_lab_dirs(ctx)
             argv.extend(
                 [
                     "--sandbox",
@@ -947,10 +1148,8 @@ class CodexAdapter(_BaseCliAdapter):
                     str(ctx.worktree_dir.expanduser().resolve()),
                 ]
             )
-            for directory in _collect_readable_lab_dirs(ctx):
-                argv.extend(["--add-dir", str(directory)])
         argv.extend(ctx.cli_extra_args)
-        argv.append(self._cli_prompt(ctx))
+        argv.extend(["--", self._cli_prompt(ctx)])
         return argv
 
 

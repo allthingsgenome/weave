@@ -6,6 +6,7 @@ import base64
 import binascii
 import contextlib
 import copy
+import errno
 import hashlib
 import json
 import os
@@ -43,6 +44,7 @@ from weave.types import IsolationTier, canonical_json
 
 _MIN_BASH_TIMEOUT_S = 1
 _MAX_BASH_TIMEOUT_S = 86_400
+_MAX_TRANSCRIPT_BYTES = 32 * 1024 * 1024
 _VALID_ROLES: frozenset[str] = frozenset({"user", "assistant", "tool"})
 _VALID_IMAGE_MIMES: frozenset[str] = frozenset(
     {"image/png", "image/jpeg", "image/gif", "image/webp"}
@@ -386,23 +388,93 @@ def _close_dangling_tool_calls(messages: list[dict[str, Any]], *, reason: str) -
     return bool(pending)
 
 
+def _read_transcript_bounded(
+    path: Path,
+    *,
+    max_bytes: int = _MAX_TRANSCRIPT_BYTES,
+) -> tuple[bytes | None, str | None]:
+    """Open `path` with `O_NOFOLLOW | O_NONBLOCK`, verify `fstat` regular & size cap, and read."""
+    open_flags = os.O_RDONLY | os.O_NOFOLLOW | getattr(os, "O_NONBLOCK", 0)
+    try:
+        fd = os.open(path, open_flags)
+    except FileNotFoundError:
+        return None, "transcript.json missing"
+    except OSError as exc:
+        if exc.errno == errno.ELOOP:
+            with contextlib.suppress(OSError):
+                path.unlink()
+            return None, "symlink disallowed at transcript.json"
+        if exc.errno == errno.EISDIR:
+            with contextlib.suppress(OSError):
+                shutil.rmtree(path)
+            return None, "directory disallowed at transcript.json"
+        if exc.errno in (errno.ENXIO, errno.EOPNOTSUPP):
+            with contextlib.suppress(OSError):
+                path.unlink()
+            return None, "non-regular file disallowed at transcript.json"
+        return None, f"unreadable transcript.json ({exc.strerror or type(exc).__name__})"
+
+    try:
+        st = os.fstat(fd)
+        if stat.S_ISDIR(st.st_mode):
+            os.close(fd)
+            fd = -1
+            shutil.rmtree(path)
+            return None, "directory disallowed at transcript.json"
+        if not stat.S_ISREG(st.st_mode):
+            os.close(fd)
+            fd = -1
+            path.unlink(missing_ok=True)
+            return None, "non-regular file disallowed at transcript.json"
+        if st.st_size > max_bytes:
+            return None, f"transcript.json exceeds size cap ({st.st_size} > {max_bytes} bytes)"
+
+        chunks: list[bytes] = []
+        total = 0
+        limit = max_bytes + 1
+        while total < limit:
+            chunk = os.read(fd, min(65536, limit - total))
+            if not chunk:
+                break
+            chunks.append(chunk)
+            total += len(chunk)
+        if total > max_bytes:
+            return None, f"transcript.json exceeds size cap (> {max_bytes} bytes)"
+        raw = b"".join(chunks) if len(chunks) > 1 else (chunks[0] if chunks else b"")
+        return raw, None
+    finally:
+        if fd >= 0:
+            os.close(fd)
+
+
 def _has_pending_tool_call(messages: Sequence[Mapping[str, Any]], call_id: str) -> bool:
+    answered_ids: set[str] = set()
     for msg in reversed(messages):
-        if msg.get("role") != "assistant":
+        role = msg.get("role")
+        if role == "tool":
+            answered_id = msg.get("tool_call_id")
+            if isinstance(answered_id, str) and answered_id:
+                answered_ids.add(answered_id)
             continue
-        for tc in msg.get("tool_calls", ()):
-            if isinstance(tc, Mapping) and tc.get("id") == call_id:
-                return True
-        content = msg.get("content")
-        if isinstance(content, list):
-            for block in content:
-                if (
-                    isinstance(block, Mapping)
-                    and block.get("type") == "tool_use"
-                    and block.get("id") == call_id
-                ):
+        if role == "assistant":
+            if call_id in answered_ids:
+                return False
+            for tc in msg.get("tool_calls", ()):
+                if isinstance(tc, Mapping) and tc.get("id") == call_id:
                     return True
-        break
+            content = msg.get("content")
+            if isinstance(content, list):
+                for block in content:
+                    if (
+                        isinstance(block, Mapping)
+                        and block.get("type") == "tool_use"
+                        and block.get("id") == call_id
+                    ):
+                        return True
+            return False
+        # Stop at any non-tool, non-assistant message (e.g. `user`) so we never emit
+        # illegal `[assistant(tool_call), user, tool]` ordering.
+        return False
     return False
 
 
@@ -449,7 +521,7 @@ class FreehandApiAdapter:
         base = (
             ctx.meter_provider()
             if ctx.meter_provider is not None
-            else (ctx.initial_meter or MeterSnapshot())
+            else (ctx.initial_meter or MeterSnapshot(phase=ctx.phase))
         )
         return MeterSnapshot(
             turn=turn,
@@ -470,6 +542,8 @@ class FreehandApiAdapter:
             val_evals_used=base.val_evals_used,
             max_val_evals=base.max_val_evals,
             elapsed_s=elapsed_s,
+            time_limit_s=base.time_limit_s,
+            phase=base.phase,
             best_score=base.best_score,
             primary_metric=base.primary_metric,
             backend=base.backend,
@@ -523,9 +597,8 @@ class FreehandApiAdapter:
         update_last_good: bool = True,
     ) -> tuple[list[dict[str, Any]], list[dict[str, Any]], str, str | None]:
         _ensure_real_dir(transcript_path.parent)
-        reject_reason = _remove_non_regular_transcript_node(transcript_path)
-        if reject_reason is None:
-            raw_bytes = transcript_path.read_bytes()
+        raw_bytes, reject_reason = _read_transcript_bounded(transcript_path)
+        if reject_reason is None and raw_bytes is not None:
             disk_sha = _sha256_bytes(raw_bytes)
             if disk_sha == last_written_sha:
                 baseline = [copy.deepcopy(dict(m)) for m in rollback_messages]
@@ -773,7 +846,19 @@ class FreehandApiAdapter:
                         transcript_path=transcript_path,
                         last_good_path=last_good_path,
                     )
-            if ctx.session_mode == "episodic" and ctx.user_prompt and ctx.user_prompt.strip():
+            if _close_dangling_tool_calls(
+                messages,
+                reason="[interrupted] prior tool call ended without output.",
+            ):
+                last_written_sha, last_good_messages = self._write_transcript_and_snapshot(
+                    messages=messages,
+                    transcript_path=transcript_path,
+                    last_good_path=last_good_path,
+                )
+            if (
+                (ctx.session_mode == "episodic" and ctx.user_prompt and ctx.user_prompt.strip())
+                or (messages and messages[-1].get("role") == "assistant")
+            ):
                 messages.append({"role": "user", "content": initial_user_content})
                 last_written_sha, last_good_messages = self._write_transcript_and_snapshot(
                     messages=messages,
@@ -800,6 +885,7 @@ class FreehandApiAdapter:
                 api_key=ctx.api_key,
                 extra_headers=ctx.api_headers,
                 timeout_s=ctx.request_timeout_s,
+                stop_event=self._interrupted,
             )
 
         total_in = 0
@@ -890,6 +976,30 @@ class FreehandApiAdapter:
                         tools=[BASH_TOOL],
                     )
                 except ProviderError as exc:
+                    if self._interrupted.is_set():
+                        emit_turn_event(
+                            on_event,
+                            event_type="session_interrupted",
+                            ctx=ctx,
+                            isolation_tier=IsolationTier.TIER_A_STRICT,
+                            turn_index=turn_idx,
+                            message="Session interrupted during LLM request",
+                        )
+                        return SessionResult(
+                            adapter_name=self.name,
+                            isolation_tier=IsolationTier.TIER_A_STRICT,
+                            session_mode=ctx.session_mode,
+                            status="interrupted",
+                            returncode=130,
+                            turns=turns_executed,
+                            tokens_in=total_in,
+                            tokens_cached=total_cached,
+                            tokens_out=total_out,
+                            api_cost_usd=total_cost,
+                            elapsed_s=max(0.0, time.monotonic() - started),
+                            transcript_path=transcript_path,
+                            calltrace_path=calltrace_path,
+                        )
                     err_text = str(exc)
                     emit_turn_event(
                         on_event,

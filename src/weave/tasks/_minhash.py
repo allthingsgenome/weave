@@ -548,7 +548,7 @@ def find_tiled_containment_homologs(
     num_perm: int = 128,
     uppercase_only: bool = True,
 ) -> dict[str, Any]:
-    """Tile contigs into non-overlapping spans and detect contig-level haplotig containment."""
+    """Tile contigs (50%-overlapping train, non-overlapping val) for haplotig containment."""
     if not (3 <= k <= 31):
         raise ValueError(f"k must be in [3, 31] for 2-bit uint64 encoding, got {k}")
     if tile_bp <= 0:
@@ -567,14 +567,23 @@ def find_tiled_containment_homologs(
         raise ValueError(f"num_perm must be > 0, got {num_perm}")
 
     cleaner = strip_non_acgt_uppercase_only if uppercase_only else strip_n_bases
+    train_step = max(1, tile_bp // 2)
 
     train_ids: list[str] = []
     train_clean: list[str] = []
     train_tile_contigs: list[str] = []
     for contig_name, seq in train_contigs.items():
         n_bp = len(seq)
-        for start in range(0, n_bp, tile_bp):
-            end = min(n_bp, start + tile_bp)
+        if n_bp <= tile_bp:
+            spans = [(0, n_bp)] if n_bp > 0 else []
+        else:
+            starts = list(range(0, n_bp, train_step))
+            tail_start = n_bp - tile_bp
+            if tail_start > 0 and tail_start not in starts:
+                starts.append(tail_start)
+                starts.sort()
+            spans = [(s, min(n_bp, s + tile_bp)) for s in starts]
+        for start, end in spans:
             cleaned = cleaner(seq[start:end])
             if len(cleaned) >= min_unmasked_bp:
                 train_ids.append(f"{contig_name}:{start}-{end}")
@@ -598,16 +607,21 @@ def find_tiled_containment_homologs(
                 valid_count += 1
         val_valid_tiles_by_contig[contig_name] = valid_count
 
+    zero_tile_val_contigs = sorted(
+        cname for cname, n_valid in val_valid_tiles_by_contig.items() if n_valid == 0
+    )
     if not train_clean or not val_clean:
         return {
             "n_flagged_contigs": 0,
             "max_containment": 0.0,
             "flagged_contigs": [],
+            "zero_tile_val_contigs": zero_tile_val_contigs,
             "n_train_tiles": len(train_clean),
             "n_val_tiles": len(val_clean),
             "n_flagged_tile_pairs": 0,
             "k": k,
             "tile_bp": tile_bp,
+            "train_tile_step_bp": train_step,
             "min_unmasked_bp": min_unmasked_bp,
             "tile_jaccard_threshold": tile_jaccard_threshold,
             "containment_threshold": containment_threshold,
@@ -670,11 +684,13 @@ def find_tiled_containment_homologs(
         "n_flagged_contigs": len(flagged_contigs),
         "max_containment": round(max_containment, 6),
         "flagged_contigs": flagged_contigs,
+        "zero_tile_val_contigs": zero_tile_val_contigs,
         "n_train_tiles": len(train_clean),
         "n_val_tiles": len(val_clean),
         "n_flagged_tile_pairs": int(mh["n_flagged_pairs"]),
         "k": k,
         "tile_bp": tile_bp,
+        "train_tile_step_bp": train_step,
         "min_unmasked_bp": min_unmasked_bp,
         "tile_jaccard_threshold": tile_jaccard_threshold,
         "containment_threshold": containment_threshold,

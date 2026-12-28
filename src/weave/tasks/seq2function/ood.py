@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import tempfile
 from collections.abc import Mapping
 from pathlib import Path
 from typing import Any
@@ -121,15 +122,23 @@ def _classify_roles(labels_df: pd.DataFrame, role_col: str) -> list[str | None]:
     return roles
 
 
-def _finite_col_mean(arr_2d: np.ndarray) -> np.ndarray:
-    """Compute column-wise mean over finite entries (NaN where a column has no finite values)."""
-    out = np.full(arr_2d.shape[1], np.nan, dtype=np.float64)
-    for col_idx in range(arr_2d.shape[1]):
-        col = arr_2d[:, col_idx]
-        fin = col[np.isfinite(col)]
-        if fin.size > 0:
-            out[col_idx] = float(np.mean(fin))
-    return out
+def _finite_masked_col_means(
+    true_2d: np.ndarray,
+    pred_2d: np.ndarray,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Compute column-wise means of `true_2d` and `pred_2d` over rows where `true_2d` is finite."""
+    n_cols = true_2d.shape[1]
+    true_mean = np.full(n_cols, np.nan, dtype=np.float64)
+    pred_mean = np.full(n_cols, np.nan, dtype=np.float64)
+    for col_idx in range(n_cols):
+        t_col = true_2d[:, col_idx]
+        fin_mask = np.isfinite(t_col)
+        if np.any(fin_mask):
+            true_mean[col_idx] = float(np.mean(t_col[fin_mask]))
+            pred_mean[col_idx] = float(np.mean(pred_2d[fin_mask, col_idx]))
+        elif pred_2d.shape[0] > 0:
+            pred_mean[col_idx] = float(np.mean(pred_2d[:, col_idx]))
+    return true_mean, pred_mean
 
 
 def _evaluate_grouped_ood_suite(
@@ -205,8 +214,11 @@ def _evaluate_grouped_ood_suite(
             alt_arr = np.asarray(alt_rows, dtype=np.int64)
             if ref_rows:
                 ref_arr = np.asarray(ref_rows, dtype=np.int64)
-                g_true = y_true_2d[alt_arr] - _finite_col_mean(y_true_2d[ref_arr])[None, :]
-                g_pred = y_pred_2d[alt_arr] - np.mean(y_pred_2d[ref_arr], axis=0, keepdims=True)
+                ref_true_mean, ref_pred_mean = _finite_masked_col_means(
+                    y_true_2d[ref_arr], y_pred_2d[ref_arr]
+                )
+                g_true = y_true_2d[alt_arr] - ref_true_mean[None, :]
+                g_pred = y_pred_2d[alt_arr] - ref_pred_mean[None, :]
                 used_wt_delta = True
             else:
                 g_true = y_true_2d[alt_arr]
@@ -418,25 +430,41 @@ def evaluate_seq2function_ood(
             )
         labels_path = prepared.ood_labels_paths[suite]
 
+        labels_df = pd.read_parquet(labels_path)
+        preds_df = load_table(pred_path)
+
         if suite == "heldout_test":
+            target_cols, aligned_pred_df = _resolve_ood_targets(
+                labels_df, preds_df, prepared, suite=suite, config=config
+            )
             heldout_prep = prepared.model_copy(
                 update={
+                    "target_columns": target_cols,
                     "val_labels_path": labels_path,
                     "val_inputs_path": prepared.ood_inputs_paths[suite],
-                    "n_val": len(pd.read_parquet(labels_path)),
+                    "n_val": len(labels_df),
                 }
             )
-            report = evaluate_seq2function(
-                heldout_prep,
-                pred_path,
-                n_resamples=0,
-                task_config=merged_cfg,
-            )
+            if aligned_pred_df is preds_df:
+                report = evaluate_seq2function(
+                    heldout_prep,
+                    pred_path,
+                    n_resamples=0,
+                    task_config=merged_cfg,
+                )
+            else:
+                with tempfile.TemporaryDirectory(prefix="weave_ood_heldout_") as tmp_dir:
+                    aligned_path = Path(tmp_dir) / "heldout_preds.parquet"
+                    aligned_pred_df.to_parquet(aligned_path, index=False)
+                    report = evaluate_seq2function(
+                        heldout_prep,
+                        aligned_path,
+                        n_resamples=0,
+                        task_config=merged_cfg,
+                    )
             results[suite] = report.model_dump(mode="json")
             continue
 
-        labels_df = pd.read_parquet(labels_path)
-        preds_df = load_table(pred_path)
         _, group_cols = resolve_ood_group_spec(suite, config, labels_df.columns)
         role_col = resolve_ood_role_col(suite, config, labels_df.columns)
 

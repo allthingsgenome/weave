@@ -1285,8 +1285,10 @@ def test_freehand_api_resumes_missing_symlink_transcript_episodic_prompt_and_int
         assert res1.status == "completed"
         assert any(ev.event_type == "transcript_restored" for ev in events1)
         sent_input = cap1[0]["body"]["input"]
+        assert "Episode 1 prompt" in json.dumps(sent_input)
         assert "Episode 1 summary." in json.dumps(sent_input)
-        assert "Should not wipe prior history" not in json.dumps(sent_input)
+        assert sent_input[-1]["role"] == "user"
+        assert "Should not wipe prior history" in json.dumps(sent_input[-1])
         assert (agent_dir / "transcript.json").is_file()
     finally:
         srv1.shutdown()
@@ -1760,9 +1762,10 @@ def test_final_review_provider_tool_protocols_and_claude_stream_json(
     res = ClaudeCodeAdapter().run_session(claude_ctx)
     assert res.status == "completed"
     assert res.final_text == "nested claude answer"
-    assert res.tokens_in == 30
+    assert res.tokens_in == 35
     assert res.tokens_cached == 5
     assert res.tokens_out == 12
+    assert res.turns == 1
     assert res.api_cost_usd == pytest.approx(0.02)
 
 
@@ -1859,7 +1862,7 @@ def test_agy_adapter_forwards_model_sandbox_settings_path_and_parses_stream_json
     assert res.tokens_in == 250
     assert res.tokens_cached == 120
     assert res.tokens_out == 45
-    assert res.turns == 2
+    assert res.turns == 1
 
 
 def test_freehand_api_uses_system_prompt_override_without_double_wrapping(

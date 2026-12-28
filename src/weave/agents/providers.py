@@ -3,13 +3,21 @@
 from __future__ import annotations
 
 import json
+import math
+import random
+import threading
+import time
 import uuid
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
+from datetime import UTC, datetime
+from email.utils import parsedate_to_datetime
 from typing import Any, NamedTuple, Protocol, runtime_checkable
 from urllib.parse import urlsplit
 
 import httpx
+
+_RETRYABLE_STATUS_CODES: frozenset[int] = frozenset({429, 500, 502, 503, 504, 529})
 
 
 class ProviderError(RuntimeError):
@@ -197,6 +205,28 @@ def _parse_tool_arguments(raw: Any) -> dict[str, Any]:
     return {}
 
 
+def _parse_retry_after_seconds(raw_value: str | None) -> float | None:
+    """Parse HTTP `Retry-After` header (delta-seconds or HTTP-date) into non-negative seconds."""
+    if not raw_value:
+        return None
+    text = raw_value.strip()
+    if not text:
+        return None
+    try:
+        secs = float(text)
+    except ValueError:
+        secs = math.nan
+    if math.isfinite(secs) and secs >= 0.0:
+        return secs
+    try:
+        dt = parsedate_to_datetime(text)
+    except (TypeError, ValueError, IndexError, OverflowError):
+        return None
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=UTC)
+    return max(0.0, (dt - datetime.now(UTC)).total_seconds())
+
+
 def _compute_cost_usd(
     usage: UsageTokens,
     raw_payload: Mapping[str, Any],
@@ -206,21 +236,32 @@ def _compute_cost_usd(
     if isinstance(raw_usage, Mapping):
         for key in ("cost_usd", "cost", "total_cost"):
             val = raw_usage.get(key)
-            if isinstance(val, (int, float)) and not isinstance(val, bool) and val >= 0:
+            if (
+                isinstance(val, (int, float))
+                and not isinstance(val, bool)
+                and math.isfinite(val)
+                and val >= 0
+            ):
                 return float(val)
     for key in ("cost_usd", "cost"):
         val = raw_payload.get(key)
-        if isinstance(val, (int, float)) and not isinstance(val, bool) and val >= 0:
+        if (
+            isinstance(val, (int, float))
+            and not isinstance(val, bool)
+            and math.isfinite(val)
+            and val >= 0
+        ):
             return float(val)
     if pricing_per_1m is None:
         return 0.0
     in_rate, cached_rate, out_rate = pricing_per_1m
     uncached = max(0, usage.input_tokens - usage.cached_input_tokens)
-    return (
+    computed = (
         (uncached * in_rate)
         + (usage.cached_input_tokens * cached_rate)
         + (usage.output_tokens * out_rate)
     ) / 1_000_000.0
+    return float(computed) if math.isfinite(computed) and computed >= 0.0 else 0.0
 
 
 class _BaseHttpProvider:
@@ -239,15 +280,33 @@ class _BaseHttpProvider:
         client: httpx.Client | None = None,
         transport: httpx.BaseTransport | None = None,
         pricing_per_1m: tuple[float, float, float] | None = None,
+        max_retries: int = 3,
+        retry_base_delay_s: float = 0.5,
+        retry_max_delay_s: float = 60.0,
+        stop_event: threading.Event | None = None,
     ) -> None:
         if not model or not model.strip():
             raise ValueError("Provider model must be a non-empty string")
+        if max_retries < 0:
+            raise ValueError(f"max_retries must be >= 0, got {max_retries}")
+        if not math.isfinite(retry_base_delay_s) or retry_base_delay_s < 0.0:
+            raise ValueError(
+                f"retry_base_delay_s must be finite and >= 0, got {retry_base_delay_s}"
+            )
+        if not math.isfinite(retry_max_delay_s) or retry_max_delay_s < 0.0:
+            raise ValueError(
+                f"retry_max_delay_s must be finite and >= 0, got {retry_max_delay_s}"
+            )
         self._model = model
         self._api_base = api_base.rstrip("/")
         self._api_key = api_key or ""
         self._extra_headers = dict(extra_headers or {})
         self._timeout_s = timeout_s
         self._pricing_per_1m = pricing_per_1m
+        self._max_retries = int(max_retries)
+        self._retry_base_delay_s = float(retry_base_delay_s)
+        self._retry_max_delay_s = float(retry_max_delay_s)
+        self._stop_event = stop_event
         self._owns_client = client is None
         self._client = client or httpx.Client(
             timeout=timeout_s,
@@ -281,6 +340,24 @@ class _BaseHttpProvider:
     def _parse_response(self, data: Mapping[str, Any]) -> ProviderResponse:
         raise NotImplementedError
 
+    def _compute_backoff_delay(self, attempt: int) -> float:
+        exp_delay = min(self._retry_max_delay_s, self._retry_base_delay_s * (2.0**attempt))
+        if exp_delay <= 0.0:
+            return 0.0
+        return exp_delay * (0.5 + 0.5 * random.random())
+
+    def _wait_retry_delay(self, delay_s: float) -> bool:
+        """Sleep `delay_s` cooperatively; return False if cancelled via `stop_event`."""
+        if self._stop_event is not None:
+            if self._stop_event.is_set():
+                return False
+            if delay_s > 0.0:
+                return not self._stop_event.wait(delay_s)
+            return not self._stop_event.is_set()
+        if delay_s > 0.0:
+            time.sleep(delay_s)
+        return True
+
     def complete_with_trace(
         self,
         messages: Sequence[Mapping[str, Any]],
@@ -292,13 +369,42 @@ class _BaseHttpProvider:
             messages, system_prompt=system_prompt, tools=tools
         )
         req_headers = {"Content-Type": "application/json", **headers, **self._extra_headers}
-        try:
-            resp = self._client.post(url, headers=req_headers, json=payload)
-        except httpx.HTTPError as exc:
-            raise ProviderError(
-                f"{self.provider_name} request to {url} failed: {type(exc).__name__}"
-            ) from exc
 
+        resp: httpx.Response | None = None
+        for attempt in range(self._max_retries + 1):
+            if self._stop_event is not None and self._stop_event.is_set():
+                raise ProviderError(f"{self.provider_name} request cancelled")
+            try:
+                resp = self._client.post(url, headers=req_headers, json=payload)
+            except (httpx.TransportError, httpx.TimeoutException) as exc:
+                if attempt < self._max_retries:
+                    delay_s = self._compute_backoff_delay(attempt)
+                    if not self._wait_retry_delay(delay_s):
+                        raise ProviderError(
+                            f"{self.provider_name} request cancelled while retrying"
+                        ) from exc
+                    continue
+                raise ProviderError(
+                    f"{self.provider_name} request to {url} failed: {type(exc).__name__}"
+                ) from exc
+            except httpx.HTTPError as exc:
+                raise ProviderError(
+                    f"{self.provider_name} request to {url} failed: {type(exc).__name__}"
+                ) from exc
+
+            if resp.status_code in _RETRYABLE_STATUS_CODES and attempt < self._max_retries:
+                retry_after = _parse_retry_after_seconds(resp.headers.get("retry-after"))
+                delay_s = (
+                    min(self._retry_max_delay_s, retry_after)
+                    if retry_after is not None
+                    else self._compute_backoff_delay(attempt)
+                )
+                if not self._wait_retry_delay(delay_s):
+                    raise ProviderError(f"{self.provider_name} request cancelled while retrying")
+                continue
+            break
+
+        assert resp is not None
         if resp.status_code >= 400:
             snippet = resp.text[:400].strip()
             raise ProviderError(
@@ -344,6 +450,10 @@ class OpenAIResponsesProvider(_BaseHttpProvider):
         client: httpx.Client | None = None,
         transport: httpx.BaseTransport | None = None,
         pricing_per_1m: tuple[float, float, float] | None = None,
+        max_retries: int = 3,
+        retry_base_delay_s: float = 0.5,
+        retry_max_delay_s: float = 60.0,
+        stop_event: threading.Event | None = None,
     ) -> None:
         super().__init__(
             model=model,
@@ -354,6 +464,10 @@ class OpenAIResponsesProvider(_BaseHttpProvider):
             client=client,
             transport=transport,
             pricing_per_1m=pricing_per_1m,
+            max_retries=max_retries,
+            retry_base_delay_s=retry_base_delay_s,
+            retry_max_delay_s=retry_max_delay_s,
+            stop_event=stop_event,
         )
 
     def _endpoint(self) -> str:
@@ -369,9 +483,18 @@ class OpenAIResponsesProvider(_BaseHttpProvider):
         tools: Sequence[ToolDefinition],
     ) -> tuple[str, dict[str, str], dict[str, Any]]:
         input_items: list[dict[str, Any]] = []
+        pending_tool_images: list[dict[str, Any]] = []
+
+        def _flush_tool_images() -> None:
+            if pending_tool_images:
+                input_items.append({"role": "user", "content": list(pending_tool_images)})
+                pending_tool_images.clear()
+
         for msg in messages:
             role = str(msg.get("role", "user"))
             blocks = _iter_content_blocks(msg.get("content"))
+            if role != "tool":
+                _flush_tool_images()
             if role == "user":
                 parts: list[dict[str, Any]] = []
                 for block in blocks:
@@ -408,16 +531,16 @@ class OpenAIResponsesProvider(_BaseHttpProvider):
                         "output": output_text,
                     }
                 )
-                image_parts = [
-                    {
-                        "type": "input_image",
-                        "image_url": f"data:{b['media_type']};base64,{b['data']}",
-                    }
-                    for b in blocks
-                    if b["type"] == "image"
-                ]
-                if image_parts:
-                    input_items.append({"role": "user", "content": image_parts})
+                for b in blocks:
+                    if b["type"] == "image":
+                        pending_tool_images.append(
+                            {
+                                "type": "input_image",
+                                "image_url": f"data:{b['media_type']};base64,{b['data']}",
+                            }
+                        )
+
+        _flush_tool_images()
 
         payload: dict[str, Any] = {
             "model": self._model,
@@ -502,6 +625,10 @@ class OpenAIChatCompletionsProvider(_BaseHttpProvider):
         client: httpx.Client | None = None,
         transport: httpx.BaseTransport | None = None,
         pricing_per_1m: tuple[float, float, float] | None = None,
+        max_retries: int = 3,
+        retry_base_delay_s: float = 0.5,
+        retry_max_delay_s: float = 60.0,
+        stop_event: threading.Event | None = None,
     ) -> None:
         super().__init__(
             model=model,
@@ -512,6 +639,10 @@ class OpenAIChatCompletionsProvider(_BaseHttpProvider):
             client=client,
             transport=transport,
             pricing_per_1m=pricing_per_1m,
+            max_retries=max_retries,
+            retry_base_delay_s=retry_base_delay_s,
+            retry_max_delay_s=retry_max_delay_s,
+            stop_event=stop_event,
         )
 
     def _endpoint(self) -> str:
@@ -666,6 +797,10 @@ class AnthropicMessagesProvider(_BaseHttpProvider):
         client: httpx.Client | None = None,
         transport: httpx.BaseTransport | None = None,
         pricing_per_1m: tuple[float, float, float] | None = None,
+        max_retries: int = 3,
+        retry_base_delay_s: float = 0.5,
+        retry_max_delay_s: float = 60.0,
+        stop_event: threading.Event | None = None,
     ) -> None:
         self._max_tokens = max_tokens
         self._anthropic_version = anthropic_version
@@ -678,6 +813,10 @@ class AnthropicMessagesProvider(_BaseHttpProvider):
             client=client,
             transport=transport,
             pricing_per_1m=pricing_per_1m,
+            max_retries=max_retries,
+            retry_base_delay_s=retry_base_delay_s,
+            retry_max_delay_s=retry_max_delay_s,
+            stop_event=stop_event,
         )
 
     def _endpoint(self) -> str:
@@ -692,7 +831,8 @@ class AnthropicMessagesProvider(_BaseHttpProvider):
         out: list[dict[str, Any]] = []
         for block in blocks:
             if block["type"] == "text":
-                out.append({"type": "text", "text": block["text"]})
+                if block["text"]:
+                    out.append({"type": "text", "text": block["text"]})
             elif block["type"] == "image":
                 out.append(
                     {
@@ -734,7 +874,10 @@ class AnthropicMessagesProvider(_BaseHttpProvider):
                             "input": tc.arguments,
                         }
                     )
-                anth_messages.append({"role": "assistant", "content": anth_blocks})
+                if anth_messages and anth_messages[-1]["role"] == "assistant":
+                    anth_messages[-1]["content"].extend(anth_blocks)
+                else:
+                    anth_messages.append({"role": "assistant", "content": anth_blocks})
             elif role == "tool":
                 tool_content = self._to_anthropic_blocks(blocks)
                 result_block: dict[str, Any] = {
@@ -746,6 +889,10 @@ class AnthropicMessagesProvider(_BaseHttpProvider):
                     anth_messages[-1]["content"].append(result_block)
                 else:
                     anth_messages.append({"role": "user", "content": [result_block]})
+
+        for entry in anth_messages:
+            if not entry["content"]:
+                entry["content"] = [{"type": "text", "text": "(empty)"}]
 
         payload: dict[str, Any] = {
             "model": self._model,
@@ -818,6 +965,10 @@ class GeminiProvider(_BaseHttpProvider):
         client: httpx.Client | None = None,
         transport: httpx.BaseTransport | None = None,
         pricing_per_1m: tuple[float, float, float] | None = None,
+        max_retries: int = 3,
+        retry_base_delay_s: float = 0.5,
+        retry_max_delay_s: float = 60.0,
+        stop_event: threading.Event | None = None,
     ) -> None:
         effective_base = api_base or "https://generativelanguage.googleapis.com/v1beta"
         if use_vertex is None:
@@ -833,6 +984,10 @@ class GeminiProvider(_BaseHttpProvider):
             client=client,
             transport=transport,
             pricing_per_1m=pricing_per_1m,
+            max_retries=max_retries,
+            retry_base_delay_s=retry_base_delay_s,
+            retry_max_delay_s=retry_max_delay_s,
+            stop_event=stop_event,
         )
 
     def _endpoint(self) -> str:
@@ -851,6 +1006,8 @@ class GeminiProvider(_BaseHttpProvider):
         contents: list[dict[str, Any]] = []
 
         def _append_content(role_name: str, parts: list[dict[str, Any]]) -> None:
+            if not parts:
+                return
             if contents and contents[-1]["role"] == role_name:
                 contents[-1]["parts"].extend(parts)
             else:
@@ -862,7 +1019,7 @@ class GeminiProvider(_BaseHttpProvider):
             if role == "user":
                 parts: list[dict[str, Any]] = []
                 for block in blocks:
-                    if block["type"] == "text":
+                    if block["type"] == "text" and block["text"]:
                         parts.append({"text": block["text"]})
                     elif block["type"] == "image":
                         parts.append(
@@ -903,6 +1060,9 @@ class GeminiProvider(_BaseHttpProvider):
                         )
                 _append_content("user", parts)
 
+        if not contents:
+            contents.append({"role": "user", "parts": [{"text": "(empty)"}]})
+
         payload: dict[str, Any] = {"contents": contents}
         if system_prompt:
             payload["systemInstruction"] = {"parts": [{"text": system_prompt}]}
@@ -941,6 +1101,8 @@ class GeminiProvider(_BaseHttpProvider):
         for part in parts:
             if not isinstance(part, Mapping):
                 continue
+            if part.get("thought"):
+                continue
             if isinstance(part.get("text"), str):
                 assistant_blocks.append({"type": "text", "text": part["text"]})
             elif isinstance(part.get("functionCall"), Mapping):
@@ -952,10 +1114,12 @@ class GeminiProvider(_BaseHttpProvider):
                     tool_calls.append(ToolCall(id=call_id, name=name, arguments=args))
 
         raw_usage = _mapping_field(data, "usageMetadata")
+        candidates_tokens = int(raw_usage.get("candidatesTokenCount", 0) or 0)
+        thoughts_tokens = int(raw_usage.get("thoughtsTokenCount", 0) or 0)
         usage = UsageTokens(
             input_tokens=int(raw_usage.get("promptTokenCount", 0) or 0),
             cached_input_tokens=int(raw_usage.get("cachedContentTokenCount", 0) or 0),
-            output_tokens=int(raw_usage.get("candidatesTokenCount", 0) or 0),
+            output_tokens=candidates_tokens + thoughts_tokens,
         )
         cost = _compute_cost_usd(usage, data, self._pricing_per_1m)
         return ProviderResponse(assistant_blocks, tool_calls, usage, cost)
@@ -971,6 +1135,11 @@ def create_provider(
     timeout_s: float = 300.0,
     client: httpx.Client | None = None,
     transport: httpx.BaseTransport | None = None,
+    pricing_per_1m: tuple[float, float, float] | None = None,
+    max_retries: int = 3,
+    retry_base_delay_s: float = 0.5,
+    retry_max_delay_s: float = 60.0,
+    stop_event: threading.Event | None = None,
 ) -> _BaseHttpProvider:
     """Instantiate a Zone 1 LLM HTTP provider client by name."""
     norm = provider.strip().lower()
@@ -983,6 +1152,11 @@ def create_provider(
             timeout_s=timeout_s,
             client=client,
             transport=transport,
+            pricing_per_1m=pricing_per_1m,
+            max_retries=max_retries,
+            retry_base_delay_s=retry_base_delay_s,
+            retry_max_delay_s=retry_max_delay_s,
+            stop_event=stop_event,
         )
     if norm in {"openai_chat", "openai_completions", "chat_completions"}:
         return OpenAIChatCompletionsProvider(
@@ -993,6 +1167,11 @@ def create_provider(
             timeout_s=timeout_s,
             client=client,
             transport=transport,
+            pricing_per_1m=pricing_per_1m,
+            max_retries=max_retries,
+            retry_base_delay_s=retry_base_delay_s,
+            retry_max_delay_s=retry_max_delay_s,
+            stop_event=stop_event,
         )
     if norm == "anthropic":
         return AnthropicMessagesProvider(
@@ -1003,6 +1182,11 @@ def create_provider(
             timeout_s=timeout_s,
             client=client,
             transport=transport,
+            pricing_per_1m=pricing_per_1m,
+            max_retries=max_retries,
+            retry_base_delay_s=retry_base_delay_s,
+            retry_max_delay_s=retry_max_delay_s,
+            stop_event=stop_event,
         )
     if norm in {"gemini", "vertex"}:
         return GeminiProvider(
@@ -1014,6 +1198,11 @@ def create_provider(
             timeout_s=timeout_s,
             client=client,
             transport=transport,
+            pricing_per_1m=pricing_per_1m,
+            max_retries=max_retries,
+            retry_base_delay_s=retry_base_delay_s,
+            retry_max_delay_s=retry_max_delay_s,
+            stop_event=stop_event,
         )
     raise ValueError(
         f"Unsupported LLM provider {provider!r}; expected one of "

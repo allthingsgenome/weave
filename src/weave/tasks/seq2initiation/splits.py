@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import errno
+import hashlib
 import os
 import stat
 from bisect import bisect_right
@@ -16,7 +17,9 @@ import yaml
 
 from weave.paths import PathContainmentError, SymlinkViolationError, assert_no_symlinks
 from weave.tasks._minhash import (
+    _encode_kmer_codes,
     _find_minhash_homologs,
+    canonical_kmers,
     find_tiled_containment_homologs,
     strip_n_bases,
     strip_non_acgt_uppercase_only,
@@ -491,8 +494,8 @@ def _audit_windowed(
     )
 
 
-def _load_native_manifest_entries(manifest_path: Path) -> list[tuple[str, Path, Path]]:
-    """Load `(species, genome_fasta, template_bed)` entries from a native `.init.yaml`."""
+def _load_native_manifest_entries(manifest_path: Path) -> list[tuple[str, Path, Path, bool]]:
+    """Load `(species, genome_fasta, template_bed, species_explicit)` entries from `.init.yaml`."""
     with _open_regular_nofollow(manifest_path) as handle:
         doc = yaml.safe_load(handle)
     if not isinstance(doc, Mapping):
@@ -507,16 +510,21 @@ def _load_native_manifest_entries(manifest_path: Path) -> list[tuple[str, Path, 
     else:
         raw_entries = [doc]
 
-    out: list[tuple[str, Path, Path]] = []
+    out: list[tuple[str, Path, Path, bool]] = []
     for entry in raw_entries:
-        sp = str(entry.get("species") or "default")
+        raw_sp = entry.get("species")
+        if "species_explicit" in entry:
+            sp_explicit = bool(entry["species_explicit"])
+        else:
+            sp_explicit = isinstance(raw_sp, str) and bool(raw_sp.strip())
+        sp = str(raw_sp).strip() if isinstance(raw_sp, str) and raw_sp.strip() else "default"
         fa_raw = Path(str(entry["genome_fasta"]))
         bed_raw = Path(str(entry["template_bed"]))
         fa_path = fa_raw if fa_raw.is_absolute() else (root_dir / fa_raw)
         bed_path = bed_raw if bed_raw.is_absolute() else (root_dir / bed_raw)
         assert_no_symlinks(fa_path)
         assert_no_symlinks(bed_path)
-        out.append((sp, fa_path, bed_path))
+        out.append((sp, fa_path, bed_path, sp_explicit))
     return out
 
 
@@ -536,6 +544,177 @@ def _read_split_contigs_for_species(
     return contigs
 
 
+def _seq_sha256_upper(seq: str) -> str:
+    return hashlib.sha256(seq.upper().encode("ascii", errors="replace")).hexdigest()
+
+
+def _check_exact_and_rc_contig_identity(
+    species_label: str,
+    train_contigs: Mapping[str, str],
+    val_contigs: Mapping[str, str],
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    """Check case-insensitive exact and reverse-complement full-contig identity."""
+    exact_by_sig: dict[tuple[int, str], list[str]] = defaultdict(list)
+    for t_name, t_seq in train_contigs.items():
+        if not t_seq:
+            continue
+        exact_by_sig[(len(t_seq), _seq_sha256_upper(t_seq))].append(t_name)
+
+    exact_hits: list[dict[str, Any]] = []
+    rc_hits: list[dict[str, Any]] = []
+    for v_name, v_seq in val_contigs.items():
+        if not v_seq:
+            continue
+        v_up = v_seq.upper()
+        v_len = len(v_up)
+        fwd_sig = (v_len, hashlib.sha256(v_up.encode("ascii", errors="replace")).hexdigest())
+        matched_exact = exact_by_sig.get(fwd_sig)
+        if matched_exact:
+            exact_hits.append(
+                {
+                    "species": species_label,
+                    "val_contig": v_name,
+                    "train_contigs": sorted(matched_exact),
+                    "length": v_len,
+                }
+            )
+            continue
+        rc_up = reverse_complement_preserve_case(v_up)
+        rc_sig = (v_len, hashlib.sha256(rc_up.encode("ascii", errors="replace")).hexdigest())
+        matched_rc = exact_by_sig.get(rc_sig)
+        if matched_rc:
+            rc_hits.append(
+                {
+                    "species": species_label,
+                    "val_contig": v_name,
+                    "train_contigs": sorted(matched_rc),
+                    "length": v_len,
+                }
+            )
+    return exact_hits, rc_hits
+
+
+def _check_short_or_masked_contigs(
+    species_label: str,
+    train_contigs: Mapping[str, str],
+    val_contigs: Mapping[str, str],
+    zero_tile_val_contigs: Sequence[str],
+    *,
+    kmer_size: int,
+    containment_threshold: float,
+) -> dict[str, Any]:
+    """Check short (< 2 kb) or heavily-masked val contigs skipped by tiled MinHash."""
+    if not zero_tile_val_contigs:
+        return {
+            "n_checked": 0,
+            "n_flagged": 0,
+            "max_containment": 0.0,
+            "flagged_contigs": [],
+            "too_short_unmasked_contigs": [],
+        }
+
+    too_short: list[str] = []
+    query_names: list[str] = []
+    query_kmers: list[np.ndarray] = []
+    max_q_len = 0
+
+    for v_name in zero_tile_val_contigs:
+        v_seq = val_contigs.get(v_name, "")
+        v_clean = strip_non_acgt_uppercase_only(v_seq)
+        if len(v_clean) < kmer_size:
+            too_short.append(v_name)
+            continue
+        km = canonical_kmers(v_clean, kmer_size)
+        if km.size == 0:
+            too_short.append(v_name)
+            continue
+        query_names.append(v_name)
+        query_kmers.append(km)
+        if len(v_clean) > max_q_len:
+            max_q_len = len(v_clean)
+
+    if not query_names:
+        return {
+            "n_checked": 0,
+            "n_flagged": 0,
+            "max_containment": 0.0,
+            "flagged_contigs": [],
+            "too_short_unmasked_contigs": sorted(too_short),
+        }
+
+    all_q = np.unique(np.concatenate(query_kmers))
+    q_positions = [np.searchsorted(all_q, km) for km in query_kmers]
+
+    # Windowed train scan (50% overlapping chunks bounded <= 2 Mb) avoids false positives on large
+    # genomes while guaranteeing any short/heavily-masked haplotig fits within at least one chunk.
+    chunk_bp = min(2_000_000, max(200_000, 2 * max_q_len))
+    chunk_step = max(1, chunk_bp // 2)
+
+    best_frac = [0.0] * len(query_names)
+    matched_trains: list[set[str]] = [set() for _ in query_names]
+
+    for t_name, t_seq in train_contigs.items():
+        t_clean = strip_non_acgt_uppercase_only(t_seq)
+        n_clean = len(t_clean)
+        if n_clean < kmer_size:
+            continue
+        if n_clean <= chunk_bp:
+            spans = [(0, n_clean)]
+        else:
+            starts = list(range(0, n_clean, chunk_step))
+            tail = n_clean - chunk_bp
+            if tail > 0 and tail not in starts:
+                starts.append(tail)
+                starts.sort()
+            spans = [(s, min(n_clean, s + chunk_bp)) for s in starts]
+
+        for start, end in spans:
+            codes = _encode_kmer_codes(t_clean[start:end], kmer_size, strand_aware=False)
+            if codes.size == 0:
+                continue
+            idx = np.searchsorted(all_q, codes)
+            in_bounds = idx < all_q.size
+            if not bool(np.any(in_bounds)):
+                continue
+            idx_b = idx[in_bounds]
+            hit_mask_codes = all_q[idx_b] == codes[in_bounds]
+            if not bool(np.any(hit_mask_codes)):
+                continue
+            hit_q = np.zeros(all_q.size, dtype=bool)
+            hit_q[idx_b[hit_mask_codes]] = True
+            for qi, pos_arr in enumerate(q_positions):
+                frac = float(np.mean(hit_q[pos_arr]))
+                if frac > best_frac[qi]:
+                    best_frac[qi] = frac
+                if frac >= containment_threshold:
+                    matched_trains[qi].add(t_name)
+
+    flagged: list[dict[str, Any]] = []
+    max_cont = 0.0
+    for qi, v_name in enumerate(query_names):
+        frac = best_frac[qi]
+        if frac > max_cont:
+            max_cont = frac
+        if frac >= containment_threshold:
+            flagged.append(
+                {
+                    "species": species_label,
+                    "val_contig": v_name,
+                    "train_contigs": sorted(matched_trains[qi]),
+                    "n_unmasked_kmers": int(query_kmers[qi].size),
+                    "containment": round(frac, 6),
+                }
+            )
+    flagged.sort(key=lambda item: (-item["containment"], item["val_contig"]))
+    return {
+        "n_checked": len(query_names),
+        "n_flagged": len(flagged),
+        "max_containment": round(max_cont, 6),
+        "flagged_contigs": flagged,
+        "too_short_unmasked_contigs": sorted(too_short),
+    }
+
+
 def _audit_native(
     prepared: PreparedSplitFiles,
     *,
@@ -544,6 +723,48 @@ def _audit_native(
 ) -> SplitAuditReport:
     train_entries = _load_native_manifest_entries(prepared.train_path)
     val_entries = _load_native_manifest_entries(prepared.val_inputs_path)
+
+    errors: list[str] = []
+    warnings: list[str] = []
+    geometry = str(prepared.metadata.get("geometry", "native"))
+    checks: dict[str, Any] = {"geometry": geometry}
+
+    is_single_native = (
+        geometry == "native" and len(train_entries) == 1 and len(val_entries) == 1
+    )
+    unified_species: str | None = None
+    if is_single_native:
+        tr_sp, _tr_fa, _tr_bed, tr_explicit = train_entries[0]
+        va_sp, _va_fa, _va_bed, va_explicit = val_entries[0]
+        if tr_sp == va_sp:
+            unified_species = tr_sp
+            checks["species_consistency"] = {
+                "train_species": tr_sp,
+                "val_species": va_sp,
+                "train_explicit": tr_explicit,
+                "val_explicit": va_explicit,
+                "mismatch": False,
+            }
+        else:
+            unified_species = (
+                tr_sp
+                if (tr_explicit and not va_explicit)
+                else (va_sp if (va_explicit and not tr_explicit) else tr_sp)
+            )
+            checks["species_consistency"] = {
+                "train_species": tr_sp,
+                "val_species": va_sp,
+                "train_explicit": tr_explicit,
+                "val_explicit": va_explicit,
+                "mismatch": True,
+                "compared_under": unified_species,
+            }
+            if tr_explicit and va_explicit:
+                warnings.append(
+                    f"species_mismatch: explicit train species {tr_sp!r} != val species "
+                    f"{va_sp!r} in single-species native mode; auditing contigs, strands, "
+                    "haplotigs, and GC across splits"
+                )
 
     train_contig_keys: set[tuple[str, str]] = set()
     val_contig_keys: set[tuple[str, str]] = set()
@@ -555,44 +776,41 @@ def _audit_native(
     train_gc_by_species: dict[str, tuple[int, int]] = {}
     val_gc_by_species: dict[str, tuple[int, int]] = {}
 
-    for sp, fa_path, bed_path in train_entries:
+    for sp, fa_path, bed_path, _sp_exp in train_entries:
+        cmp_sp = unified_species if unified_species is not None else sp
         intervals = read_template_bed(bed_path)
         sp_contig_names = sorted({iv.chrom for iv in intervals})
         for iv in intervals:
-            key = (sp, iv.chrom)
+            key = (cmp_sp, iv.chrom)
             train_contig_keys.add(key)
             train_strands_by_key[key].add(iv.strand)
         contigs = _read_split_contigs_for_species(fa_path, sp_contig_names)
-        train_contigs_by_species[sp] = contigs
+        train_contigs_by_species[cmp_sp] = contigs
         sp_gc = 0
         sp_atgc = 0
         for seq in contigs.values():
             gc, atgc = _gc_counts(seq)
             sp_gc += gc
             sp_atgc += atgc
-        train_gc_by_species[sp] = (sp_gc, sp_atgc)
+        train_gc_by_species[cmp_sp] = (sp_gc, sp_atgc)
 
-    for sp, fa_path, bed_path in val_entries:
+    for sp, fa_path, bed_path, _sp_exp in val_entries:
+        cmp_sp = unified_species if unified_species is not None else sp
         intervals = read_template_bed(bed_path)
         sp_contig_names = sorted({iv.chrom for iv in intervals})
         for iv in intervals:
-            key = (sp, iv.chrom)
+            key = (cmp_sp, iv.chrom)
             val_contig_keys.add(key)
             val_strands_by_key[key].add(iv.strand)
         contigs = _read_split_contigs_for_species(fa_path, sp_contig_names)
-        val_contigs_by_species[sp] = contigs
+        val_contigs_by_species[cmp_sp] = contigs
         sp_gc = 0
         sp_atgc = 0
         for seq in contigs.values():
             gc, atgc = _gc_counts(seq)
             sp_gc += gc
             sp_atgc += atgc
-        val_gc_by_species[sp] = (sp_gc, sp_atgc)
-
-    errors: list[str] = []
-    warnings: list[str] = []
-    geometry = str(prepared.metadata.get("geometry", "native"))
-    checks: dict[str, Any] = {"geometry": geometry}
+        val_gc_by_species[cmp_sp] = (sp_gc, sp_atgc)
 
     # 1. Contig disjointness: shared (species, contig) -> ok=False
     shared_contigs = sorted(train_contig_keys & val_contig_keys)
@@ -632,11 +850,43 @@ def _audit_native(
             "split '+' and '-' strands between train and val"
         )
 
-    # 3. Per-species tiled uppercase non-repeat k=15 haplotig check + repeat-masked info check
+    # 2b. Exact & canonical-RC contig sequence identity (catches renamed/RC/masked duplicates)
+    shared_species = sorted(set(train_contigs_by_species) & set(val_contigs_by_species))
+    exact_contig_hits: list[dict[str, Any]] = []
+    rc_contig_hits: list[dict[str, Any]] = []
+    for sp in shared_species:
+        ex_hits, rc_hits = _check_exact_and_rc_contig_identity(
+            sp, train_contigs_by_species[sp], val_contigs_by_species[sp]
+        )
+        exact_contig_hits.extend(ex_hits)
+        rc_contig_hits.extend(rc_hits)
+
+    checks["exact_contig_overlap"] = {
+        "count": len(exact_contig_hits),
+        "samples": exact_contig_hits[:10],
+    }
+    if exact_contig_hits:
+        errors.append(
+            f"exact_contig_overlap: {len(exact_contig_hits)} validation contigs have "
+            "exact full-sequence matches in train"
+        )
+
+    checks["rc_contig_overlap"] = {
+        "count": len(rc_contig_hits),
+        "samples": rc_contig_hits[:10],
+    }
+    if rc_contig_hits:
+        errors.append(
+            f"rc_contig_overlap: {len(rc_contig_hits)} validation contigs are exact "
+            "reverse-complements of training contigs"
+        )
+
+    # 3. Per-species tiled uppercase non-repeat k=15 haplotig check + short/masked & repeat checks
     kmer_size: int | None
     if config.haplotig_audit_mode == "off":
         kmer_size = None
         checks["haplotig_homology"] = {"mode": "off", "skipped": True}
+        checks["short_or_masked_contigs"] = {"mode": "off", "skipped": True}
         checks["repeat_masked_overlap"] = {"mode": "off", "skipped": True}
     else:
         kmer_size = 15
@@ -645,12 +895,15 @@ def _audit_native(
         containment_thresh = config.haplotig_containment_threshold
 
         per_species_hap: dict[str, Any] = {}
+        per_species_short: dict[str, Any] = {}
         per_species_rep: dict[str, Any] = {}
         total_flagged_contigs = 0
+        total_short_flagged = 0
         max_containment_overall = 0.0
+        max_short_containment = 0.0
         total_repeat_only_pairs = 0
+        all_too_short_contigs: list[dict[str, str]] = []
 
-        shared_species = sorted(set(train_contigs_by_species) & set(val_contigs_by_species))
         for sp in shared_species:
             tr_contigs = train_contigs_by_species[sp]
             va_contigs = val_contigs_by_species[sp]
@@ -670,6 +923,22 @@ def _audit_native(
             max_containment_overall = max(
                 max_containment_overall, float(upper_res["max_containment"])
             )
+
+            short_res = _check_short_or_masked_contigs(
+                sp,
+                tr_contigs,
+                va_contigs,
+                upper_res.get("zero_tile_val_contigs", ()),
+                kmer_size=kmer_size,
+                containment_threshold=containment_thresh,
+            )
+            per_species_short[sp] = short_res
+            total_short_flagged += int(short_res["n_flagged"])
+            max_short_containment = max(
+                max_short_containment, float(short_res["max_containment"])
+            )
+            for cname in short_res["too_short_unmasked_contigs"]:
+                all_too_short_contigs.append({"species": sp, "contig": cname})
 
             # Separate informational check on repeat-masked overlap (never fails valid splits)
             if _has_lowercase_acgt(tr_contigs) and _has_lowercase_acgt(va_contigs):
@@ -727,6 +996,17 @@ def _audit_native(
             "max_containment": round(max_containment_overall, 6),
             "per_species": per_species_hap,
         }
+        checks["short_or_masked_contigs"] = {
+            "mode": config.haplotig_audit_mode,
+            "k": kmer_size,
+            "min_unmasked_tile_bp": min_unmasked_bp,
+            "containment_threshold": containment_thresh,
+            "n_flagged_contigs": total_short_flagged,
+            "max_containment": round(max_short_containment, 6),
+            "too_short_unmasked_count": len(all_too_short_contigs),
+            "too_short_unmasked_sample": all_too_short_contigs[:10],
+            "per_species": per_species_short,
+        }
         checks["repeat_masked_overlap"] = {
             "n_repeat_only_tile_pairs": total_repeat_only_pairs,
             "per_species": per_species_rep,
@@ -742,6 +1022,25 @@ def _audit_native(
                 warnings.append(msg)
             else:
                 errors.append(msg)
+
+        if total_short_flagged > 0:
+            short_msg = (
+                f"short_or_masked_haplotig: {total_short_flagged} short/heavily-masked "
+                f"validation contigs (< {min_unmasked_bp} bp unmasked per tile) match "
+                f"training contigs on uppercase k={kmer_size} containment "
+                f"(>= {containment_thresh}, max={max_short_containment:.4f})"
+            )
+            if config.haplotig_audit_mode == "warn":
+                warnings.append(short_msg)
+            else:
+                errors.append(short_msg)
+
+        if all_too_short_contigs:
+            warnings.append(
+                f"short_or_masked_contigs: {len(all_too_short_contigs)} validation contigs "
+                f"have fewer than k={kmer_size} uppercase non-repeat bases and could not be "
+                "audited by k-mer homology (exact/RC full-sequence checks still applied)"
+            )
 
     # 4. Per-species GC-balance check (non-fatal warning)
     checks["gc_balance"] = _compute_gc_balance_checks(

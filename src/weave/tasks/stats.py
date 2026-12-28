@@ -164,20 +164,25 @@ def spearman_r(y_true: ArrayLike, y_pred: ArrayLike) -> float | None:
     return pearson_r(ry, rp)
 
 
-def _map_infinities_for_ranking(values: np.ndarray) -> np.ndarray:
-    """Replace `-inf`/`+inf` with finite sentinel values preserving `-inf < finite < +inf`."""
-    finite_mask = np.isfinite(values)
-    if np.any(finite_mask):
-        finite_vals = values[finite_mask]
-        low_sentinel = float(np.min(finite_vals)) - 1.0
-        high_sentinel = float(np.max(finite_vals)) + 1.0
-    else:
-        low_sentinel = -1.0
-        high_sentinel = 1.0
-    mapped = values.copy()
-    mapped[values == -np.inf] = low_sentinel
-    mapped[values == np.inf] = high_sentinel
-    return mapped
+def _rank_inf_safe(values: np.ndarray) -> np.ndarray:
+    """Compute average-tie ranks with exact ordering `-inf < finite < +inf` (no NaN)."""
+    n = int(values.size)
+    ranks = np.empty(n, dtype=np.float64)
+    neg_mask = values == -np.inf
+    pos_mask = values == np.inf
+    fin_mask = ~(neg_mask | pos_mask)
+
+    n_neg = int(np.count_nonzero(neg_mask))
+    n_fin = int(np.count_nonzero(fin_mask))
+    n_pos = int(np.count_nonzero(pos_mask))
+
+    if n_neg > 0:
+        ranks[neg_mask] = 0.5 * (1.0 + n_neg)
+    if n_fin > 0:
+        ranks[fin_mask] = rankdata(values[fin_mask], method="average") + float(n_neg)
+    if n_pos > 0:
+        ranks[pos_mask] = float(n_neg + n_fin) + 0.5 * (1.0 + n_pos)
+    return ranks
 
 
 def spearman_inf_safe(y_true: ArrayLike, y_pred: ArrayLike) -> float | None:
@@ -191,8 +196,8 @@ def spearman_inf_safe(y_true: ArrayLike, y_pred: ArrayLike) -> float | None:
     yp_valid = yp[mask]
     if yt_valid.size < 2 or _is_constant_array(yt_valid) or _is_constant_array(yp_valid):
         return None
-    ry = rankdata(_map_infinities_for_ranking(yt_valid), method="average")
-    rp = rankdata(_map_infinities_for_ranking(yp_valid), method="average")
+    ry = _rank_inf_safe(yt_valid)
+    rp = _rank_inf_safe(yp_valid)
     return pearson_r(ry, rp)
 
 

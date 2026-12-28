@@ -13,12 +13,12 @@ import numpy as np
 from weave.tasks.base import PreparedSplitFiles, sanitize_json_numbers
 from weave.tasks.profile_stats import compute_epic_scores
 from weave.tasks.seq2initiation.config import Seq2InitiationConfig
+from weave.tasks.seq2initiation.data import _load_untrusted_prediction_payload
 from weave.tasks.seq2initiation.metrics import (
     _align_windowed_predictions,
     _broadcast_mask_to_track,
     _decode_str_array,
     _load_npz_dict,
-    _load_prediction_payload,
     _macro_average_dicts,
     _slice_mask_for_track,
     evaluate_seq2initiation,
@@ -89,8 +89,23 @@ def _load_and_validate_ood_predictions(
         is_multitrack = len(target_shape) == 4
         n_tracks = target_shape[1] if is_multitrack else 1
         expected_native_pos = 2 * n_windows * win_len
+        native_shape = (
+            (n_tracks, expected_native_pos) if is_multitrack else (expected_native_pos,)
+        )
+        max_elems = max(
+            int(math.prod(native_shape)) if native_shape else 1,
+            int(math.prod(target_shape)) if target_shape else 1,
+        )
+        budget_bytes = max(64, max_elems * 8)
 
-        preds_raw, pred_row_ids = _load_prediction_payload(pred_path, require_row_id=False)
+        preds_raw, pred_row_ids = _load_untrusted_prediction_payload(
+            pred_path,
+            require_row_id=False,
+            allowed_shapes=(native_shape, target_shape),
+            expected_row_id_len=n_windows,
+            load_optional_row_id="row_id" in labels,
+            max_bytes=budget_bytes,
+        )
         if preds_raw.dtype == object or not np.issubdtype(preds_raw.dtype, np.floating):
             raise ValueError(
                 f"OOD predictions must have floating-point dtype, got {preds_raw.dtype}"
@@ -120,14 +135,22 @@ def _load_and_validate_ood_predictions(
             return preds_raw, True
         raise ValueError(
             f"Bridged OOD prediction shape {preds_raw.shape} does not match native "
-            f"{(n_tracks, expected_native_pos) if is_multitrack else (expected_native_pos,)} "
-            f"or windowed {target_shape}"
+            f"{native_shape} or windowed {target_shape}"
         )
+
+    expected_elems = int(math.prod(target_shape)) if target_shape else 1
+    budget_bytes = max(64, expected_elems * 8)
 
     is_windowed = "row_id" in labels and "total_positions" not in labels
     if is_windowed:
         label_ids = _decode_str_array(labels["row_id"])
-        preds_raw, pred_row_ids = _load_prediction_payload(pred_path, require_row_id=True)
+        preds_raw, pred_row_ids = _load_untrusted_prediction_payload(
+            pred_path,
+            require_row_id=True,
+            expected_shape=target_shape,
+            expected_row_id_len=len(label_ids),
+            max_bytes=budget_bytes,
+        )
         if preds_raw.dtype == object or not np.issubdtype(preds_raw.dtype, np.floating):
             raise ValueError(
                 f"OOD predictions must have floating-point dtype, got {preds_raw.dtype}"
@@ -139,7 +162,12 @@ def _load_and_validate_ood_predictions(
         )
         return aligned, True
 
-    preds_raw, _ = _load_prediction_payload(pred_path, require_row_id=False)
+    preds_raw, _ = _load_untrusted_prediction_payload(
+        pred_path,
+        require_row_id=False,
+        expected_shape=target_shape,
+        max_bytes=budget_bytes,
+    )
     if preds_raw.dtype == object or not np.issubdtype(preds_raw.dtype, np.floating):
         raise ValueError(
             f"OOD predictions must have floating-point dtype, got {preds_raw.dtype}"

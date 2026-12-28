@@ -86,6 +86,7 @@ class _SpeciesSource:
     targets: np.ndarray  # (N,) or (T, N) float32
     track_names: list[str]
     is_multitrack: bool
+    species_explicit: bool = True
     minus_track_abs_applied: bool = False
     srna_control: np.ndarray | None = None
     rep1: np.ndarray | None = None
@@ -1018,6 +1019,7 @@ def _resolve_epic_archive_source(
             targets=targets,
             track_names=["initiation"],
             is_multitrack=False,
+            species_explicit=False,
             srna_control=srna_control,
             rep1=rep1,
             rep2=rep2,
@@ -1061,7 +1063,13 @@ def _resolve_manifest_source(
 
     genome_fasta = _resolve_rel_path(root_dir, str(spec["genome_fasta"]))
     template_bed = _resolve_rel_path(root_dir, str(spec["template_bed"]))
-    species = str(spec.get("species") or (manifest_path.stem if manifest_path else "unknown"))
+    raw_species = spec.get("species")
+    if isinstance(raw_species, str) and raw_species.strip():
+        species_explicit = True
+        species = raw_species.strip()
+    else:
+        species_explicit = False
+        species = manifest_path.stem if manifest_path else "unknown"
     assembly = str(spec.get("assembly") or species)
     bin_dtype = str(spec["bin_dtype"]) if spec.get("bin_dtype") is not None else None
     raw_sign = spec.get("minus_track_sign", config.minus_track_sign)
@@ -1221,6 +1229,7 @@ def _resolve_manifest_source(
             targets=targets,
             track_names=track_names,
             is_multitrack=is_multitrack,
+            species_explicit=species_explicit,
             minus_track_abs_applied=abs_applied_any,
             srna_control=srna_control,
             rep1=rep1,
@@ -1773,6 +1782,7 @@ def _write_native_bundle(
         species_entries.append(
             {
                 "species": src.species,
+                "species_explicit": src.species_explicit,
                 "assembly": src.assembly,
                 "genome_fasta": rel_fa,
                 "template_bed": rel_bed,
@@ -1796,6 +1806,7 @@ def _write_native_bundle(
         manifest = {
             "format": "seq2initiation_native_v1",
             "species": entry["species"],
+            "species_explicit": entry["species_explicit"],
             "assembly": entry["assembly"],
             "genome_fasta": entry["genome_fasta"],
             "template_bed": entry["template_bed"],
@@ -2535,6 +2546,7 @@ def _validate_npy_stream_header(
     *,
     label: str,
     expected_shape: tuple[int, ...] | None = None,
+    allowed_shapes: Sequence[tuple[int, ...]] | None = None,
     require_floating: bool = False,
     max_bytes: int = _MAX_UNTRUSTED_PRED_BYTES,
 ) -> tuple[tuple[int, ...], np.dtype[Any]]:
@@ -2553,7 +2565,12 @@ def _validate_npy_stream_header(
         raise ValueError(
             f"{label} unpacked byte size ({nbytes} bytes) exceeds cap ({max_bytes} bytes)"
         )
-    if expected_shape is not None and shape != expected_shape:
+    if allowed_shapes is not None:
+        if shape not in allowed_shapes:
+            raise ValueError(
+                f"Prediction shape {shape} does not match expected {list(allowed_shapes)}"
+            )
+    elif expected_shape is not None and shape != expected_shape:
         raise ValueError(
             f"Prediction shape {shape} does not match expected {expected_shape}"
         )
@@ -2565,6 +2582,9 @@ def _load_untrusted_prediction_payload(
     *,
     require_row_id: bool,
     expected_shape: tuple[int, ...] | None = None,
+    allowed_shapes: Sequence[tuple[int, ...]] | None = None,
+    expected_row_id_len: int | None = None,
+    load_optional_row_id: bool = False,
     max_bytes: int = _MAX_UNTRUSTED_PRED_BYTES,
 ) -> tuple[np.ndarray, list[str] | None]:
     """Strictly load untrusted `.npz` or raw `\x93NUMPY` `.npy` bytes with `allow_pickle=False`."""
@@ -2582,6 +2602,7 @@ def _load_untrusted_prediction_payload(
                     handle,
                     label=f"Prediction file {raw_preds_path}",
                     expected_shape=expected_shape,
+                    allowed_shapes=allowed_shapes,
                     require_floating=True,
                     max_bytes=max_bytes,
                 )
@@ -2589,6 +2610,7 @@ def _load_untrusted_prediction_payload(
                 arr = np.load(handle, allow_pickle=False)
                 return np.asarray(arr), None
 
+            should_read_row_id = False
             with zipfile.ZipFile(handle, "r") as zf:
                 names = zf.namelist()
                 if "preds.npy" not in names:
@@ -2604,14 +2626,15 @@ def _load_untrusted_prediction_payload(
                         f"exceeds cap ({max_bytes})"
                     )
                 with zf.open(pred_info, "r") as mstream:
-                    _validate_npy_stream_header(
+                    pred_shape, _ = _validate_npy_stream_header(
                         mstream,  # type: ignore[arg-type]
                         label=f"Prediction archive {raw_preds_path}",
                         expected_shape=expected_shape,
+                        allowed_shapes=allowed_shapes,
                         require_floating=True,
                         max_bytes=max_bytes,
                     )
-                if require_row_id:
+                if require_row_id or (load_optional_row_id and "row_id.npy" in names):
                     if "row_id.npy" not in names:
                         raise ValueError(
                             f"Windowed prediction archive {raw_preds_path} missing required "
@@ -2623,9 +2646,12 @@ def _load_untrusted_prediction_payload(
                             f"Prediction archive member 'row_id.npy' size ({rid_info.file_size}) "
                             f"exceeds cap ({_MAX_UNTRUSTED_ROW_ID_BYTES})"
                         )
-                    expected_rid_shape = (
-                        (expected_shape[0],) if expected_shape is not None else None
-                    )
+                    if expected_row_id_len is not None:
+                        expected_rid_shape: tuple[int, ...] | None = (expected_row_id_len,)
+                    elif expected_shape is not None:
+                        expected_rid_shape = (expected_shape[0],)
+                    else:
+                        expected_rid_shape = (pred_shape[0],) if pred_shape else None
                     with zf.open(rid_info, "r") as rstream:
                         _validate_npy_stream_header(
                             rstream,  # type: ignore[arg-type]
@@ -2634,6 +2660,7 @@ def _load_untrusted_prediction_payload(
                             require_floating=False,
                             max_bytes=_MAX_UNTRUSTED_ROW_ID_BYTES,
                         )
+                    should_read_row_id = True
 
             handle.seek(0)
             with np.load(handle, allow_pickle=False) as zf:
@@ -2644,7 +2671,7 @@ def _load_untrusted_prediction_payload(
                     )
                 preds = np.asarray(zf["preds"])
                 row_ids: list[str] | None = None
-                if require_row_id:
+                if should_read_row_id:
                     if "row_id" not in zf.files:
                         raise ValueError(
                             f"Windowed prediction archive {raw_preds_path} missing required "
@@ -2783,7 +2810,7 @@ def validate_and_unpermute_seq2initiation_predictions(
 
     _atomic_save_npz(
         unpermuted_out_path,
-        {"preds": np.ascontiguousarray(preds.astype(np.float32, copy=False))},
+        {"preds": np.ascontiguousarray(preds)},
     )
     return unpermuted_out_path
 
