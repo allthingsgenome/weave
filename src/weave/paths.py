@@ -9,7 +9,6 @@ import hashlib
 import os
 import re
 import stat
-import tempfile
 import uuid
 from collections.abc import Sequence
 from dataclasses import dataclass
@@ -116,7 +115,8 @@ class LabPaths:
         resolved_scratch = resolved_home / "scratch"
         resolved_branches = resolved_home / "branches"
         resolved_shared_memory = resolved_home / "shared_memory"
-        resolved_coordinator_state = resolved_home / "agent_state" / "coordinator"
+        resolved_agent_state = resolved_home / "agent_state"
+        resolved_coordinator_state = resolved_agent_state / "coordinator"
         resolved_db = resolved_home / "lab.db"
         resolved_policy = resolved_home / "policy.json"
         resolved_policy_sha = resolved_home / "policy.sha256"
@@ -153,30 +153,18 @@ class LabPaths:
             resolved_scratch,
             resolved_branches,
             resolved_shared_memory,
+            resolved_agent_state,
             resolved_coordinator_state,
             resolved_git_dir,
             resolved_git_meta,
             resolved_global_leases,
         )
-        if resolved_worktree.is_relative_to(resolved_sealed):
-            raise PathContainmentError(
-                f"worktree_dir {resolved_worktree} cannot be inside sealed_dir {resolved_sealed}"
-            )
-        if resolved_worktree.is_relative_to(resolved_shared_memory):
-            raise PathContainmentError(
-                f"worktree_dir {resolved_worktree} cannot be inside "
-                f"shared_memory_dir {resolved_shared_memory}"
-            )
-        if resolved_worktree.is_relative_to(resolved_coordinator_state):
-            raise PathContainmentError(
-                f"worktree_dir {resolved_worktree} cannot be inside "
-                f"coordinator_state_dir {resolved_coordinator_state}"
-            )
-        if resolved_worktree.is_relative_to(resolved_git_dir):
-            raise PathContainmentError(
-                f"worktree_dir {resolved_worktree} cannot be inside git_dir {resolved_git_dir}"
-            )
         for protected in zone1_protected:
+            if resolved_worktree.is_relative_to(protected):
+                raise PathContainmentError(
+                    f"worktree_dir {resolved_worktree} cannot reside inside "
+                    f"Zone 1 path {protected}"
+                )
             if protected.is_relative_to(resolved_worktree):
                 raise PathContainmentError(
                     f"Zone 1 path {protected} cannot reside inside worktree_dir {resolved_worktree}"
@@ -1043,30 +1031,60 @@ def atomic_replace_dir_nofollow(
         os.close(src_fd)
 
 
-def atomic_write_text(path: Path, text: str, *, mode: int | None = None) -> None:
-    """Atomically write UTF-8 text via same-directory temp file, fsync, optional chmod, replace."""
-    path.parent.mkdir(parents=True, exist_ok=True)
-    tmp_path: Path | None = None
+def atomic_write_text(
+    path: Path,
+    text: str,
+    *,
+    mode: int | None = None,
+    anchor_root: Path | None = None,
+) -> None:
+    """Atomically write UTF-8 text via `dir_fd`-anchored `O_NOFOLLOW` temp file, fsync, replace."""
+    raw_str = str(path)
+    if "\x00" in raw_str:
+        raise PathContainmentError(f"Invalid path with NUL byte: {path!r}")
+    expanded = Path(os.path.expanduser(raw_str))
+    if ".." in expanded.parts:
+        raise PathContainmentError(f"Parent traversal '..' disallowed in path: {path}")
+    dst_name = expanded.name
+    _validate_rel_part(dst_name)
+
+    parent_fd = open_dir_nofollow(expanded.parent, create=True, anchor_root=anchor_root)
+    tmp_name: str | None = None
     try:
-        with tempfile.NamedTemporaryFile(
-            mode="w",
-            encoding="utf-8",
-            dir=path.parent,
-            prefix=f".{path.name}.",
-            suffix=".tmp",
-            delete=False,
-        ) as handle:
-            tmp_path = Path(handle.name)
-            handle.write(text)
-            handle.flush()
-            os.fsync(handle.fileno())
-        if mode is not None:
-            os.chmod(tmp_path, mode)
-        os.replace(tmp_path, path)
-        tmp_path = None
+        try:
+            dst_st = os.lstat(dst_name, dir_fd=parent_fd)
+            if stat.S_ISLNK(dst_st.st_mode):
+                raise SymlinkViolationError(f"Symlink disallowed at destination: {path}")
+        except FileNotFoundError:
+            pass
+
+        cand_tmp = f".{dst_name[:48]}.{os.getpid()}.{uuid.uuid4().hex[:8]}.tmp"
+        out_fd = os.open(
+            cand_tmp,
+            os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW,
+            0o600,
+            dir_fd=parent_fd,
+        )
+        tmp_name = cand_tmp
+        try:
+            payload = text.encode("utf-8")
+            view = memoryview(payload)
+            written = 0
+            while written < len(payload):
+                written += os.write(out_fd, view[written:])
+            os.fsync(out_fd)
+            if mode is not None:
+                os.fchmod(out_fd, mode)
+        finally:
+            os.close(out_fd)
+
+        os.replace(cand_tmp, dst_name, src_dir_fd=parent_fd, dst_dir_fd=parent_fd)
+        tmp_name = None
     finally:
-        if tmp_path is not None and tmp_path.exists():
-            tmp_path.unlink(missing_ok=True)
+        if tmp_name is not None:
+            with contextlib.suppress(OSError):
+                os.unlink(tmp_name, dir_fd=parent_fd)
+        os.close(parent_fd)
 
 
 __all__ = [

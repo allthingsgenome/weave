@@ -9,7 +9,9 @@ import hmac
 import inspect
 import json
 import os
+import secrets
 import socket
+import stat
 import threading
 from collections.abc import Awaitable, Callable, Iterator, Mapping
 from dataclasses import dataclass
@@ -17,6 +19,12 @@ from pathlib import Path
 from typing import Any, Literal, Protocol, runtime_checkable
 
 from weave.lab._uds import BaseUdsServer, verify_peer_uid
+from weave.paths import (
+    PathContainmentError,
+    SymlinkViolationError,
+    atomic_write_text,
+    open_dir_nofollow,
+)
 from weave.types import TurnEvent, canonical_json
 
 _METHOD_DISPATCH: dict[str, str] = {
@@ -29,11 +37,56 @@ _METHOD_DISPATCH: dict[str, str] = {
 }
 
 _VALID_CONTROL_COMMANDS: frozenset[str] = frozenset({"ping", "stop", "reap", "steer"})
+_CONTROL_TOKEN_FILENAME = "control.token"
+_MAX_CONTROL_TOKEN_BYTES = 4096
 
 ControlCommandHandler = Callable[
     [str, dict[str, Any]],
     dict[str, Any] | Awaitable[dict[str, Any]],
 ]
+
+
+def control_token_path_for(sock_path: Path) -> Path:
+    """Return the Zone 1 `0600` control token file path alongside `control.sock`."""
+    return Path(sock_path).expanduser().parent / _CONTROL_TOKEN_FILENAME
+
+
+def read_control_token(sock_path: Path) -> str | None:
+    """Read the `0600` control token next to `sock_path` via `O_NOFOLLOW | O_NONBLOCK`."""
+    token_path = control_token_path_for(sock_path)
+    try:
+        parent_fd = open_dir_nofollow(token_path.parent, create=False)
+    except (OSError, SymlinkViolationError, PathContainmentError):
+        return None
+    try:
+        try:
+            fd = os.open(
+                token_path.name,
+                os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK,
+                dir_fd=parent_fd,
+            )
+        except OSError:
+            return None
+        try:
+            st = os.fstat(fd)
+            if not stat.S_ISREG(st.st_mode):
+                return None
+            chunks: list[bytes] = []
+            remaining = _MAX_CONTROL_TOKEN_BYTES
+            while remaining > 0:
+                chunk = os.read(fd, min(1024, remaining))
+                if not chunk:
+                    break
+                chunks.append(chunk)
+                remaining -= len(chunk)
+            raw = b"".join(chunks).decode("utf-8", errors="strict").strip()
+            return raw if raw else None
+        except (OSError, UnicodeDecodeError):
+            return None
+        finally:
+            os.close(fd)
+    finally:
+        os.close(parent_fd)
 
 
 @dataclass(frozen=True)
@@ -353,6 +406,7 @@ class LabControlServer(BaseUdsServer):
         self,
         sock_path: Path,
         *,
+        auth_token: str | None = None,
         on_command: ControlCommandHandler | None = None,
         expected_uid: int | None = None,
         max_subscriber_queue: int = 1024,
@@ -360,7 +414,26 @@ class LabControlServer(BaseUdsServer):
     ) -> None:
         if read_timeout_s <= 0.0:
             raise ValueError(f"read_timeout_s must be > 0, got {read_timeout_s}")
+        if auth_token is not None:
+            if (
+                not isinstance(auth_token, str)
+                or not auth_token
+                or auth_token != auth_token.strip()
+            ):
+                raise ValueError(
+                    "LabControlServer auth_token must be a non-empty stripped string"
+                )
+            try:
+                auth_token.encode("utf-8")
+            except UnicodeEncodeError as exc:
+                raise ValueError("LabControlServer auth_token must be valid UTF-8") from exc
         super().__init__(sock_path)
+        self._configured_auth_token = auth_token
+        self._auth_token: str | None = auth_token
+        self._auth_token_bytes: bytes | None = (
+            auth_token.encode("utf-8") if auth_token is not None else None
+        )
+        self._token_path: Path | None = None
         self._on_command = on_command
         self._expected_uid = os.getuid() if expected_uid is None else expected_uid
         self._max_subscriber_queue = max_subscriber_queue
@@ -371,19 +444,73 @@ class LabControlServer(BaseUdsServer):
         self._stop_event: asyncio.Event | None = None
 
     @property
+    def auth_token(self) -> str | None:
+        """Return the active HMAC control token for this server."""
+        return self._auth_token
+
+    @property
+    def token_path(self) -> Path:
+        """Return the `0600` control token file path alongside `control.sock`."""
+        return control_token_path_for(self.sock_path)
+
+    @property
     def stop_requested(self) -> bool:
         """Return True after a `stop` control command has been received."""
         return self._stop_requested
 
+    def _verify_auth_token(self, raw_token: Any) -> bool:
+        expected = self._auth_token_bytes
+        if expected is None or not isinstance(raw_token, str) or not raw_token:
+            return False
+        try:
+            provided = raw_token.encode("utf-8")
+        except UnicodeEncodeError:
+            return False
+        return hmac.compare_digest(provided, expected)
+
+    def _unlink_token_file(self) -> None:
+        token_path = self._token_path or control_token_path_for(self.sock_path)
+        self._token_path = None
+        try:
+            parent_fd = open_dir_nofollow(token_path.parent, create=False)
+        except (OSError, SymlinkViolationError, PathContainmentError):
+            return
+        try:
+            try:
+                st = os.lstat(token_path.name, dir_fd=parent_fd)
+            except FileNotFoundError:
+                return
+            if not stat.S_ISLNK(st.st_mode) and not stat.S_ISDIR(st.st_mode):
+                with contextlib.suppress(OSError):
+                    os.unlink(token_path.name, dir_fd=parent_fd)
+        finally:
+            os.close(parent_fd)
+
     async def _on_before_start(self) -> None:
         self._stop_requested = False
         self._stop_event = asyncio.Event()
+        token = (
+            self._configured_auth_token
+            if self._configured_auth_token is not None
+            else secrets.token_hex(32)
+        )
+        token_path = control_token_path_for(self.sock_path)
+        atomic_write_text(token_path, token + "\n", mode=0o600)
+        self._auth_token = token
+        self._auth_token_bytes = token.encode("utf-8")
+        self._token_path = token_path
 
     async def _on_before_drain(self) -> None:
         with self._sub_lock:
             subscribers = list(self._subscribers)
         for queue in subscribers:
             self._push_to_queue(queue, None)
+
+    async def _on_after_stop(self) -> None:
+        self._unlink_token_file()
+        if self._configured_auth_token is None:
+            self._auth_token = None
+            self._auth_token_bytes = None
 
     async def wait_stopped(self) -> None:
         """Suspend until a `stop` control command arrives."""
@@ -535,6 +662,13 @@ class LabControlServer(BaseUdsServer):
             await _write_json_line(writer, {"ok": False, "error": "Expected JSON object"})
             return
 
+        if not self._verify_auth_token(req.get("token")):
+            await _write_json_line(
+                writer,
+                {"ok": False, "error": "Unauthorized: invalid control token"},
+            )
+            return
+
         action = req.get("action") or req.get("op") or req.get("method")
         if action == "subscribe":
             await self._serve_subscriber(reader, writer)
@@ -556,8 +690,17 @@ class LabControlServer(BaseUdsServer):
 class LabControlClient:
     """Host-only synchronous UDS client for `control.sock` (`ping`, `stop`, `reap`, `steer`)."""
 
-    def __init__(self, sock_path: Path, *, timeout_s: float = 5.0) -> None:
+    def __init__(
+        self,
+        sock_path: Path,
+        *,
+        auth_token: str | None = None,
+        timeout_s: float = 5.0,
+    ) -> None:
+        if auth_token is not None and (not isinstance(auth_token, str) or not auth_token):
+            raise ValueError("LabControlClient auth_token must be a non-empty string")
         self.sock_path = Path(sock_path)
+        self._auth_token = auth_token
         self.timeout_s = float(timeout_s)
 
     def send_command(
@@ -577,8 +720,16 @@ class LabControlClient:
                 "error": f"Control socket unavailable: {self.sock_path}",
             }
         eff_timeout = self.timeout_s if timeout_s is None else float(timeout_s)
+        eff_token = (
+            self._auth_token
+            if self._auth_token is not None
+            else read_control_token(self.sock_path)
+        )
+        payload: dict[str, Any] = {"command": command, "params": dict(params or {})}
+        if eff_token is not None:
+            payload["token"] = eff_token
         try:
-            encoded = canonical_json({"command": command, "params": dict(params or {})})
+            encoded = canonical_json(payload)
             req_line = (encoded + "\n").encode("utf-8")
         except Exception as exc:
             return {"ok": False, "command": command, "error": f"Invalid control params: {exc}"}
@@ -685,5 +836,7 @@ __all__ = [
     "LabControlServer",
     "PortfolioBrokerHandler",
     "broker_auth_scope",
+    "control_token_path_for",
     "get_current_broker_auth",
+    "read_control_token",
 ]

@@ -307,6 +307,7 @@ def test_apptainer_argv_enforces_strict_isolation_and_private_workdir(
     for flag in (
         "--containall",
         "--cleanenv",
+        "--no-eval",
         "--no-home",
         "--net",
         "--network=none",
@@ -314,11 +315,16 @@ def test_apptainer_argv_enforces_strict_isolation_and_private_workdir(
     ):
         assert flag in argv
 
-    # Verify --no-mount pairs for bind-paths, cwd, and tmp
+    # Verify --home :/tmp sets HOME without mounting host home
+    assert "--home" in argv
+    assert argv[argv.index("--home") + 1] == ":/tmp"
+
+    # Verify --no-mount pairs for bind-paths, cwd, tmp, and hostfs
     no_mount_targets = [argv[i + 1] for i, tok in enumerate(argv) if tok == "--no-mount"]
     assert "bind-paths" in no_mount_targets
     assert "cwd" in no_mount_targets
     assert "tmp" in no_mount_targets
+    assert "hostfs" in no_mount_targets
 
     # Verify -W points to dedicated per-sandbox scratch dir
     w_idx = argv.index("-W")
@@ -330,14 +336,16 @@ def test_apptainer_argv_enforces_strict_isolation_and_private_workdir(
     assert f"{work_dir.resolve()}:/workspace:rw" in bind_specs
     assert f"{sock_path.resolve()}:/run/weave/egress.sock:rw" in bind_specs
 
-    # Verify env, pwd, sif, and cmd (including injected Python runtime PATH and :ro binds)
+    # Verify pwd, sif, cmd, absence of CLI --env (no cmdline token leak or comma injection),
+    # and APPTAINERENV_* launcher env forwarding (including injected Python runtime PATH).
     assert "--pwd" in argv
     assert argv[argv.index("--pwd") + 1] == "/workspace"
-    env_pairs = [argv[i + 1] for i, tok in enumerate(argv) if tok == "--env"]
-    assert "WEAVE_LAB=demo" in env_pairs
-    path_envs = [pair for pair in env_pairs if pair.startswith("PATH=")]
-    assert len(path_envs) == 1
-    assert str(Path(sys.prefix).resolve() / "bin") in path_envs[0]
+    assert "--env" not in argv
+    launcher_env = backend.build_launcher_env(spec)
+    assert launcher_env["APPTAINERENV_WEAVE_LAB"] == "demo"
+    assert launcher_env["APPTAINERENV_TMPDIR"] == "/tmp"
+    assert "APPTAINERENV_HOME" not in launcher_env
+    assert str(Path(sys.prefix).resolve() / "bin") in launcher_env["APPTAINERENV_PATH"]
     assert argv[-4:] == [str(fake_sif.resolve()), "python3", "-c", "print('ok')"]
 
     # bind_python_runtime=False omits host Python runtime binds and PATH injection.
@@ -348,8 +356,11 @@ def test_apptainer_argv_enforces_strict_isolation_and_private_workdir(
         use_cgroups=False,
     )
     no_rt_argv = no_rt_backend.build_argv(spec)
-    no_rt_env_pairs = [no_rt_argv[i + 1] for i, tok in enumerate(no_rt_argv) if tok == "--env"]
-    assert no_rt_env_pairs == ["WEAVE_LAB=demo"]
+    assert "--env" not in no_rt_argv
+    no_rt_env = no_rt_backend.build_launcher_env(spec)
+    assert no_rt_env["APPTAINERENV_WEAVE_LAB"] == "demo"
+    assert no_rt_env["APPTAINERENV_TMPDIR"] == "/tmp"
+    assert "APPTAINERENV_PATH" not in no_rt_env
 
     # Missing scratch_dir or forbidden /tmp or /var/tmp scratch_dir must fail closed.
     spec_no_scratch = SandboxSpec(

@@ -29,7 +29,7 @@ from weave.connectors.base import (
     WorkerHandle,
 )
 from weave.connectors.colab import ColabConfig, ColabConnector
-from weave.lab.broker import LabControlClient
+from weave.lab.broker import LabControlClient, read_control_token
 from weave.lab.db import BudgetExceededError, LabDB
 from weave.lab.engine import LabDaemon
 from weave.lab.grader import EvalLimitExceededError
@@ -293,7 +293,9 @@ class _EventSubscriber:
         self._sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
         self._sock.settimeout(3.0)
         self._sock.connect(str(sock_path))
-        self._sock.sendall(b'{"action":"subscribe"}\n')
+        token = read_control_token(sock_path)
+        payload = json.dumps({"action": "subscribe", "token": token}) + "\n"
+        self._sock.sendall(payload.encode("utf-8"))
         self._reader = self._sock.makefile("r", encoding="utf-8")
         ack = json.loads(self._reader.readline())
         assert ack["type"] == "subscribed"

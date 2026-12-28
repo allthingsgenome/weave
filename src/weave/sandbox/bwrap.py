@@ -2,13 +2,17 @@
 
 from __future__ import annotations
 
+import contextlib
 import os
 import shutil
 import subprocess
 import sys
+import tempfile
+from collections.abc import Iterator, Sequence
 from pathlib import Path
 
 from weave.sandbox.base import (
+    ResourceLimits,
     SandboxResult,
     SandboxSpec,
     SandboxUnavailableError,
@@ -38,6 +42,34 @@ _NET_ETC_RO_PATHS: tuple[str, ...] = (
     "/etc/hosts",
     "/etc/nsswitch.conf",
 )
+_PIPE_ARGS_MAX_BYTES = 32 * 1024
+
+
+@contextlib.contextmanager
+def _bwrap_args_fd(args: Sequence[str]) -> Iterator[int]:
+    """Provide a readable inherited FD carrying NUL-delimited `bwrap --args` tokens."""
+    payload = b"\x00".join(tok.encode("utf-8") for tok in args) + b"\x00" if args else b""
+    if len(payload) <= _PIPE_ARGS_MAX_BYTES:
+        r_fd, w_fd = os.pipe()
+        try:
+            view = memoryview(payload)
+            written = 0
+            while written < len(payload):
+                written += os.write(w_fd, view[written:])
+        finally:
+            os.close(w_fd)
+        try:
+            yield r_fd
+        finally:
+            os.close(r_fd)
+        return
+
+    with tempfile.TemporaryFile(mode="w+b") as handle:
+        handle.write(payload)
+        handle.flush()
+        fd = handle.fileno()
+        os.lseek(fd, 0, os.SEEK_SET)
+        yield fd
 
 
 class BwrapSandbox:
@@ -70,7 +102,10 @@ class BwrapSandbox:
         """Collect active Python/pixi runtime paths to bind `:ro` without exposing `$HOME`."""
         return collect_python_runtime_paths(explicit_targets)
 
-    def build_argv(self, spec: SandboxSpec) -> list[str]:
+    def _prepare_argv_components(
+        self,
+        spec: SandboxSpec,
+    ) -> tuple[list[str], list[str], list[str]]:
         bwrap_bin = self._resolve_binary()
         if bwrap_bin is None:
             raise SandboxUnavailableError("bwrap binary is unavailable on PATH")
@@ -80,11 +115,11 @@ class BwrapSandbox:
             validate_scratch_dir_forbid_host_tmp(spec.scratch_dir)
         norm_cwd = normalize_container_path(spec.cwd)
 
-        argv: list[str] = [bwrap_bin, "--unshare-all"]
+        prefix: list[str] = [bwrap_bin, "--unshare-all"]
         if not spec.network_none:
-            argv.append("--share-net")
+            prefix.append("--share-net")
 
-        argv.extend(
+        prefix.extend(
             [
                 "--die-with-parent",
                 "--new-session",
@@ -102,22 +137,22 @@ class BwrapSandbox:
 
         # Minimal read-only OS runtime paths.
         if os.path.exists("/usr"):
-            argv.extend(["--ro-bind", "/usr", "/usr"])
+            prefix.extend(["--ro-bind", "/usr", "/usr"])
 
         for sys_path in _OS_LINK_OR_DIR_PATHS:
             if os.path.islink(sys_path):
-                argv.extend(["--symlink", os.readlink(sys_path), sys_path])
+                prefix.extend(["--symlink", os.readlink(sys_path), sys_path])
             elif os.path.exists(sys_path):
-                argv.extend(["--ro-bind", sys_path, sys_path])
+                prefix.extend(["--ro-bind", sys_path, sys_path])
 
         for etc_path in _OS_RO_PATHS:
             if os.path.exists(etc_path):
-                argv.extend(["--ro-bind", etc_path, etc_path])
+                prefix.extend(["--ro-bind", etc_path, etc_path])
 
         if not spec.network_none:
             for net_etc in _NET_ETC_RO_PATHS:
                 if os.path.exists(net_etc):
-                    argv.extend(["--ro-bind", net_etc, net_etc])
+                    prefix.extend(["--ro-bind", net_etc, net_etc])
 
         explicit_targets = {normalize_container_path(m.container_path) for m in spec.mounts}
 
@@ -127,23 +162,23 @@ class BwrapSandbox:
             runtime_paths = self._collect_python_runtime_paths(explicit_targets)
             for rt_path in runtime_paths:
                 rt_str = str(rt_path)
-                argv.extend(["--ro-bind", rt_str, rt_str])
+                prefix.extend(["--ro-bind", rt_str, rt_str])
 
         # Explicit caller mounts.
         for mount in spec.mounts:
             host_resolved = mount.host_path.expanduser().resolve(strict=False)
             target = normalize_container_path(mount.container_path)
             flag = "--ro-bind" if mount.read_only else "--bind"
-            argv.extend([flag, str(host_resolved), target])
+            prefix.extend([flag, str(host_resolved), target])
 
         # Optional host egress proxy Unix domain socket.
         if spec.egress_sock is not None:
             resolved_sock = validate_egress_sock_forbid_host_tmp(spec.egress_sock)
-            argv.extend(
+            prefix.extend(
                 ["--dir", "/run/weave", "--bind", str(resolved_sock), "/run/weave/egress.sock"]
             )
 
-        argv.extend(["--chdir", norm_cwd])
+        prefix.extend(["--chdir", norm_cwd])
 
         # Clean deterministic baseline environment overridden by spec.env.
         path_entries: list[str] = []
@@ -166,17 +201,30 @@ class BwrapSandbox:
             "TMPDIR": "/tmp",
         }
         merged_env.update(spec.env)
+        env_args: list[str] = []
         for key in sorted(merged_env):
             val = merged_env[key]
             validate_env_entry(key, val)
-            argv.extend(["--setenv", key, val])
+            env_args.extend(["--setenv", key, val])
 
-        argv.append("--")
-        argv.extend(spec.cmd)
+        suffix: list[str] = ["--", *spec.cmd]
+        return prefix, env_args, suffix
 
-        if self._use_cgroups and spec.limits is not None:
-            argv = wrap_argv_with_cgroups(argv, spec.limits)
+    def _assemble_argv(
+        self,
+        prefix: Sequence[str],
+        env_tokens: Sequence[str],
+        suffix: Sequence[str],
+        limits: ResourceLimits | None,
+    ) -> list[str]:
+        argv = [*prefix, *env_tokens, *suffix]
+        if self._use_cgroups and limits is not None:
+            argv = wrap_argv_with_cgroups(argv, limits)
         return argv
+
+    def build_argv(self, spec: SandboxSpec) -> list[str]:
+        prefix, env_args, suffix = self._prepare_argv_components(spec)
+        return self._assemble_argv(prefix, env_args, suffix, spec.limits)
 
     def popen(
         self,
@@ -188,14 +236,18 @@ class BwrapSandbox:
     ) -> subprocess.Popen[bytes]:
         if not self.is_available():
             raise SandboxUnavailableError("bwrap binary is unavailable on PATH")
-        argv = self.build_argv(spec)
-        return popen_sandbox_process(
-            argv,
-            env=sanitize_sandbox_host_env(),
-            stdin=stdin,
-            stdout=stdout,
-            stderr=stderr,
-        )
+        prefix, env_args, suffix = self._prepare_argv_components(spec)
+        with _bwrap_args_fd(env_args) as args_fd:
+            env_tokens = ["--args", str(args_fd)] if env_args else []
+            argv = self._assemble_argv(prefix, env_tokens, suffix, spec.limits)
+            return popen_sandbox_process(
+                argv,
+                env=sanitize_sandbox_host_env(),
+                stdin=stdin,
+                stdout=stdout,
+                stderr=stderr,
+                pass_fds=(args_fd,) if env_args else (),
+            )
 
     def run(
         self,
@@ -206,13 +258,17 @@ class BwrapSandbox:
     ) -> SandboxResult:
         if not self.is_available():
             raise SandboxUnavailableError("bwrap binary is unavailable on PATH")
-        argv = self.build_argv(spec)
-        return run_sandbox_process(
-            argv,
-            env=sanitize_sandbox_host_env(),
-            timeout_s=timeout_s,
-            stdin=stdin,
-        )
+        prefix, env_args, suffix = self._prepare_argv_components(spec)
+        with _bwrap_args_fd(env_args) as args_fd:
+            env_tokens = ["--args", str(args_fd)] if env_args else []
+            argv = self._assemble_argv(prefix, env_tokens, suffix, spec.limits)
+            return run_sandbox_process(
+                argv,
+                env=sanitize_sandbox_host_env(),
+                timeout_s=timeout_s,
+                stdin=stdin,
+                pass_fds=(args_fd,) if env_args else (),
+            )
 
 
 __all__ = ["BwrapSandbox"]

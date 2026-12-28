@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import errno
 import hashlib
 import json
@@ -30,6 +31,7 @@ from weave.paths import (
     hash_directory_tree,
     is_excluded_relative_path,
     open_dir_nofollow,
+    open_subpath_dir_nofollow,
     validate_branch_id,
 )
 from weave.types import (
@@ -61,15 +63,49 @@ def resolve_workspace_stage_excludes(
     resolved_root = worktree_dir.expanduser().resolve()
     patterns: set[str] = set(EXCLUDED_WORKSPACE_DIRS)
 
-    ignore_file = resolved_root / WEAVEIGNORE_FILENAME
-    if ignore_file.is_file() and not os.path.islink(ignore_file):
-        raw_lines: list[str] = []
+    raw_lines: list[str] = []
+    wt_fd: int | None = None
+    try:
+        wt_fd = os.open(
+            resolved_root,
+            os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW,
+        )
+    except OSError:
+        wt_fd = None
+
+    if wt_fd is not None:
         try:
-            with ignore_file.open("rb") as fh:
-                raw_bytes = fh.read(_MAX_WEAVEIGNORE_BYTES)
-            raw_lines = raw_bytes.decode("utf-8", errors="replace").splitlines()
-        except OSError:
-            raw_lines = []
+            ignore_fd: int | None = None
+            try:
+                ignore_fd = os.open(
+                    WEAVEIGNORE_FILENAME,
+                    os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK,
+                    dir_fd=wt_fd,
+                )
+            except OSError:
+                ignore_fd = None
+            if ignore_fd is not None:
+                try:
+                    st = os.fstat(ignore_fd)
+                    if stat.S_ISREG(st.st_mode):
+                        chunks: list[bytes] = []
+                        remaining = _MAX_WEAVEIGNORE_BYTES
+                        while remaining > 0:
+                            chunk = os.read(ignore_fd, min(65536, remaining))
+                            if not chunk:
+                                break
+                            chunks.append(chunk)
+                            remaining -= len(chunk)
+                        raw_bytes = b"".join(chunks)
+                        raw_lines = raw_bytes.decode("utf-8", errors="replace").splitlines()
+                except OSError:
+                    raw_lines = []
+                finally:
+                    os.close(ignore_fd)
+        finally:
+            os.close(wt_fd)
+
+    if raw_lines:
         added_from_ignore = 0
         for raw_line in raw_lines:
             if added_from_ignore >= _MAX_WEAVEIGNORE_PATTERNS:
@@ -1546,28 +1582,107 @@ class WorkspaceManager:
         preserved = PRESERVED_UNTRACKED_DIRS | {".git"}
         proc = run_git_hardened(eff_git_dir, wt, "ls-files", "--others", "--exclude-standard", "-z")
         entries = [item for item in proc.stdout.split("\0") if item]
-        removed_parents: set[Path] = set()
-        for rel_str in entries:
-            rel_path = Path(rel_str)
-            if is_excluded_relative_path(rel_path.as_posix(), preserved):
-                continue
-            target = wt / rel_path
-            if os.path.islink(target) or target.is_file():
-                target.unlink(missing_ok=True)
-                removed_parents.add(target.parent)
+        if not entries:
+            return
 
-        # Prune any newly emptied directories created by untracked files.
-        for parent in sorted(removed_parents, key=lambda p: len(p.parts), reverse=True):
-            cur = parent
-            while cur != wt and cur.is_relative_to(wt):
-                rel = cur.relative_to(wt)
-                if is_excluded_relative_path(rel.as_posix(), preserved):
-                    break
-                if cur.exists() and cur.is_dir() and not any(cur.iterdir()):
-                    cur.rmdir()
-                    cur = cur.parent
-                else:
-                    break
+        wt_fd = open_dir_nofollow(wt, create=False)
+        try:
+            removed_parent_parts: set[tuple[str, ...]] = set()
+            for rel_str in entries:
+                if "\x00" in rel_str:
+                    raise PathContainmentError(f"Invalid untracked path: {rel_str!r}")
+                rel_path = Path(rel_str)
+                if rel_path.is_absolute() or ".." in rel_path.parts:
+                    raise PathContainmentError(
+                        f"Untracked path escapes worktree {wt}: {rel_str!r}"
+                    )
+                parts = tuple(part for part in rel_path.parts if part != ".")
+                if not parts:
+                    continue
+                rel_posix = "/".join(parts)
+                if is_excluded_relative_path(rel_posix, preserved):
+                    continue
+                parent_parts = parts[:-1]
+                leaf = parts[-1]
+                if not leaf or leaf in {".", ".."} or "/" in leaf or "\\" in leaf:
+                    raise PathContainmentError(f"Invalid untracked path component: {leaf!r}")
+
+                try:
+                    parent_fd = open_subpath_dir_nofollow(
+                        wt_fd,
+                        parent_parts,
+                        create=False,
+                        root_label=str(wt),
+                    )
+                except (FileNotFoundError, NotADirectoryError):
+                    continue
+                try:
+                    try:
+                        st = os.lstat(leaf, dir_fd=parent_fd)
+                    except FileNotFoundError:
+                        continue
+                    if stat.S_ISLNK(st.st_mode) or not stat.S_ISDIR(st.st_mode):
+                        with contextlib.suppress(FileNotFoundError):
+                            os.unlink(leaf, dir_fd=parent_fd)
+                        if parent_parts:
+                            removed_parent_parts.add(parent_parts)
+                finally:
+                    os.close(parent_fd)
+
+            # Prune any newly emptied directories created by untracked files via dir_fd ops.
+            for parent_parts in sorted(
+                removed_parent_parts,
+                key=lambda parts: (len(parts), parts),
+                reverse=True,
+            ):
+                cur_parts = parent_parts
+                while cur_parts:
+                    rel_posix = "/".join(cur_parts)
+                    if is_excluded_relative_path(rel_posix, preserved):
+                        break
+                    grandparent_parts = cur_parts[:-1]
+                    dir_name = cur_parts[-1]
+                    try:
+                        gp_fd = open_subpath_dir_nofollow(
+                            wt_fd,
+                            grandparent_parts,
+                            create=False,
+                            root_label=str(wt),
+                        )
+                    except (FileNotFoundError, NotADirectoryError):
+                        break
+                    try:
+                        try:
+                            st = os.lstat(dir_name, dir_fd=gp_fd)
+                        except FileNotFoundError:
+                            break
+                        if stat.S_ISLNK(st.st_mode):
+                            raise SymlinkViolationError(
+                                f"Symlink disallowed in directory path: {wt}/{rel_posix}"
+                            )
+                        if not stat.S_ISDIR(st.st_mode):
+                            break
+                        try:
+                            os.rmdir(dir_name, dir_fd=gp_fd)
+                        except OSError as exc:
+                            if exc.errno in {errno.ENOTEMPTY, errno.EEXIST, errno.ENOENT}:
+                                break
+                            if exc.errno == errno.ENOTDIR:
+                                try:
+                                    raced = os.lstat(dir_name, dir_fd=gp_fd)
+                                except FileNotFoundError:
+                                    break
+                                if stat.S_ISLNK(raced.st_mode):
+                                    raise SymlinkViolationError(
+                                        f"Symlink disallowed in directory path: {wt}/{rel_posix}"
+                                    ) from exc
+                                break
+                            raise
+                    finally:
+                        os.close(gp_fd)
+                    cur_parts = grandparent_parts
+        finally:
+            os.close(wt_fd)
 
 
 __all__ = [

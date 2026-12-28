@@ -1,3 +1,8 @@
+# Base image note: for strict bit-reproducible production builds, pin the
+# multi-arch manifest list digest via:
+#   From: python:3.12-slim-bookworm@sha256:<manifest-list-digest>
+# Obtain the current digest with:
+#   skopeo inspect --raw docker://docker.io/library/python:3.12-slim-bookworm | sha256sum
 Bootstrap: docker
 From: python:3.12-slim-bookworm
 
@@ -7,6 +12,7 @@ From: python:3.12-slim-bookworm
     Description Lean reproducible Weave Zone 2/3 Apptainer sandbox runtime (Python 3.12 + pixi + git + ca-certificates)
 
 %environment
+    export HOME=/tmp
     export LC_ALL=C.UTF-8
     export LANG=C.UTF-8
     export PATH=/usr/local/bin:/usr/bin:/bin
@@ -52,15 +58,28 @@ From: python:3.12-slim-bookworm
     rm -f "/tmp/${PIXI_TARBALL}"
     chmod 0755 /usr/local/bin/pixi
 
-    # Create standard Weave sandbox mount targets.
+    # Create standard Weave Zone 2/3 sandbox mount targets.
     mkdir -p \
         /workspace \
         /lab/data/train \
+        /lab/data/val_inputs \
         /lab/records \
         /lab/task \
         /lab/compute \
+        /lab/shared_memory \
+        /lab/branches \
         /run/weave \
+        /in \
+        /ckpt \
         /out
+
+    # Runtime note for standalone SIF builds (`ApptainerSandbox(..., bind_python_runtime=False)`):
+    # By default Weave bind-mounts the host Python/weave runtime read-only so
+    # `python3 -m weave.sandbox.net_relay` is available inside networkless Zone 2.
+    # For fully self-contained SIF images without host Python binds, either install `weave`
+    # into this image or copy standalone zero-dependency `src/weave/sandbox/net_relay.py`
+    # into `/usr/local/lib/python3.12/site-packages/weave/sandbox/net_relay.py` (with
+    # empty `weave/__init__.py` and `weave/sandbox/__init__.py` package stubs).
 
     python3 --version
     git --version

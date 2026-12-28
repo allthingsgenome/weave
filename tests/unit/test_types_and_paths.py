@@ -575,7 +575,11 @@ def test_atomic_write_text_writes_with_mode_and_cleans_temp_files(
     assert target.read_text(encoding="utf-8") == '{"ok": false}\n'
     assert stat.S_IMODE(target.stat().st_mode) == 0o644
 
-    def _boom(src: str | os.PathLike[str], dst: str | os.PathLike[str]) -> None:
+    def _boom(
+        src: str | os.PathLike[str],
+        dst: str | os.PathLike[str],
+        **kwargs: object,
+    ) -> None:
         raise OSError("simulated replace failure")
 
     monkeypatch.setattr(os, "replace", _boom)

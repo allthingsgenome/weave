@@ -313,6 +313,7 @@ def popen_sandbox_process(
     stdin: int | None = subprocess.PIPE,
     stdout: int | None = subprocess.PIPE,
     stderr: int | None = subprocess.PIPE,
+    pass_fds: Sequence[int] = (),
 ) -> subprocess.Popen[bytes]:
     """Launch a sandbox subprocess in its own process group for reliable teardown."""
     return subprocess.Popen(
@@ -321,6 +322,7 @@ def popen_sandbox_process(
         stdin=stdin,
         stdout=stdout,
         stderr=stderr,
+        pass_fds=tuple(pass_fds),
         start_new_session=True,
     )
 
@@ -355,6 +357,7 @@ def run_sandbox_process(
     env: Mapping[str, str] | None = None,
     timeout_s: float | None = None,
     stdin: bytes | None = None,
+    pass_fds: Sequence[int] = (),
 ) -> SandboxResult:
     """Execute a sandbox argv with timeout handling and process-group cleanup."""
     argv_list = list(argv)
@@ -364,6 +367,7 @@ def run_sandbox_process(
         stdin=subprocess.PIPE if stdin is not None else subprocess.DEVNULL,
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
+        pass_fds=pass_fds,
     )
     try:
         stdout_bytes, stderr_bytes = proc.communicate(input=stdin, timeout=timeout_s)

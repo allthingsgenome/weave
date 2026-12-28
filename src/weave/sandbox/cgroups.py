@@ -2,11 +2,14 @@
 
 from __future__ import annotations
 
+import logging
 import shutil
 import subprocess
 from collections.abc import Sequence
 
 from weave.sandbox.base import ResourceLimits, SandboxUnavailableError
+
+logger = logging.getLogger(__name__)
 
 
 def is_systemd_run_available(binary: str | None = None) -> bool:
@@ -57,12 +60,20 @@ def wrap_argv_with_cgroups(
             raise SandboxUnavailableError(
                 "systemd-run --user --scope is unavailable for requested cgroup resource limits"
             )
+        logger.warning(
+            "systemd-run --user --scope is unavailable; proceeding without cgroup limits (%r)",
+            limits,
+        )
         return base
 
     resolved = binary or shutil.which("systemd-run")
     if not resolved:
         if strict:
             raise SandboxUnavailableError("systemd-run binary could not be resolved")
+        logger.warning(
+            "systemd-run binary could not be resolved; proceeding without cgroup limits (%r)",
+            limits,
+        )
         return base
 
     return build_systemd_run_prefix(limits, systemd_run_bin=resolved) + base

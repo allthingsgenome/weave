@@ -233,9 +233,12 @@ def _parse_host_port(authority: str, *, default_port: int | None) -> tuple[str, 
     norm_host = _normalize_host(host)
     if not norm_host:
         raise _BadHttpRequestError(f"Empty host in authority {authority!r}")
-    if not port_str.isdigit():
+    if not port_str or not (port_str.isascii() and port_str.isdigit()):
         raise _BadHttpRequestError(f"Invalid port in authority {authority!r}")
-    port = int(port_str)
+    try:
+        port = int(port_str)
+    except ValueError as exc:
+        raise _BadHttpRequestError(f"Invalid port in authority {authority!r}") from exc
     if port < 1 or port > 65535:
         raise _BadHttpRequestError(f"Port out of range in authority {authority!r}")
     return norm_host, port
@@ -306,9 +309,12 @@ async def _read_http_request_head(
         name, val = _validate_header_line(line)
         lower_name = name.lower()
         if lower_name == "content-length":
-            if not val.isdigit():
+            if not val or not (val.isascii() and val.isdigit()):
                 raise _BadHttpRequestError(f"Invalid Content-Length: {val!r}")
-            content_lengths.append(int(val))
+            try:
+                content_lengths.append(int(val))
+            except ValueError as exc:
+                raise _BadHttpRequestError(f"Invalid Content-Length: {val!r}") from exc
         elif lower_name == "transfer-encoding":
             has_transfer_encoding = True
         headers.append((name, val))
@@ -338,6 +344,8 @@ async def _read_chunked_body(
     while True:
         size_line = await asyncio.wait_for(reader.readuntil(b"\r\n"), timeout=timeout_s)
         size_token = size_line[:-2].split(b";", 1)[0].strip()
+        if not size_token or not all(b in b"0123456789abcdefABCDEF" for b in size_token):
+            raise _BadHttpRequestError("Invalid chunked body size")
         try:
             chunk_size = int(size_token, 16)
         except ValueError as exc:
@@ -374,7 +382,12 @@ async def _read_http_body(
     cl_raw = head.get_header("content-length")
     if cl_raw is None:
         return b""
-    content_length = int(cl_raw)
+    if not cl_raw or not (cl_raw.isascii() and cl_raw.isdigit()):
+        raise _BadHttpRequestError(f"Invalid Content-Length: {cl_raw!r}")
+    try:
+        content_length = int(cl_raw)
+    except ValueError as exc:
+        raise _BadHttpRequestError(f"Invalid Content-Length: {cl_raw!r}") from exc
     if content_length > max_bytes:
         raise _BadHttpRequestError("Request body exceeds allowed limit")
     if content_length == 0:

@@ -14,7 +14,12 @@ import httpx
 import pytest
 
 from weave.cli.client import BrokerClient, BrokerClientError
-from weave.lab.broker import LabBrokerServer, LabControlServer
+from weave.lab.broker import (
+    LabBrokerServer,
+    LabControlServer,
+    control_token_path_for,
+    read_control_token,
+)
 from weave.lab.db import LabDB
 from weave.lab.egress import EGRESS_PROFILES, HostEgressProxy, HostLlmRelay, is_ip_public
 from weave.sandbox.net_relay import start_tcp_to_uds_relay
@@ -623,11 +628,16 @@ async def test_control_server_streams_events_and_handles_stop_command(
         received_commands.append((command, params))
         return {"ok": True, "command": command, "handled": True}
 
+    token_path = control_token_path_for(sock_path)
     server = LabControlServer(sock_path, on_command=on_command)
     await server.start()
     try:
         assert sock_path.exists()
         assert _socket_mode(sock_path) == 0o600
+        assert token_path.is_file()
+        assert _socket_mode(token_path) == 0o600
+        ctrl_token = read_control_token(sock_path)
+        assert ctrl_token is not None and len(ctrl_token) == 64
 
         # Open two concurrent subscribers and one lingering subscriber kept open until stop()
         async with asyncio.timeout(5.0):
@@ -635,8 +645,11 @@ async def test_control_server_streams_events_and_handles_stop_command(
             sub2_r, sub2_w = await asyncio.open_unix_connection(str(sock_path))
             sub3_r, sub3_w = await asyncio.open_unix_connection(str(sock_path))
             try:
+                sub_req = (json.dumps({"action": "subscribe", "token": ctrl_token}) + "\n").encode(
+                    "utf-8"
+                )
                 for writer, reader in ((sub1_w, sub1_r), (sub2_w, sub2_r), (sub3_w, sub3_r)):
-                    writer.write(b'{"action":"subscribe"}\n')
+                    writer.write(sub_req)
                     await writer.drain()
                     ack = json.loads((await reader.readline()).decode("utf-8"))
                     assert ack["type"] == "subscribed"
@@ -674,7 +687,12 @@ async def test_control_server_streams_events_and_handles_stop_command(
                 cmd_r, cmd_w = await asyncio.open_unix_connection(str(sock_path))
                 try:
                     req = json.dumps(
-                        {"action": "command", "command": cmd, "params": {"force": False}}
+                        {
+                            "action": "command",
+                            "command": cmd,
+                            "params": {"force": False},
+                            "token": ctrl_token,
+                        }
                     )
                     cmd_w.write((req + "\n").encode("utf-8"))
                     await cmd_w.drain()
@@ -692,6 +710,7 @@ async def test_control_server_streams_events_and_handles_stop_command(
         sub3_w.close()
         await asyncio.wait_for(sub3_w.wait_closed(), timeout=2.0)
     assert not sock_path.exists()
+    assert not token_path.exists()
 
     # Verify SO_PEERCRED UID rejection on control.sock
     uid_server = LabControlServer(sock_path, expected_uid=os.getuid() + 1)
@@ -700,7 +719,9 @@ async def test_control_server_streams_events_and_handles_stop_command(
         async with asyncio.timeout(5.0):
             r, w = await asyncio.open_unix_connection(str(sock_path))
             try:
-                w.write(b'{"action":"command","command":"ping"}\n')
+                uid_tok = read_control_token(sock_path)
+                req = json.dumps({"action": "command", "command": "ping", "token": uid_tok})
+                w.write((req + "\n").encode("utf-8"))
                 await w.drain()
                 raw = await r.readline()
                 if raw:
