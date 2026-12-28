@@ -223,12 +223,10 @@ my_agent = "my_pkg.agent:MyAgentAdapter"    # implements weave.agents.base.Agent
 
 ## Implemented Tasks
 
-Weave ships with two domain-hardened `TaskSpec` packs targeting quantitative sequence-to-function genomics (with new domains pluggable via `weave.tasks` entry points):
+Weave currently ships with two genomics task packs (new domains can be added via `weave.tasks` entry points):
 
-| Task | Target & Assays | Primary Hill-Climb Objective | Diagnostic Axes & Integrity Checks |
-| :--- | :--- | :--- | :--- |
-| **`seq2function`** | Scalar `(N,)` or multi-target `(N, T)` regulatory activity from variable-length DNA/RNA sequences (promoter/enhancer MPRAs, STARR-seq, variant effects) | `fragment_all.pearson_r` by default (configurable to Spearman, `R²`, RMSE/MAE, feature-aggregated `r`, or allelic delta metrics) | Strand-split (`fragment_sense`/`antisense`), locus-grouped `feature_all`, paired `alt − ref` `allelic_delta` + sign accuracy, reverse-complement consistency (`rc_consistency`), OLS calibration, censoring-safe `spearman_inf_safe`, sealed OOD replay (`heldout_test`, `ism`, `motif_grammar`, `synthetic`), and fail-closed exact/RC/locus/chrom/MinHash homology split audits |
-| **`seq2initiation`** | Base-resolution (1 bp), strand-specific (`+`/`−`) 1D transcription initiation profiles from DNA (`windowed` `.npz` or `native` / `multi_species` `.init.yaml` + FASTA/BED, e.g., csRNA-seq, PRO-cap, CAGE, GRO-cap) | `profile.geom_mean` for unbounded continuous/count profiles, or `epic.geom_mean` (`sqrt(PR-AUC × positives-only Spearman)` under 5-decimal quantization in `[0, 1]`) via `preset=epic` (with `epic.macro_geom_mean` for multi-species) | Active-region shape & count (`jsd`, `cosine`, `profile_pearson`, `log_count_*`, `poisson_nll`), multiscale `10/100/1000 bp` correlation, strand directionality, RC equivariance, case-preserved repeat soft-masking, `N`-gap suppression, quantization-gap checks, contig-level split audits, and `weave export-submission` |
+- **`seq2function`** — Predicts scalar or multi-target regulatory activity from DNA/RNA sequences (e.g., promoter/enhancer MPRAs, STARR-seq, variant effect assays). Hill-climbs held-out prediction accuracy (`fragment_all.pearson_r` by default) while tracking strand balance, reverse-complement consistency, variant (`alt − ref`) effects, calibration, and homology leakage.
+- **`seq2initiation`** — Predicts base-resolution (1 bp), strand-specific transcription initiation profiles from DNA (e.g., csRNA-seq, PRO-cap, CAGE, GRO-cap). Hill-climbs combined shape and magnitude accuracy (`profile.geom_mean` or `epic.geom_mean` for EPIC benchmarks) while enforcing reverse-complement equivariance, repeat soft-masking, and contig-level split separation.
 
 ---
 
