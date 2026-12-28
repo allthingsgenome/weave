@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import base64
 import contextlib
+import fcntl
 import json
 import math
 import os
@@ -16,7 +17,7 @@ import sys
 import threading
 import time
 import uuid
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any
@@ -125,6 +126,7 @@ _DEFAULT_PROFILE_RATES: dict[str, float] = {
 
 _USAGE_BALANCE_RE = re.compile(r"Current balance:\s*([0-9,]+(?:\.[0-9]+)?)\s+compute units")
 _USAGE_RATE_RE = re.compile(r"Usage rate:\s*([0-9,]+(?:\.[0-9]+)?)/hr")
+_ENDPOINT_OUT_RE = re.compile(r"(?i)\bendpoint\s*[:=]\s*([A-Za-z0-9][A-Za-z0-9._-]*)")
 
 _TRANSIENT_HTTP_PATTERNS: tuple[str, ...] = (
     "429 client error",
@@ -690,6 +692,7 @@ class ColabConfig:
     chunk_threshold_bytes: int = DEFAULT_CHUNK_THRESHOLD_BYTES
     max_chunk_bytes: int = DEFAULT_CHUNK_THRESHOLD_BYTES
     staging_root: Path | None = None
+    provision_lock_path: Path | None = None
     command_timeout_s: float = 180.0
     archive_timeout_s: float = 900.0
     provision_timeout_s: float = 300.0
@@ -818,6 +821,7 @@ class ColabConnector:
     """Hardened Google Colab `ComputeConnector` with zero-leak teardown and preemption resume."""
 
     _accepts_protected_endpoints: bool = True
+    _accepts_protected_endpoints_fn: bool = True
 
     def __init__(
         self,
@@ -833,9 +837,11 @@ class ColabConnector:
         self._stop_event = threading.Event()
         self._lock = threading.RLock()
         self._provision_serial_lock = threading.Lock()
+        self._provision_lock_path: Path | None = self._config.provision_lock_path
         self._session_locks: dict[str, threading.RLock] = {}
 
         self._leases: dict[str, WorkerHandle] = {}
+        self._terminated_leases: set[str] = set()
         self._lease_sessions: dict[str, str] = {}
         self._session_pending: dict[str, str] = {}
         self._session_active: dict[str, str] = {}
@@ -899,6 +905,20 @@ class ColabConnector:
                 acquire_interval_s=new_interval,
             )
 
+    def configure_provision_lock(self, lock_path: Path) -> None:
+        """Configure cross-process `flock` path next to `global_leases.db` unless pinned."""
+        resolved = lock_path.expanduser().resolve()
+        with self._lock:
+            if self._config.provision_lock_path is None:
+                self._provision_lock_path = resolved
+
+    def _effective_provision_lock_path(self) -> Path:
+        with self._lock:
+            explicit = self._provision_lock_path
+        if explicit is not None:
+            return explicit.expanduser().resolve()
+        return (default_weave_home() / "colab_provision.lock").resolve()
+
     def update_budget_ceiling(self, max_budget: float) -> None:
         """Update live CCU budget ceiling (`config.max_ccu`) without restarting watchdogs."""
         if (
@@ -909,9 +929,8 @@ class ColabConnector:
         ):
             raise ValueError(f"max_budget must be finite and >= 0, got {max_budget!r}")
         val = float(max_budget)
-        new_max_ccu = val if val > 0.0 else None
         with self._lock:
-            self._config = replace(self._config, max_ccu=new_max_ccu)
+            self._config = replace(self._config, max_ccu=val)
 
     @classmethod
     def from_policy(
@@ -922,7 +941,7 @@ class ColabConnector:
         acquire_interval_s: float | None = None,
     ) -> ColabConnector:
         """Construct a `ColabConnector` configured with policy budgets, mirroring, and watchdog."""
-        max_ccu = float(policy.max_compute_budget) if policy.max_compute_budget > 0.0 else None
+        max_ccu = float(policy.max_compute_budget)
         reserve_ccu = float(policy.reserve_budget) if policy.reserve_budget > 0.0 else None
         eff_retries = acquire_retries
         if eff_retries is None:
@@ -950,7 +969,7 @@ class ColabConnector:
             max_preempt_retries=int(policy.max_preempt_retries),
             acquire_retries=int(eff_retries),
             acquire_interval_s=float(eff_interval),
-            auto_watchdog=bool(policy.max_compute_budget or policy.reserve_budget),
+            auto_watchdog=True,
         )
         return cls(config=cfg)
 
@@ -1048,17 +1067,44 @@ class ColabConnector:
 
     @contextlib.contextmanager
     def _acquire_provision_serial_lock(self, cancel_msg: str) -> Any:
-        """Serialize Colab VM allocations across parallel branches while remaining cancellable."""
+        """Serialize Colab VM allocations across threads and processes while cancellable."""
         while True:
             if self.is_stop_requested:
                 raise ConnectorCancelledError(self._stop_reason_message(cancel_msg))
             if self._provision_serial_lock.acquire(timeout=0.05):
                 break
+        lock_fd: int | None = None
         try:
+            if self.is_stop_requested:
+                raise ConnectorCancelledError(self._stop_reason_message(cancel_msg))
+            lock_path = self._effective_provision_lock_path()
+            lock_path.parent.mkdir(parents=True, exist_ok=True)
+            if os.path.islink(lock_path):
+                raise SymlinkViolationError(
+                    f"Symlink disallowed at Colab provision lock path: {lock_path}"
+                )
+            lock_fd = os.open(
+                str(lock_path),
+                os.O_CREAT | os.O_RDWR | getattr(os, "O_NOFOLLOW", 0),
+                0o600,
+            )
+            while True:
+                if self.is_stop_requested:
+                    raise ConnectorCancelledError(self._stop_reason_message(cancel_msg))
+                try:
+                    fcntl.flock(lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    break
+                except BlockingIOError:
+                    time.sleep(0.05)
             if self.is_stop_requested:
                 raise ConnectorCancelledError(self._stop_reason_message(cancel_msg))
             yield
         finally:
+            if lock_fd is not None:
+                with contextlib.suppress(OSError):
+                    fcntl.flock(lock_fd, fcntl.LOCK_UN)
+                with contextlib.suppress(OSError):
+                    os.close(lock_fd)
             self._provision_serial_lock.release()
 
     def estimate_max_pool_burn_rate(self, target_gpus: Sequence[str | None]) -> float:
@@ -1507,16 +1553,90 @@ class ColabConnector:
         m_bal = _USAGE_BALANCE_RE.search(out)
         m_rate = _USAGE_RATE_RE.search(out)
         balance_val = float(m_bal.group(1).replace(",", "")) if m_bal else None
-        live_rate = float(m_rate.group(1).replace(",", "")) if m_rate else default_rate
+        live_rate = float(m_rate.group(1).replace(",", "")) if m_rate else None
+        probe_meta: dict[str, Any] = {"profile": profile_key}
+        if live_rate is not None:
+            probe_meta["live_rate"] = live_rate
         return CapacityQuote(
             backend="colab",
             available=True,
             gpu_shape=spec.gpu,
-            estimated_burn_rate_per_hr=live_rate if live_rate > 0 else default_rate,
+            estimated_burn_rate_per_hr=default_rate,
             available_budget=balance_val,
             budget_unit="ccu",
-            metadata={"profile": profile_key},
+            metadata=probe_meta,
         )
+
+    def _discover_session_endpoint(
+        self,
+        session_name: str,
+        cli_out: str,
+        *,
+        extra: Mapping[str, Any] | None = None,
+    ) -> str | None:
+        """Best-effort extract Colab VM endpoint from CLI output or local session store."""
+        if extra is not None:
+            raw_ep = extra.get("endpoint")
+            if isinstance(raw_ep, str) and raw_ep.strip():
+                return raw_ep.strip()
+        for line in reversed(cli_out.splitlines()):
+            stripped = line.strip()
+            if stripped.startswith("{"):
+                with contextlib.suppress(Exception):
+                    parsed = json.loads(stripped)
+                    if isinstance(parsed, dict):
+                        ep_val = parsed.get("endpoint")
+                        if isinstance(ep_val, str) and ep_val.strip():
+                            return ep_val.strip()
+        m_ep = _ENDPOINT_OUT_RE.search(cli_out)
+        if m_ep:
+            cand = m_ep.group(1).strip()
+            if cand and cand.lower() not in {"none", "null"}:
+                return cand
+
+        store_candidates: list[Path] = []
+        if self._config.config_path is not None:
+            store_candidates.append(self._config.config_path.expanduser().parent / "sessions.json")
+        if self._config.state_dir is not None:
+            store_candidates.append(self._config.state_dir.expanduser() / "sessions.json")
+        store_candidates.append(Path.home() / ".config" / "colab-cli" / "sessions.json")
+        for store_path in store_candidates:
+            with contextlib.suppress(Exception):
+                if os.path.islink(store_path) or not store_path.is_file():
+                    continue
+                data = json.loads(store_path.read_text(encoding="utf-8"))
+                if isinstance(data, dict):
+                    entry = data.get(session_name)
+                    if isinstance(entry, dict) and isinstance(entry.get("endpoint"), str):
+                        ep = entry["endpoint"].strip()
+                        if ep:
+                            return ep
+                    sessions = data.get("sessions")
+                    if isinstance(sessions, dict):
+                        s_entry = sessions.get(session_name)
+                        if isinstance(s_entry, dict) and isinstance(s_entry.get("endpoint"), str):
+                            ep = s_entry["endpoint"].strip()
+                            if ep:
+                                return ep
+                    elif isinstance(sessions, list):
+                        for item in sessions:
+                            if (
+                                isinstance(item, dict)
+                                and item.get("name") == session_name
+                                and isinstance(item.get("endpoint"), str)
+                                and item["endpoint"].strip()
+                            ):
+                                return item["endpoint"].strip()
+                elif isinstance(data, list):
+                    for item in data:
+                        if (
+                            isinstance(item, dict)
+                            and item.get("name") == session_name
+                            and isinstance(item.get("endpoint"), str)
+                            and item["endpoint"].strip()
+                        ):
+                            return item["endpoint"].strip()
+        return None
 
     def provision(
         self,
@@ -1587,16 +1707,19 @@ class ColabConnector:
                 )
 
         with self._lock:
+            self._terminated_leases.discard(lease_id)
             self._lease_sessions[lease_id] = session_name
             self._session_pending[lease_id] = session_name
             self._lease_specs[lease_id] = spec
             self._cleanly_refused_leases.discard(lease_id)
             if initial_balance is not None:
                 self._initial_balances[lease_id] = initial_balance
-            if pre_existing_sessions >= 1:
+            if pre_existing_sessions >= 1 or len(self._leases) >= 1:
                 self._lease_saw_concurrent.add(lease_id)
+                self._lease_saw_concurrent.update(self._leases.keys())
 
         cleanly_refused = False
+        stopped_in_lock = False
         try:
             new_argv = self._build_colab_argv(["new", "-s", session_name, *hw_flags])
             provision_timeout = max(
@@ -1619,6 +1742,8 @@ class ColabConnector:
                     try:
                         rc, out, err = self._run_cli(new_argv, timeout_s=provision_timeout)
                     except ConnectorCancelledError:
+                        self._best_effort_stop_session(session_name, stop_budget=True)
+                        stopped_in_lock = True
                         raise
                     except (TimeoutError, ConnectorError) as exc:
                         is_transient_exc = isinstance(exc, TimeoutError) or _matches_any(
@@ -1629,10 +1754,61 @@ class ColabConnector:
                             retry_after_sleep = True
                             retry_cause = exc
                         else:
+                            self._best_effort_stop_session(session_name, stop_budget=True)
+                            stopped_in_lock = True
                             raise
                     else:
                         if rc == 0:
-                            break
+                            self._invalidate_probe_cache()
+                            start_rec: dict[str, Any] | None = None
+                            if self._budget_script is not None:
+                                log_start_args = [
+                                    "log-start",
+                                    "--session",
+                                    session_name,
+                                    *hw_flags,
+                                    "--json",
+                                ]
+                                with contextlib.suppress(Exception):
+                                    start_rec = self._run_budget_json(log_start_args)
+                                    if _safe_float(start_rec.get("balance_cu")) is not None:
+                                        initial_balance = float(start_rec["balance_cu"])
+                                        with self._lock:
+                                            self._initial_balances[lease_id] = initial_balance
+
+                            endpoint = self._discover_session_endpoint(
+                                session_name, out, extra=start_rec
+                            )
+                            handle_meta: dict[str, Any] = {
+                                "session_name": session_name,
+                                "profile": profile_key,
+                                "hard_ttl_s": hard_ttl_s,
+                                "idle_reap_s": idle_reap_s,
+                                "initial_balance_cu": initial_balance,
+                            }
+                            if endpoint is not None:
+                                handle_meta["endpoint"] = endpoint
+
+                            with self._lock:
+                                self._session_pending.pop(lease_id, None)
+                                self._session_active[lease_id] = session_name
+                                now_mono = time.monotonic()
+                                self._lease_started_mono[lease_id] = now_mono
+                                self._session_last_exec_mono[session_name] = now_mono
+                                handle = WorkerHandle(
+                                    lease_id=lease_id,
+                                    backend="colab",
+                                    worker_ref=session_name,
+                                    gpu_shape=spec.gpu,
+                                    work_dir="/content/weave",
+                                    burn_rate_per_hr=burn_rate,
+                                    metadata=handle_meta,
+                                )
+                                self._leases[lease_id] = handle
+                                self._lease_jobs.setdefault(lease_id, [])
+                                if len(self._leases) > 1 or pre_existing_sessions >= 1:
+                                    self._lease_saw_concurrent.update(self._leases.keys())
+                            return handle
                         detail = (err or out).strip()
                         is_transient = _matches_any(detail, _TRANSIENT_PROVISION_PATTERNS)
                         if attempt + 1 < max_attempts and is_transient:
@@ -1641,6 +1817,9 @@ class ColabConnector:
                         else:
                             if rc > 0 and _matches_any(detail, _DEFINITE_NO_VM_PATTERNS):
                                 cleanly_refused = True
+                            else:
+                                self._best_effort_stop_session(session_name, stop_budget=True)
+                                stopped_in_lock = True
                             err_exc = self._classify_provision_error(
                                 f"colab new -s {session_name} failed (rc={rc}): {detail}",
                                 detail,
@@ -1679,51 +1858,24 @@ class ColabConnector:
                         self._cleanly_refused_leases.add(lease_id)
             else:
                 # Best-effort teardown even if killed mid-provision before _session_active is set.
-                self._best_effort_stop_session(session_name, stop_budget=True)
+                if not stopped_in_lock:
+                    self._best_effort_stop_session(session_name, stop_budget=True)
                 with self._lock:
                     self._session_pending.pop(lease_id, None)
             raise
 
-        self._invalidate_probe_cache()
-        if self._budget_script is not None:
-            log_start_args = ["log-start", "--session", session_name, *hw_flags, "--json"]
-            with contextlib.suppress(Exception):
-                start_rec = self._run_budget_json(log_start_args)
-                if _safe_float(start_rec.get("balance_cu")) is not None:
-                    initial_balance = float(start_rec["balance_cu"])
-                    with self._lock:
-                        self._initial_balances[lease_id] = initial_balance
-
-        with self._lock:
-            self._session_pending.pop(lease_id, None)
-            self._session_active[lease_id] = session_name
-            now_mono = time.monotonic()
-            self._lease_started_mono[lease_id] = now_mono
-            self._session_last_exec_mono[session_name] = now_mono
-            handle = WorkerHandle(
-                lease_id=lease_id,
-                backend="colab",
-                worker_ref=session_name,
-                gpu_shape=spec.gpu,
-                work_dir="/content/weave",
-                burn_rate_per_hr=burn_rate,
-                metadata={
-                    "session_name": session_name,
-                    "profile": profile_key,
-                    "hard_ttl_s": hard_ttl_s,
-                    "idle_reap_s": idle_reap_s,
-                    "initial_balance_cu": initial_balance,
-                },
-            )
-            self._leases[lease_id] = handle
-            self._lease_jobs.setdefault(lease_id, [])
-        return handle
+        raise CapacityUnavailableError(
+            f"colab new -s {session_name} exhausted acquisition attempts"
+        )
 
     def _resolve_session_name(self, handle: WorkerHandle) -> str:
         with self._lock:
             for mapping in (self._lease_sessions, self._session_pending, self._session_active):
                 if handle.lease_id in mapping:
                     return mapping[handle.lease_id]
+        meta_sess = handle.metadata.get("session_name")
+        if isinstance(meta_sess, str) and meta_sess.strip():
+            return meta_sess.strip()
         if handle.worker_ref and not handle.worker_ref.startswith("colab:"):
             return handle.worker_ref
         return sanitize_session_name(handle.lease_id)
@@ -1736,6 +1888,9 @@ class ColabConnector:
                 return self._session_active[handle.lease_id]
             if handle.lease_id in self._session_pending:
                 return self._session_pending[handle.lease_id]
+        meta_sess = handle.metadata.get("session_name")
+        if isinstance(meta_sess, str) and meta_sess.strip():
+            return meta_sess.strip()
         if handle.worker_ref and not handle.worker_ref.startswith("colab:"):
             return handle.worker_ref
         raise ConnectorError(f"Unknown or terminated Colab lease: {handle.lease_id}")
@@ -1822,6 +1977,7 @@ class ColabConnector:
         max_burn_rate_per_hr: float | None = None,
         reserve_budget: float | None = None,
         protected_endpoints: Sequence[str] | None = None,
+        protected_endpoints_fn: Callable[[], Sequence[str]] | None = None,
     ) -> WorkerHandle | None:
         """Probe and provision across `target_gpus` in one Apptainer launch.
 
@@ -1878,7 +2034,11 @@ class ColabConnector:
             run_tag = uuid.uuid4().hex[:12]
             spec_path = probe_dir / f"spec_{run_tag}.json"
             snapshot_path = probe_dir / f"snap_{run_tag}.json"
-            all_protected = sorted(self._known_active_endpoints() | set(extra_protected))
+            live_protected = set(extra_protected)
+            if protected_endpoints_fn is not None:
+                with contextlib.suppress(Exception):
+                    live_protected |= {str(ep) for ep in protected_endpoints_fn() if ep}
+            all_protected = sorted(self._known_active_endpoints() | live_protected)
             spec_payload = {
                 "auth_mode": self._config.auth_mode,
                 "config_path": (
@@ -1892,6 +2052,7 @@ class ColabConnector:
             self._write_private_text(spec_path, json.dumps(spec_payload))
 
             with self._lock:
+                self._terminated_leases.discard(lease_id)
                 self._lease_sessions[lease_id] = session_name
                 self._session_pending[lease_id] = session_name
                 self._cleanly_refused_leases.discard(lease_id)
@@ -1973,10 +2134,16 @@ class ColabConnector:
                             snap = json.loads(snapshot_path.read_text(encoding="utf-8"))
                             before_eps = snap.get("before_endpoints")
                             if isinstance(before_eps, list):
-                                if extra_protected:
+                                fresh_protected = set(extra_protected)
+                                if protected_endpoints_fn is not None:
+                                    with contextlib.suppress(Exception):
+                                        fresh_protected |= {
+                                            str(ep) for ep in protected_endpoints_fn() if ep
+                                        }
+                                if fresh_protected:
                                     self._reconcile_leaked_endpoints(
                                         before_eps,
-                                        protected_endpoints=extra_protected,
+                                        protected_endpoints=sorted(fresh_protected),
                                     )
                                 else:
                                     self._reconcile_leaked_endpoints(before_eps)
@@ -2013,8 +2180,6 @@ class ColabConnector:
                 self._lease_specs[lease_id] = won_spec
                 if initial_balance is not None:
                     self._initial_balances[lease_id] = initial_balance
-                if pre_existing_sessions >= 1:
-                    self._lease_saw_concurrent.add(lease_id)
                 now_mono = time.monotonic()
                 self._lease_started_mono[lease_id] = now_mono
                 self._session_last_exec_mono[session_name] = now_mono
@@ -2036,6 +2201,8 @@ class ColabConnector:
                 )
                 self._leases[lease_id] = handle
                 self._lease_jobs.setdefault(lease_id, [])
+                if len(self._leases) > 1 or pre_existing_sessions >= 1:
+                    self._lease_saw_concurrent.update(self._leases.keys())
             return handle
 
     def _can_batch_transfer_in_sif(self) -> bool:
@@ -2072,7 +2239,7 @@ class ColabConnector:
             )
             if rc != 0:
                 detail = (err or out).strip()
-                if _matches_any(detail, _PREEMPT_PATTERNS):
+                if _is_preemption_detail(detail):
                     raise WorkerPreemptedError(
                         f"Colab session {session_name!r} lost during upload {label}: {detail}"
                     )
@@ -2095,7 +2262,7 @@ class ColabConnector:
             )
             if rc != 0:
                 detail = (err or out).strip()
-                if _matches_any(detail, _PREEMPT_PATTERNS):
+                if _is_preemption_detail(detail):
                     raise WorkerPreemptedError(
                         f"Colab session {session_name!r} lost during download {label}: {detail}"
                     )
@@ -2147,7 +2314,7 @@ class ColabConnector:
                 return
             if rc != 0:
                 detail = (err or out).strip()
-                if _matches_any(detail, _PREEMPT_PATTERNS):
+                if _is_preemption_detail(detail):
                     raise WorkerPreemptedError(
                         f"Colab session {session_name!r} lost during batch {mode}: {detail}"
                     )
@@ -2282,9 +2449,12 @@ class ColabConnector:
                     )
                 )
                 if up_rc != 0:
-                    raise ConnectorError(
-                        f"colab upload failed (rc={up_rc}): {(up_err or up_out).strip()}"
-                    )
+                    detail = (up_err or up_out).strip()
+                    if _is_preemption_detail(detail):
+                        raise WorkerPreemptedError(
+                            f"Colab session {session_name!r} lost during upload: {detail}"
+                        )
+                    raise ConnectorError(f"colab upload failed (rc={up_rc}): {detail}")
                 if cache_dir is not None:
                     self._exec_marked_json(
                         session_name,
@@ -2366,15 +2536,16 @@ class ColabConnector:
     def submit(self, handle: WorkerHandle, job: JobSpec) -> JobRef:
         """Launch a detached remote supervisor job resilient to `colab exec` WebSocket drops."""
         session_name = self._require_session(handle)
-        work_dir = resolve_job_cwd(handle.work_dir, job.cwd)
-        state_dir = posixpath.join(work_dir, ".weave_jobs", job.job_id)
+        job_cwd = resolve_job_cwd(handle.work_dir, job.cwd)
+        worker_root = validate_remote_path(handle.work_dir)
+        state_dir = posixpath.join(worker_root, ".weave_jobs", job.job_id)
         state_path = posixpath.join(state_dir, "state.json")
         log_path = posixpath.join(state_dir, "job.log")
 
         sup_script = render_remote_supervisor_script(
             job_id=job.job_id,
             cmd=list(job.cmd),
-            work_dir=work_dir,
+            work_dir=job_cwd,
             heartbeat_s=job.heartbeat_s,
             idle_self_destruct_s=job.idle_self_destruct_s,
             hard_ttl_s=job.hard_ttl_s,
@@ -2393,7 +2564,7 @@ class ColabConnector:
                     )
                     if not probe.get("exists"):
                         self._exec_marked_json(session_name, launch_code, retry_ws_drop=True)
-                elif _matches_any(detail, _PREEMPT_PATTERNS):
+                elif _is_preemption_detail(detail):
                     raise WorkerPreemptedError(f"Colab VM preempted on submit: {detail}")
                 else:
                     raise ConnectorError(f"Colab job launch failed (rc={rc}): {detail}")
@@ -2405,7 +2576,7 @@ class ColabConnector:
             lease_id=handle.lease_id,
             backend="colab",
             worker_ref=session_name,
-            work_dir=work_dir,
+            work_dir=job_cwd,
             log_path=log_path,
             state_path=state_path,
             metadata={"checkpoint_dir": job.checkpoint_dir} if job.checkpoint_dir else {},
@@ -2644,7 +2815,12 @@ class ColabConnector:
                     )
                 )
                 if rc != 0:
-                    raise ConnectorError(f"colab download failed (rc={rc}): {(err or out).strip()}")
+                    detail = (err or out).strip()
+                    if _is_preemption_detail(detail):
+                        raise WorkerPreemptedError(
+                            f"Colab session {session_name!r} lost during download: {detail}"
+                        )
+                    raise ConnectorError(f"colab download failed (rc={rc}): {detail}")
                 total_bytes, actual_sha, _ = _sha256_regular_file(tmp_dl)
                 if actual_sha != expected_sha:
                     raise SyncIntegrityError(
@@ -2679,9 +2855,12 @@ class ColabConnector:
                 )
             )
             if rc != 0:
-                raise ConnectorError(
-                    f"colab manifest download failed (rc={rc}): {(err or out).strip()}"
-                )
+                detail = (err or out).strip()
+                if _is_preemption_detail(detail):
+                    raise WorkerPreemptedError(
+                        f"Colab session {session_name!r} lost during manifest download: {detail}"
+                    )
+                raise ConnectorError(f"colab manifest download failed (rc={rc}): {detail}")
 
             try:
                 manifest_data = json.loads(local_manifest.read_text(encoding="utf-8"))
@@ -2784,8 +2963,26 @@ class ColabConnector:
                         allow_during_stop=True,
                     )
 
+    def _rehydrate_live_handle(self, handle: WorkerHandle, session_name: str) -> None:
+        """Re-register a live handle recovered from `global_leases.db` across restarts."""
+        now_mono = time.monotonic()
+        with self._lock:
+            if handle.lease_id in self._terminated_leases:
+                return
+            self._lease_sessions.setdefault(handle.lease_id, session_name)
+            self._session_active.setdefault(handle.lease_id, session_name)
+            self._leases.setdefault(handle.lease_id, handle)
+            self._lease_jobs.setdefault(handle.lease_id, [])
+            self._lease_started_mono.setdefault(handle.lease_id, now_mono)
+            self._session_last_exec_mono.setdefault(session_name, now_mono)
+            init_bal = _safe_float(handle.metadata.get("initial_balance_cu"))
+            if init_bal is not None:
+                self._initial_balances.setdefault(handle.lease_id, init_bal)
+            if len(self._leases) > 1:
+                self._lease_saw_concurrent.update(self._leases.keys())
+
     def heartbeat(self, handle: WorkerHandle) -> HeartbeatStatus:
-        """Verify live Colab session availability and GPU shape."""
+        """Verify live Colab session availability and GPU shape, rehydrating across restarts."""
         session_name = self._resolve_session_name(handle)
         rc, out, err = self._run_cli(
             self._build_colab_argv(["status", "-s", session_name]),
@@ -2805,6 +3002,7 @@ class ColabConnector:
                         timeout_s=30.0,
                     )
                     if rc2 == 0:
+                        self._rehydrate_live_handle(handle, session_name)
                         return HeartbeatStatus(
                             lease_id=handle.lease_id,
                             alive=True,
@@ -2827,6 +3025,7 @@ class ColabConnector:
                 burn_rate_per_hr=handle.burn_rate_per_hr,
                 message=detail or "Colab session inactive",
             )
+        self._rehydrate_live_handle(handle, session_name)
         return HeartbeatStatus(
             lease_id=handle.lease_id,
             alive=True,
@@ -2847,6 +3046,7 @@ class ColabConnector:
             was_clean_refusal = (
                 not was_active and handle.lease_id in self._cleanly_refused_leases
             )
+            self._terminated_leases.add(handle.lease_id)
             self._cleanly_refused_leases.discard(handle.lease_id)
             self._session_pending.pop(handle.lease_id, None)
             self._session_active.pop(handle.lease_id, None)
@@ -2912,10 +3112,15 @@ class ColabConnector:
             m_rate = _USAGE_RATE_RE.search(out)
             balance_val = float(m_bal.group(1).replace(",", "")) if m_bal else None
             default_rate = _DEFAULT_PROFILE_RATES.get(profile_key, 1.13)
-            live_rate = float(m_rate.group(1).replace(",", "")) if m_rate else default_rate
+            parsed_live_rate = float(m_rate.group(1).replace(",", "")) if m_rate else None
             return {
                 "balance_cu": balance_val,
-                "rate_cu_hr": live_rate if live_rate > 0 else default_rate,
+                "rate_cu_hr": (
+                    parsed_live_rate
+                    if (parsed_live_rate is not None and parsed_live_rate > 0.0)
+                    else default_rate
+                ),
+                "live_rate_cu_hr": parsed_live_rate,
             }
         if session_name:
             return self._run_budget_json(
@@ -2982,10 +3187,33 @@ class ColabConnector:
         except (TypeError, ValueError):
             active_assignments = None
 
+        live_rate = _safe_float(
+            payload.get("live_rate_cu_hr")
+            if payload.get("live_rate_cu_hr") is not None
+            else (
+                payload.get("rate_cu_hr")
+                if payload.get("rate_cu_hr") is not None
+                else (live.get("rate_cu_hr") if isinstance(live, dict) else None)
+            )
+        )
+
         with self._lock:
-            if active_assignments is not None and active_assignments > 1:
+            has_multi_local = len(self._leases) > 1
+            external_rate_concurrent = (
+                live_rate is not None
+                and handle.burn_rate_per_hr > 0.0
+                and live_rate > float(handle.burn_rate_per_hr) * 1.1
+            )
+            if (
+                has_multi_local
+                or (active_assignments is not None and active_assignments > 1)
+                or external_rate_concurrent
+            ):
                 self._lease_saw_concurrent.add(handle.lease_id)
+                self._lease_saw_concurrent.update(self._leases.keys())
             saw_concurrent = handle.lease_id in self._lease_saw_concurrent
+            live_handles_snapshot = dict(self._leases)
+            started_mono_snapshot = dict(self._lease_started_mono)
 
         explicit_session_spent = _safe_float(payload.get("spent_ccu"))
         realized_delta = _safe_float(payload.get("realized_delta_cu"))
@@ -2994,15 +3222,24 @@ class ColabConnector:
         elif saw_concurrent:
             # Multiple Colab sessions overlapped during this lease's lifetime: both
             # `initial - balance` and account-wide `realized_delta_cu` permanently include
-            # sibling-session burn even after `active_assignments` drops back to 1, so keep
-            # attributing this lease's spend via clamped `elapsed_hr * burn_rate`.
-            elapsed_s = max(0.0, time.monotonic() - started_mono)
-            raw_ttl = _safe_float(handle.metadata.get("hard_ttl_s"))
-            if raw_ttl is not None and raw_ttl > 0.0:
-                elapsed_s = min(elapsed_s, raw_ttl)
-            elapsed_hr = elapsed_s / 3600.0
-            burn_rate = float(handle.burn_rate_per_hr) if handle.burn_rate_per_hr > 0 else 0.0
-            spent_ccu = prior_lab_spend + (elapsed_hr * burn_rate)
+            # sibling/external burn even after `active_assignments` drops back to 1. Sum
+            # clamped live elapsed burn across ALL live leases owned by this lab connector
+            # so external sessions never cause false trips while concurrent lab branches
+            # cannot overshoot lab-wide `max_ccu`.
+            now_mono = time.monotonic()
+            live_handles_snapshot.setdefault(handle.lease_id, handle)
+            total_live_burn = 0.0
+            for lid, lh in live_handles_snapshot.items():
+                l_start = started_mono_snapshot.get(
+                    lid, started_mono if lid == handle.lease_id else now_mono
+                )
+                l_elapsed_s = max(0.0, now_mono - l_start)
+                raw_ttl = _safe_float(lh.metadata.get("hard_ttl_s"))
+                if raw_ttl is not None and raw_ttl > 0.0:
+                    l_elapsed_s = min(l_elapsed_s, raw_ttl)
+                l_burn = float(lh.burn_rate_per_hr) if lh.burn_rate_per_hr > 0.0 else 0.0
+                total_live_burn += (l_elapsed_s / 3600.0) * l_burn
+            spent_ccu = prior_lab_spend + total_live_burn
         elif realized_delta is not None:
             spent_ccu = prior_lab_spend + max(0.0, realized_delta)
         else:
@@ -3425,18 +3662,31 @@ class ColabConnector:
 
         raise WorkerPreemptedError("Colab job exceeded maximum preemption retries")
 
-    def clean_remote_pgids(self, handle: WorkerHandle) -> int:
+    def clean_remote_pgids(
+        self, handle: WorkerHandle, *, allow_during_stop: bool = False
+    ) -> int:
         """Terminate any lingering remote training subprocess PGIDs before blinded eval."""
-        session_name = self._require_session(handle)
+        session_name = (
+            self._resolve_session_name(handle)
+            if allow_during_stop
+            else self._require_session(handle)
+        )
         with self._lock:
             job_ids = list(self._lease_jobs.get(handle.lease_id, ()))
             pgids = [self._job_pgids[jid] for jid in job_ids if jid in self._job_pgids]
         payload = self._exec_marked_json(
             session_name,
             render_remote_clean_pgids_code(handle.work_dir, pgids),
+            allow_during_stop=allow_during_stop,
         )
         killed = payload.get("killed_pgids", [])
-        return len(killed) if isinstance(killed, list) else 0
+        killed_sups = payload.get("killed_supervisor_pids", [])
+        unique_killed: set[int] = set()
+        if isinstance(killed, list):
+            unique_killed.update(int(x) for x in killed if isinstance(x, int))
+        if isinstance(killed_sups, list):
+            unique_killed.update(int(x) for x in killed_sups if isinstance(x, int))
+        return len(unique_killed)
 
     def prepare_isolated_eval_dir(self, handle: WorkerHandle, eval_id: int | str) -> str:
         """Create an isolated `0o700` remote evaluation directory outside agent work_dir."""

@@ -24,7 +24,7 @@ from weave.connectors.base import (
     is_fail_fast_connector_error,
     is_transient_capacity_error,
 )
-from weave.lab.db import BudgetExceededError, GlobalLeaseDB, InvalidLeaseTransitionError
+from weave.lab.db import BudgetExceededError, GlobalLeaseDB
 from weave.types import LeaseRecord, LeaseState, ResourceSpec, normalize_gpu_shape
 
 _LIVE_STATES: tuple[LeaseState, ...] = (
@@ -94,6 +94,50 @@ def _compute_settled_lease_cost(
     return max(lease.estimated_cost, candidate_cost, wall_cost)
 
 
+def _extract_active_handle_metadata(handle: WorkerHandle) -> dict[str, Any]:
+    """Extract persistent handle identity fields (`work_dir`, `session_name`, `endpoint`)."""
+    meta: dict[str, Any] = {}
+    if isinstance(handle.work_dir, str) and handle.work_dir.strip():
+        meta["work_dir"] = handle.work_dir.strip()
+    raw_session = handle.metadata.get("session_name")
+    if isinstance(raw_session, str) and raw_session.strip():
+        meta["session_name"] = raw_session.strip()
+    raw_ep = handle.metadata.get("endpoint")
+    if isinstance(raw_ep, str) and raw_ep.strip():
+        meta["endpoint"] = raw_ep.strip()
+    return meta
+
+
+def _build_handle_from_lease(lease: LeaseRecord) -> WorkerHandle:
+    """Reconstruct a `WorkerHandle` from a persisted `LeaseRecord` (restoring `work_dir`)."""
+    raw_work_dir = lease.metadata.get("work_dir")
+    if isinstance(raw_work_dir, str) and raw_work_dir.strip():
+        work_dir = raw_work_dir.strip()
+    elif lease.backend == "colab":
+        work_dir = "/content/weave"
+    else:
+        work_dir = "/workspace"
+    meta = dict(lease.metadata)
+    if (
+        lease.backend == "colab"
+        and "session_name" not in meta
+        and lease.worker_ref
+        and not lease.worker_ref.startswith("colab:")
+    ):
+        meta["session_name"] = lease.worker_ref
+    return WorkerHandle(
+        lease_id=lease.lease_id,
+        backend=lease.backend,
+        worker_ref=lease.worker_ref or f"{lease.backend}:{lease.lease_id}",
+        gpu_shape=lease.gpu_shape,
+        work_dir=work_dir,
+        dataset_sha256=lease.dataset_sha256,
+        burn_rate_per_hr=lease.burn_rate_per_hr,
+        created_at=lease.created_at,
+        metadata=meta,
+    )
+
+
 class LeaseManager:
     """Coordinates warm compute leases, GPU escalation, idle auto-reap, and budget ceilings."""
 
@@ -154,6 +198,13 @@ class LeaseManager:
         self._thread_lock = threading.Lock()
         self._reaper_thread: threading.Thread | None = None
         self._finalizer = weakref.finalize(self, _stop_event_finalizer, self._stop_event)
+
+        provision_lock_path = self._global_db.db_path.parent / "colab_provision.lock"
+        for conn in self._connectors.values():
+            cfg_lock_fn = getattr(conn, "configure_provision_lock", None)
+            if callable(cfg_lock_fn):
+                with contextlib.suppress(Exception):
+                    cfg_lock_fn(provision_lock_path)
 
         if auto_start_reaper:
             self.start_reaper()
@@ -279,16 +330,186 @@ class LeaseManager:
             cached = self._handles.get(lease.lease_id)
         if cached is not None:
             return cached
-        return WorkerHandle(
-            lease_id=lease.lease_id,
-            backend=lease.backend,
-            worker_ref=lease.worker_ref or f"{lease.backend}:{lease.lease_id}",
-            gpu_shape=lease.gpu_shape,
-            dataset_sha256=lease.dataset_sha256,
-            burn_rate_per_hr=lease.burn_rate_per_hr,
-            created_at=lease.created_at,
-            metadata=dict(lease.metadata),
+        return _build_handle_from_lease(lease)
+
+    def _collect_protected_endpoints(
+        self,
+        backend: str,
+        *,
+        exclude_lease_id: str | None = None,
+    ) -> list[str]:
+        live_backend_leases = self._global_db.list_leases(
+            lab_id=None,
+            states=_LIVE_STATES,
+            backend=backend,
         )
+        return sorted(
+            {
+                str(rec.metadata["endpoint"]).strip()
+                for rec in live_backend_leases
+                if rec.lease_id != exclude_lease_id
+                and isinstance(rec.metadata.get("endpoint"), str)
+                and str(rec.metadata["endpoint"]).strip()
+            }
+        )
+
+    def _effective_lab_cap_for_lease(
+        self,
+        lease: LeaseRecord,
+        *,
+        conn: sqlite3.Connection | None = None,
+    ) -> float:
+        with self._lock:
+            spendable = self.max_budget
+        if conn is not None:
+            sql, params = self._global_db._committed_budget_sql(lab_id=self.lab_id)
+            row = conn.execute(sql, params).fetchone()
+            committed_total = float(row[0]) if row is not None else 0.0
+        else:
+            committed_total = self._global_db.cross_lab_committed_budget(lab_id=self.lab_id)
+        other_committed = max(
+            0.0,
+            committed_total - max(float(lease.max_budget), float(lease.estimated_cost)),
+        )
+        cap = max(0.0, spendable - other_committed)
+        raw_acct_cap = lease.metadata.get("account_budget_cap")
+        if (
+            isinstance(raw_acct_cap, (int, float))
+            and not isinstance(raw_acct_cap, bool)
+            and math.isfinite(float(raw_acct_cap))
+            and float(raw_acct_cap) >= 0.0
+        ):
+            cap = min(cap, float(raw_acct_cap))
+        return cap
+
+    def _adjust_live_lease_budget_atomic(
+        self,
+        lease_id: str,
+        *,
+        target_max_budget: float,
+        lab_budget_cap: float | None = None,
+        metadata_updates: Mapping[str, Any] | None = None,
+        remove_metadata_keys: Sequence[str] = (),
+    ) -> LeaseRecord | None:
+        """Atomically tighten or expand `max_budget` (within `lab_budget_cap`) on a live lease."""
+        if (
+            isinstance(target_max_budget, bool)
+            or not isinstance(target_max_budget, (int, float))
+            or not math.isfinite(float(target_max_budget))
+            or float(target_max_budget) < 0.0
+        ):
+            raise ValueError(
+                f"target_max_budget must be finite and >= 0, got {target_max_budget!r}"
+            )
+        desired = float(target_max_budget)
+        with self._global_db._write_tx() as conn:
+            row = conn.execute(
+                "SELECT record_json FROM leases WHERE lease_id = ?",
+                (lease_id,),
+            ).fetchone()
+            if row is None:
+                return None
+            current = LeaseRecord.model_validate_json(str(row["record_json"]))
+            if current.state not in _LIVE_STATES:
+                return None
+            if desired > float(current.max_budget) + 1e-12:
+                if lab_budget_cap is not None:
+                    sql, params = self._global_db._committed_budget_sql(lab_id=self.lab_id)
+                    crow = conn.execute(sql, params).fetchone()
+                    lab_committed = float(crow[0]) if crow is not None else 0.0
+                    other_committed = max(
+                        0.0,
+                        lab_committed
+                        - max(float(current.max_budget), float(current.estimated_cost)),
+                    )
+                    max_expandable = max(
+                        float(current.max_budget),
+                        float(current.estimated_cost),
+                        max(0.0, float(lab_budget_cap) - other_committed),
+                    )
+                    new_budget = min(desired, max_expandable)
+                else:
+                    new_budget = desired
+            else:
+                new_budget = max(float(current.estimated_cost), desired)
+
+            new_meta = dict(current.metadata)
+            meta_changed = False
+            for rk in remove_metadata_keys:
+                if rk in new_meta:
+                    new_meta.pop(rk, None)
+                    meta_changed = True
+            if metadata_updates:
+                for mk, mv in metadata_updates.items():
+                    if new_meta.get(mk) != mv:
+                        new_meta[mk] = mv
+                        meta_changed = True
+            budget_changed = abs(new_budget - float(current.max_budget)) > 1e-12
+            if not budget_changed and not meta_changed:
+                return current
+            updated = current.model_copy(
+                update={"max_budget": new_budget, "metadata": new_meta}
+            )
+            self._global_db._persist_updated_lease(conn, updated)
+            return updated
+
+    def _evaluate_reap_decision(
+        self,
+        lease: LeaseRecord,
+        *,
+        ref_now: datetime,
+        explicit_now: bool,
+        conn: sqlite3.Connection | None = None,
+    ) -> tuple[bool, dict[str, Any] | None, float | None, bool]:
+        """Evaluate `(should_reap, meta_update, cost_override, skip_if_running_jobs)`."""
+        if lease.state not in _LIVE_STATES or lease.state == LeaseState.PROVISIONING:
+            return False, None, None, True
+        check_now = ref_now if explicit_now else _utc_now()
+        age_s = (check_now - _normalize_utc(lease.created_at)).total_seconds()
+        idle_s = (check_now - _normalize_utc(lease.last_activity_at)).total_seconds()
+        has_jobs = self._has_running_jobs(lease.lease_id)
+
+        if age_s >= lease.hard_ttl_s:
+            return True, None, None, False
+
+        if lease.max_budget > 0.0 and (lease.branch_id is not None or not has_jobs):
+            settled = _compute_settled_lease_cost(lease, now=check_now)
+            reason = (
+                "branch_budget_exceeded"
+                if lease.branch_id is not None
+                else "lease_budget_exceeded"
+            )
+            if lease.metadata.get("soft_budget_reservation") is True:
+                effective_cap = self._effective_lab_cap_for_lease(lease, conn=conn)
+                if settled >= effective_cap - 1e-12:
+                    return True, {"reaped_reason": reason}, settled, False
+            elif (
+                lease.state == LeaseState.IDLE
+                and not has_jobs
+                and lease.metadata.get("budget_carved_while_idle") is True
+            ):
+                effective_cap = self._effective_lab_cap_for_lease(lease, conn=conn)
+                raw_pre = lease.metadata.get("pre_carve_max_budget")
+                if (
+                    isinstance(raw_pre, (int, float))
+                    and not isinstance(raw_pre, bool)
+                    and math.isfinite(float(raw_pre))
+                    and float(raw_pre) > 0.0
+                ):
+                    effective_cap = min(effective_cap, float(raw_pre))
+                if settled >= effective_cap - 1e-12:
+                    return True, {"reaped_reason": reason}, settled, False
+            elif settled >= lease.max_budget - 1e-12:
+                return True, {"reaped_reason": reason}, settled, False
+
+        if (
+            lease.state in {LeaseState.IDLE, LeaseState.ACTIVE}
+            and not has_jobs
+            and idle_s >= lease.idle_reap_s
+        ):
+            return True, None, None, True
+
+        return False, None, None, True
 
     def _has_running_jobs(self, lease_id: str) -> bool:
         with self._lock:
@@ -303,35 +524,87 @@ class LeaseManager:
         estimated_cost: float | None = None,
         metadata_update: dict[str, Any] | None = None,
         skip_if_running_jobs: bool = False,
+        allow_db_only: bool = False,
+        coordinate_prov_lock: bool = False,
+        reap_predicate: (
+            Callable[
+                [LeaseRecord, sqlite3.Connection],
+                tuple[bool, dict[str, Any] | None, float | None, bool],
+            ]
+            | None
+        ) = None,
     ) -> bool:
         """Terminate `lease` outside `self._lock` while serializing per-lease teardown."""
+        if connector is None and not allow_db_only:
+            return False
+
+        prov_lock = (
+            self._provision_lock_for(lease.backend, lease.branch_id)
+            if coordinate_prov_lock
+            else None
+        )
         lease_lock = self._teardown_lock_for(lease.lease_id)
-        with lease_lock:
-            with self._lock:
-                if skip_if_running_jobs and self._active_jobs.get(lease.lease_id):
+
+        if prov_lock is not None:
+            prov_lock.acquire()
+        try:
+            lease_lock.acquire()
+        except BaseException:
+            if prov_lock is not None:
+                prov_lock.release()
+            raise
+
+        prov_released = False
+        try:
+            eff_meta = dict(metadata_update) if metadata_update else None
+            eff_cost = estimated_cost
+            current: LeaseRecord | None = None
+            cached_handle: WorkerHandle | None = None
+
+            with self._global_db._write_tx() as conn:
+                row = conn.execute(
+                    "SELECT record_json FROM leases WHERE lease_id = ?",
+                    (lease.lease_id,),
+                ).fetchone()
+                if row is None:
+                    current = None
+                else:
+                    current = LeaseRecord.model_validate_json(str(row["record_json"]))
+                if current is None or current.state not in _LIVE_STATES:
+                    with self._lock:
+                        if self._lease_teardown_locks.get(lease.lease_id) is lease_lock:
+                            self._lease_teardown_locks.pop(lease.lease_id, None)
                     return False
-                cached_handle = self._handles.pop(lease.lease_id, None)
-                self._active_jobs.pop(lease.lease_id, None)
 
-            handle = cached_handle or WorkerHandle(
-                lease_id=lease.lease_id,
-                backend=lease.backend,
-                worker_ref=lease.worker_ref or f"{lease.backend}:{lease.lease_id}",
-                gpu_shape=lease.gpu_shape,
-                dataset_sha256=lease.dataset_sha256,
-                burn_rate_per_hr=lease.burn_rate_per_hr,
-                created_at=lease.created_at,
-                metadata=dict(lease.metadata),
-            )
-            current = self._global_db.get_lease(lease.lease_id)
-            if current is None or current.state not in _LIVE_STATES:
+                if skip_if_running_jobs and self._has_running_jobs(lease.lease_id):
+                    return False
+
+                if reap_predicate is not None:
+                    should_reap, pred_meta, pred_cost, pred_skip = reap_predicate(
+                        current, conn
+                    )
+                    if not should_reap or (
+                        pred_skip and self._has_running_jobs(lease.lease_id)
+                    ):
+                        return False
+                    eff_meta = pred_meta
+                    eff_cost = pred_cost
+
                 with self._lock:
-                    if self._lease_teardown_locks.get(lease.lease_id) is lease_lock:
-                        self._lease_teardown_locks.pop(lease.lease_id, None)
-                return False
+                    cached_handle = self._handles.pop(lease.lease_id, None)
+                    self._active_jobs.pop(lease.lease_id, None)
 
-            if current.state != LeaseState.TERMINATING:
-                self._global_db.transition_lease(lease.lease_id, LeaseState.TERMINATING)
+                if current.state != LeaseState.TERMINATING:
+                    terminating_rec = current.model_copy(
+                        update={"state": LeaseState.TERMINATING}
+                    )
+                    self._global_db._persist_updated_lease(conn, terminating_rec)
+
+            if prov_lock is not None:
+                prov_lock.release()
+                prov_released = True
+
+            handle = cached_handle or _build_handle_from_lease(current)
 
             term_err: Exception | None = None
             if connector is not None:
@@ -346,10 +619,10 @@ class LeaseManager:
 
             latest = self._global_db.get_lease(lease.lease_id) or current
             if current.state == LeaseState.PROVISIONING:
-                accrued = _compute_settled_lease_cost(current, estimated_cost=estimated_cost)
+                accrued = _compute_settled_lease_cost(current, estimated_cost=eff_cost)
             else:
-                accrued = _compute_settled_lease_cost(latest, estimated_cost=estimated_cost)
-            merged_meta = dict(metadata_update) if metadata_update else {}
+                accrued = _compute_settled_lease_cost(latest, estimated_cost=eff_cost)
+            merged_meta = dict(eff_meta) if eff_meta else {}
             if term_err is not None:
                 merged_meta["terminate_error"] = str(term_err)
             self._global_db.transition_lease(
@@ -362,6 +635,10 @@ class LeaseManager:
                 if self._lease_teardown_locks.get(lease.lease_id) is lease_lock:
                     self._lease_teardown_locks.pop(lease.lease_id, None)
             return True
+        finally:
+            if prov_lock is not None and not prov_released:
+                prov_lock.release()
+            lease_lock.release()
 
     @staticmethod
     def _resolve_target_gpus(
@@ -467,6 +744,8 @@ class LeaseManager:
         min_remaining_ttl_s: float | None,
         max_lease_budget: float | None = None,
         branch_id: str | None = None,
+        prior_unleased_cost: float = 0.0,
+        prior_unleased_cost_fn: Callable[[], float] | None = None,
     ) -> WorkerHandle | None:
         norm_branch = _validate_optional_branch_id(branch_id)
         live_for_backend = self._global_db.list_leases(
@@ -615,18 +894,56 @@ class LeaseManager:
                     f"is exhausted; refusing to reuse warm lease {candidate.lease_id}"
                 )
 
-            tight_cap = float(candidate.max_budget)
             settled_now = _compute_settled_lease_cost(candidate)
             if backend != "local" and max_lease_budget is not None:
-                tight_cap = min(tight_cap, settled_now + float(max_lease_budget))
+                desired_cap = settled_now + float(max_lease_budget)
+            elif backend != "local" and (
+                candidate.metadata.get("budget_carved_while_idle")
+                or candidate.metadata.get("soft_budget_reservation")
+            ):
+                chunk = max(float(candidate.burn_rate_per_hr), 0.0)
+                desired_cap = max(float(candidate.max_budget), settled_now + chunk)
+            else:
+                desired_cap = float(candidate.max_budget)
+
+            meta_updates: dict[str, Any] = {}
+            remove_keys: list[str] = ["budget_carved_while_idle", "pre_carve_max_budget"]
+            if max_lease_budget is not None:
+                remove_keys.append("soft_budget_reservation")
             if hb.remaining_budget is not None:
                 account_headroom = max(0.0, float(hb.remaining_budget) - self.reserve_budget)
-                tight_cap = min(tight_cap, settled_now + account_headroom)
-            tight_cap = max(float(candidate.estimated_cost), tight_cap)
-            if tight_cap < float(candidate.max_budget) - 1e-12:
-                self._global_db.update_lease_max_budget(
+                desired_cap = min(desired_cap, settled_now + account_headroom)
+                meta_updates["account_budget_cap"] = settled_now + account_headroom
+            desired_cap = max(float(candidate.estimated_cost), desired_cap)
+
+            eff_prior_unleased = max(
+                0.0,
+                float(
+                    prior_unleased_cost_fn()
+                    if prior_unleased_cost_fn is not None
+                    else prior_unleased_cost
+                ),
+            )
+            with self._lock:
+                spendable = self.max_budget
+            lab_cap = max(0.0, spendable - eff_prior_unleased)
+
+            needs_budget_update = (
+                abs(desired_cap - float(candidate.max_budget)) > 1e-12
+                or bool(candidate.metadata.get("budget_carved_while_idle"))
+                or (
+                    max_lease_budget is not None
+                    and bool(candidate.metadata.get("soft_budget_reservation"))
+                )
+                or bool(meta_updates)
+            )
+            if needs_budget_update:
+                self._adjust_live_lease_budget_atomic(
                     candidate.lease_id,
-                    new_max_budget=tight_cap,
+                    target_max_budget=desired_cap,
+                    lab_budget_cap=lab_cap,
+                    metadata_updates=meta_updates or None,
+                    remove_metadata_keys=remove_keys,
                 )
 
             with self._lock:
@@ -833,6 +1150,8 @@ class LeaseManager:
                             min_remaining_ttl_s=min_remaining_ttl_s,
                             max_lease_budget=max_lease_budget,
                             branch_id=branch_id,
+                            prior_unleased_cost=prior_unleased_cost,
+                            prior_unleased_cost_fn=prior_unleased_cost_fn,
                         )
                     except BaseException as exc:
                         if was_waiting:
@@ -1058,32 +1377,114 @@ class LeaseManager:
                         "reserve_budget": self.reserve_budget,
                     }
                     if getattr(connector, "_accepts_protected_endpoints", False):
-                        live_backend_leases = self._global_db.list_leases(
-                            lab_id=None,
-                            states=_LIVE_STATES,
-                            backend=backend,
-                        )
-                        known_eps = sorted(
-                            {
-                                str(rec.metadata["endpoint"]).strip()
-                                for rec in live_backend_leases
-                                if rec.lease_id != round_lease_id
-                                and isinstance(rec.metadata.get("endpoint"), str)
-                                and str(rec.metadata["endpoint"]).strip()
-                            }
+                        known_eps = self._collect_protected_endpoints(
+                            backend, exclude_lease_id=round_lease_id
                         )
                         if known_eps:
                             batch_kwargs["protected_endpoints"] = known_eps
+                    if getattr(connector, "_accepts_protected_endpoints_fn", False):
+                        batch_kwargs["protected_endpoints_fn"] = (
+                            lambda _b=backend, _ex=round_lease_id: (
+                                self._collect_protected_endpoints(
+                                    _b, exclude_lease_id=_ex
+                                )
+                            )
+                        )
+                    round_handle: WorkerHandle | None = None
                     try:
                         round_handle = batch_provision_fn(
                             target_gpus,
                             **batch_kwargs,
                         )
+                        if round_handle is None:
+                            with contextlib.suppress(Exception):
+                                self._global_db.transition_lease(
+                                    round_lease_id,
+                                    LeaseState.FAILED,
+                                    estimated_cost=0.0,
+                                    metadata_update={"provision_error": "batch_probe_unsupported"},
+                                )
+                        else:
+                            activated_at = _utc_now()
+                            handle_meta = dict(round_handle.metadata)
+                            if allow_over_budget:
+                                handle_meta["allow_over_budget"] = True
+                            round_handle = round_handle.model_copy(
+                                update={"created_at": activated_at, "metadata": handle_meta}
+                            )
+                            with self._lock:
+                                self._handles[round_lease_id] = round_handle
+                            round_active_meta = _extract_active_handle_metadata(round_handle)
+                            if was_waiting:
+                                round_active_meta.update(
+                                    {
+                                        "wait_started_at": wait_started_utc.isoformat(),
+                                        "wait_elapsed_s": round(
+                                            max(0.0, time.monotonic() - wait_started_mono), 3
+                                        ),
+                                        "pool": pool_labels,
+                                    }
+                                )
+                            if not allow_over_budget:
+                                tight_budget = round_lease_budget
+                                if (
+                                    max_lease_budget is None
+                                    and round_handle.burn_rate_per_hr > 0.0
+                                ):
+                                    tight_budget = min(
+                                        tight_budget, float(round_handle.burn_rate_per_hr)
+                                    )
+                                    round_active_meta["soft_budget_reservation"] = True
+                                init_bal_raw = handle_meta.get("initial_balance_cu")
+                                if (
+                                    isinstance(init_bal_raw, (int, float))
+                                    and not isinstance(init_bal_raw, bool)
+                                    and math.isfinite(float(init_bal_raw))
+                                ):
+                                    account_headroom = max(
+                                        0.0, float(init_bal_raw) - self.reserve_budget
+                                    )
+                                    tight_budget = min(tight_budget, account_headroom)
+                                    round_active_meta["account_budget_cap"] = account_headroom
+                                if tight_budget < round_lease_budget - 1e-12:
+                                    self._global_db.update_lease_max_budget(
+                                        round_lease_id,
+                                        new_max_budget=tight_budget,
+                                    )
+                            self._global_db.transition_lease(
+                                round_lease_id,
+                                LeaseState.ACTIVE,
+                                worker_ref=round_handle.worker_ref,
+                                gpu_shape=round_handle.gpu_shape,
+                                burn_rate_per_hr=round_handle.burn_rate_per_hr,
+                                dataset_sha256=round_handle.dataset_sha256 or dataset_sha256,
+                                created_at=activated_at,
+                                last_activity_at=activated_at,
+                                metadata_update=round_active_meta or None,
+                            )
+                            if was_waiting:
+                                self._emit_wait_event(
+                                    on_wait_event,
+                                    {
+                                        "event": "acquired",
+                                        "backend": backend,
+                                        "pool": pool_labels,
+                                        "gpu_shape": round_handle.gpu_shape,
+                                        "lease_id": round_handle.lease_id,
+                                        "round": round_idx,
+                                        "started_at": wait_started_utc,
+                                        "elapsed_wait_s": max(
+                                            0.0, time.monotonic() - wait_started_mono
+                                        ),
+                                        "ccu_cost": 0.0,
+                                    },
+                                )
+                            return round_handle
                     except BaseException as exc:
                         with self._lock:
                             self._handles.pop(round_lease_id, None)
                         with contextlib.suppress(Exception):
-                            connector.terminate(round_pending)
+                            connector.terminate(round_handle or round_pending)
                         with contextlib.suppress(Exception):
                             self._global_db.transition_lease(
                                 round_lease_id,
@@ -1138,96 +1539,6 @@ class LeaseManager:
                             raise
                         last_transient_exc = exc
                         batch_round_handled = True
-                    else:
-                        if round_handle is None:
-                            with contextlib.suppress(Exception):
-                                self._global_db.transition_lease(
-                                    round_lease_id,
-                                    LeaseState.FAILED,
-                                    estimated_cost=0.0,
-                                    metadata_update={"provision_error": "batch_probe_unsupported"},
-                                )
-                        else:
-                            activated_at = _utc_now()
-                            handle_meta = dict(round_handle.metadata)
-                            if allow_over_budget:
-                                handle_meta["allow_over_budget"] = True
-                            round_handle = round_handle.model_copy(
-                                update={"created_at": activated_at, "metadata": handle_meta}
-                            )
-                            with self._lock:
-                                self._handles[round_lease_id] = round_handle
-                            round_active_meta: dict[str, Any] = {}
-                            if (
-                                isinstance(handle_meta.get("endpoint"), str)
-                                and str(handle_meta["endpoint"]).strip()
-                            ):
-                                round_active_meta["endpoint"] = str(
-                                    handle_meta["endpoint"]
-                                ).strip()
-                            if was_waiting:
-                                round_active_meta.update(
-                                    {
-                                        "wait_started_at": wait_started_utc.isoformat(),
-                                        "wait_elapsed_s": round(
-                                            max(0.0, time.monotonic() - wait_started_mono), 3
-                                        ),
-                                        "pool": pool_labels,
-                                    }
-                                )
-                            if not allow_over_budget:
-                                tight_budget = round_lease_budget
-                                if (
-                                    max_lease_budget is None
-                                    and round_handle.burn_rate_per_hr > 0.0
-                                ):
-                                    tight_budget = min(
-                                        tight_budget, float(round_handle.burn_rate_per_hr)
-                                    )
-                                init_bal_raw = handle_meta.get("initial_balance_cu")
-                                if (
-                                    isinstance(init_bal_raw, (int, float))
-                                    and not isinstance(init_bal_raw, bool)
-                                    and math.isfinite(float(init_bal_raw))
-                                ):
-                                    account_headroom = max(
-                                        0.0, float(init_bal_raw) - self.reserve_budget
-                                    )
-                                    tight_budget = min(tight_budget, account_headroom)
-                                if tight_budget < round_lease_budget - 1e-12:
-                                    self._global_db.update_lease_max_budget(
-                                        round_lease_id,
-                                        new_max_budget=tight_budget,
-                                    )
-                            self._global_db.transition_lease(
-                                round_lease_id,
-                                LeaseState.ACTIVE,
-                                worker_ref=round_handle.worker_ref,
-                                gpu_shape=round_handle.gpu_shape,
-                                burn_rate_per_hr=round_handle.burn_rate_per_hr,
-                                dataset_sha256=round_handle.dataset_sha256 or dataset_sha256,
-                                created_at=activated_at,
-                                last_activity_at=activated_at,
-                                metadata_update=round_active_meta or None,
-                            )
-                            if was_waiting:
-                                self._emit_wait_event(
-                                    on_wait_event,
-                                    {
-                                        "event": "acquired",
-                                        "backend": backend,
-                                        "pool": pool_labels,
-                                        "gpu_shape": round_handle.gpu_shape,
-                                        "lease_id": round_handle.lease_id,
-                                        "round": round_idx,
-                                        "started_at": wait_started_utc,
-                                        "elapsed_wait_s": max(
-                                            0.0, time.monotonic() - wait_started_mono
-                                        ),
-                                        "ccu_cost": 0.0,
-                                    },
-                                )
-                            return round_handle
 
                 for gpu_candidate in (() if batch_round_handled else target_gpus):
                     if self._is_acquire_cancelled(connector, stop_event, call_stop_event):
@@ -1509,15 +1820,27 @@ class LeaseManager:
                         )
                         with self._lock:
                             self._handles[lease_id] = provisioned_handle
-                        active_meta_update: dict[str, Any] | None = None
+                        active_meta_update = _extract_active_handle_metadata(provisioned_handle)
+                        if (
+                            not allow_over_budget
+                            and max_lease_budget is None
+                            and quote.estimated_burn_rate_per_hr > 0.0
+                        ):
+                            active_meta_update["soft_budget_reservation"] = True
+                        if quote.available_budget is not None and not allow_over_budget:
+                            active_meta_update["account_budget_cap"] = max(
+                                0.0, float(quote.available_budget) - self.reserve_budget
+                            )
                         if was_waiting:
-                            active_meta_update = {
-                                "wait_started_at": wait_started_utc.isoformat(),
-                                "wait_elapsed_s": round(
-                                    max(0.0, time.monotonic() - wait_started_mono), 3
-                                ),
-                                "pool": pool_labels,
-                            }
+                            active_meta_update.update(
+                                {
+                                    "wait_started_at": wait_started_utc.isoformat(),
+                                    "wait_elapsed_s": round(
+                                        max(0.0, time.monotonic() - wait_started_mono), 3
+                                    ),
+                                    "pool": pool_labels,
+                                }
+                            )
                         self._global_db.transition_lease(
                             lease_id,
                             LeaseState.ACTIVE,
@@ -1526,7 +1849,7 @@ class LeaseManager:
                             dataset_sha256=provisioned_handle.dataset_sha256 or dataset_sha256,
                             created_at=activated_at,
                             last_activity_at=activated_at,
-                            metadata_update=active_meta_update,
+                            metadata_update=active_meta_update or None,
                         )
                         if was_waiting:
                             self._emit_wait_event(
@@ -1846,6 +2169,7 @@ class LeaseManager:
         *,
         final_state: LeaseState = LeaseState.TERMINATED,
         estimated_cost: float | None = None,
+        allow_db_only: bool = False,
     ) -> bool:
         """Explicitly terminate `lease_id` and transition it to `final_state`."""
         lease = self._global_db.get_lease(lease_id)
@@ -1857,55 +2181,45 @@ class LeaseManager:
             connector,
             final_state=final_state,
             estimated_cost=estimated_cost,
+            allow_db_only=allow_db_only,
         )
 
     def reap_idle_workers(self, *, now: datetime | None = None) -> list[str]:
         """Terminate this lab's leases past `hard_ttl_s`, idle past `idle_reap_s`, or over cap."""
+        explicit_now = now is not None
         ref_now = _normalize_utc(now) if now is not None else _utc_now()
         with self._reap_lock:
-            # Map lease_id -> (lease, metadata_update, settled_cost_override)
-            db_reapable: dict[
-                str, tuple[LeaseRecord, dict[str, Any] | None, float | None]
-            ] = {
-                lease.lease_id: (lease, None, None)
-                for lease in self._global_db.find_reapable_leases(now=ref_now, lab_id=self.lab_id)
-            }
             live_leases = self._global_db.list_live_leases(lab_id=self.lab_id)
-            for lease in live_leases:
-                if lease.max_budget > 0.0 and (
-                    lease.branch_id is not None or not self._has_running_jobs(lease.lease_id)
-                ):
-                    settled = _compute_settled_lease_cost(lease, now=ref_now)
-                    if settled >= lease.max_budget - 1e-12:
-                        reason = (
-                            "branch_budget_exceeded"
-                            if lease.branch_id is not None
-                            else "lease_budget_exceeded"
-                        )
-                        db_reapable[lease.lease_id] = (
-                            lease,
-                            {"reaped_reason": reason},
-                            settled,
-                        )
-                        continue
-                if lease.lease_id in db_reapable:
-                    continue
-                if lease.state == LeaseState.ACTIVE and not self._has_running_jobs(lease.lease_id):
-                    idle_s = (ref_now - _normalize_utc(lease.last_activity_at)).total_seconds()
-                    if idle_s >= lease.idle_reap_s:
-                        db_reapable[lease.lease_id] = (lease, None, None)
-
             reaped: list[str] = []
-            for lease, meta_update, cost_override in db_reapable.values():
+            for lease in live_leases:
                 if lease.state == LeaseState.PROVISIONING:
                     continue
-                age_s = (ref_now - _normalize_utc(lease.created_at)).total_seconds()
-                is_budget_exceeded = (
-                    meta_update is not None
-                    and meta_update.get("reaped_reason")
-                    in {"branch_budget_exceeded", "lease_budget_exceeded"}
+                should_reap, meta_update, cost_override, skip_running = (
+                    self._evaluate_reap_decision(
+                        lease, ref_now=ref_now, explicit_now=explicit_now
+                    )
                 )
-                skip_running = not is_budget_exceeded and age_s < lease.hard_ttl_s
+                if not should_reap:
+                    if (
+                        lease.metadata.get("soft_budget_reservation") is True
+                        and lease.max_budget > 0.0
+                    ):
+                        check_now = ref_now if explicit_now else _utc_now()
+                        settled = _compute_settled_lease_cost(lease, now=check_now)
+                        if settled >= lease.max_budget - 1e-12:
+                            effective_cap = self._effective_lab_cap_for_lease(lease)
+                            if settled < effective_cap - 1e-12:
+                                next_chunk = min(
+                                    effective_cap,
+                                    settled + max(float(lease.burn_rate_per_hr), 1.0),
+                                )
+                                self._adjust_live_lease_budget_atomic(
+                                    lease.lease_id,
+                                    target_max_budget=next_chunk,
+                                    lab_budget_cap=self.max_budget,
+                                )
+                    continue
+
                 if skip_running and self._has_running_jobs(lease.lease_id):
                     continue
                 connector = self._connectors.get(lease.backend)
@@ -1915,6 +2229,13 @@ class LeaseManager:
                     estimated_cost=cost_override,
                     metadata_update=meta_update,
                     skip_if_running_jobs=skip_running,
+                    coordinate_prov_lock=True,
+                    reap_predicate=lambda fresh, tx_conn: self._evaluate_reap_decision(
+                        fresh,
+                        ref_now=ref_now,
+                        explicit_now=explicit_now,
+                        conn=tx_conn,
+                    ),
                 ):
                     reaped.append(lease.lease_id)
             return reaped
@@ -1978,25 +2299,44 @@ class LeaseManager:
             with prov_lock:
                 if self._has_running_jobs(lease.lease_id):
                     continue
-                current = self._global_db.get_lease(lease.lease_id)
-                if current is None or current.state != LeaseState.IDLE:
-                    continue
-                settled = _compute_settled_lease_cost(current)
-                carvable = max(0.0, float(current.max_budget) - settled)
-                if carvable <= 1e-12:
-                    continue
-                take = min(carvable, needed - freed)
-                new_max_budget = max(
-                    float(current.estimated_cost),
-                    float(current.max_budget) - take,
-                )
-                try:
-                    updated = self._global_db.shrink_idle_lease_budget(
-                        lease.lease_id,
-                        new_max_budget=new_max_budget,
+                with self._global_db._write_tx() as conn:
+                    row = conn.execute(
+                        "SELECT record_json FROM leases WHERE lease_id = ?",
+                        (lease.lease_id,),
+                    ).fetchone()
+                    if row is None:
+                        continue
+                    current = LeaseRecord.model_validate_json(str(row["record_json"]))
+                    if current.state != LeaseState.IDLE:
+                        continue
+                    settled = _compute_settled_lease_cost(current)
+                    carvable = max(0.0, float(current.max_budget) - settled)
+                    if carvable <= 1e-12:
+                        continue
+                    take = min(carvable, needed - freed)
+                    new_max_budget = max(
+                        float(current.estimated_cost),
+                        float(current.max_budget) - take,
                     )
-                except (InvalidLeaseTransitionError, ValueError, KeyError):
-                    continue
+                    clamped_budget = min(
+                        float(current.max_budget),
+                        max(float(current.estimated_cost), new_max_budget),
+                    )
+                    new_meta = dict(current.metadata)
+                    raw_prev = new_meta.get("pre_carve_max_budget")
+                    prev_pre = (
+                        float(raw_prev)
+                        if isinstance(raw_prev, (int, float))
+                        and not isinstance(raw_prev, bool)
+                        and math.isfinite(float(raw_prev))
+                        else 0.0
+                    )
+                    new_meta["budget_carved_while_idle"] = True
+                    new_meta["pre_carve_max_budget"] = max(float(current.max_budget), prev_pre)
+                    updated = current.model_copy(
+                        update={"max_budget": clamped_budget, "metadata": new_meta}
+                    )
+                    self._global_db._persist_updated_lease(conn, updated)
                 freed += max(0.0, float(current.max_budget) - float(updated.max_budget))
                 if freed >= needed - 1e-12:
                     break

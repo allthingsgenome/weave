@@ -22,7 +22,7 @@ Pass `--gpu <SHAPE>` or an ordered pool `--gpu A,B,C` (e.g. `--gpu G4,A100+hm,A1
 
 ## Runtime & Budget Guardrails
 
-- **Auth & Environment:** Global flags (`--auth`, `--config`, `--state-dir`) always precede subcommands; `AGY_STRIPPED_ENV_VARS` proxy/CA variables are stripped before every CLI call so Jupyter WebSocket upgrades succeed.
+- **Auth & Environment:** Global `colab` flags (`--auth`, `--config`) always precede subcommands (optional `colab_budget.py` additionally accepts `--state-dir`); `AGY_STRIPPED_ENV_VARS` proxy/CA variables are stripped before every CLI call so Jupyter WebSocket upgrades succeed.
 - **Fail-Fast vs. Transient Capacity Polling:** Invalid Colab SKUs, OAuth/authentication errors, anti-abuse circuit-breaker responses, reserve/budget exhaustion, and policy violations (`allowed_gpus`, `allow_high_burn`) fail immediately without polling. Transient capacity refusals (HTTP 412/503, quota/capacity limits, timeouts, WebSocket drops) are retried round-robin across the requested pool by `LeaseManager` with polite jittered backoff (`15s -> 30s -> 60s -> 120s -> 240s -> 360s -> 480s -> 600s` cap, `±15%` jitter).
 - **Zero-Cost & Zero-TTL Waiting:** While `WAITING_FOR_CAPACITY`, Colab burns `0.00 CCU` and loses `0s` of lease TTL (`created_at` is set only when the VM becomes `ACTIVE`).
 - **Single-Probe CCU Watchdog:** Active leases run a single-probe watchdog (`colab usage` natively, or `log-probe` when optional `WEAVE_COLAB_BUDGET_SCRIPT` is configured) per tick and trigger immediate PGID stop + `colab stop` when `balance <= max(policy_reserve, plan_reserve)` or `spent >= max_ccu`.
@@ -32,4 +32,4 @@ Pass `--gpu <SHAPE>` or an ordered pool `--gpu A,B,C` (e.g. `--gpu G4,A100+hm,A1
 
 - **Chunked Sync & Cache:** Transfers above `10 MiB` split into `<=12 MiB` SHA-256 verified parts; `cache_sha256` hits `/content/.weave_cache/datasets/<sha256>` without re-uploading.
 - **Detached Supervisor:** `colab exec --timeout 0` launches `supervisor.py --daemon` (`os.setsid()`). WebSocket drops (`Connection was lost`) never kill training; `poll()` and `tail_logs(offset)` reconnect and read `state.json` and `job.log`.
-- **Atomic Checkpoints:** Write checkpoints to `.tmp`/`.part` files first, flush/fsync, then `os.replace()` into your checkpoint directory. On VM `PREEMPTED`, Weave preserves the verified `K=2` local mirror, checks budget, provisions a replacement VM, restages the mirror, and sets `WEAVE_RESUME_DIR`.
+- **Atomic Checkpoints & Preemption Recovery:** Write checkpoints to `.tmp`/`.part` files first, flush/fsync, then `os.replace()` into your checkpoint directory. On VM `PREEMPTED`, `weave exec` preserves the verified `K=2` local checkpoint mirror and reports `PREEMPTED` so you can re-submit `weave exec` with the preserved local mirror uploaded to resume training on a replacement VM.

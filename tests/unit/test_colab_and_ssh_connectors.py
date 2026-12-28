@@ -1198,7 +1198,7 @@ def test_ssh_connector_builds_controlmaster_rsync_and_detached_supervisor_comman
         assert str(key_file) in joined
     for cmd in rsync_cmds:
         assert "--partial" in cmd
-        assert "--append-verify" in cmd
+        assert "--append-verify" not in cmd
         assert "-e" in cmd
         e_arg = cmd[cmd.index("-e") + 1]
         assert "ControlMaster=auto" in e_arg
@@ -2656,9 +2656,10 @@ def test_colab_removes_hardcoded_paths_and_runs_native_usage_watchdog(
     assert colab_mod.DEFAULT_COLAB_BUDGET_SCRIPT is None
 
     connectors_dir = Path(colab_mod.__file__).resolve().parent
-    forbidden_home_prefix = "/home/" + "car" + "los"
     for py_file in connectors_dir.glob("*.py"):
-        assert forbidden_home_prefix not in py_file.read_text(encoding="utf-8"), py_file
+        text = py_file.read_text(encoding="utf-8")
+        assert "/home/" not in text, py_file
+        assert "/Users/" not in text, py_file
 
     monkeypatch.delenv("WEAVE_COLAB_SIF", raising=False)
     monkeypatch.delenv("WEAVE_COLAB_BUDGET_SCRIPT", raising=False)
@@ -2701,12 +2702,12 @@ def test_colab_removes_hardcoded_paths_and_runs_native_usage_watchdog(
         conn.provision(ResourceSpec(backend="colab", gpu="L4"), lease_id="lease-low")
     assert new_called is False
 
-    # 2. Normal balance -> provision populates initial_balance & burn_rate; submit starts watchdog;
-    #    native `colab usage` ticks detect max_ccu overshoot and terminate cleanly.
+    # 2. Normal balance -> provision populates initial_balance & catalog burn_rate; submit starts
+    #    watchdog; native `colab usage` ticks detect max_ccu overshoot and terminate cleanly.
     usage_outputs = [
         "Current balance: 100.00 compute units\nUsage rate: 2.75/hr\n",
-        "Current balance: 97.00 compute units\nUsage rate: 2.75/hr\n",
-        "Current balance: 94.50 compute units\nUsage rate: 2.75/hr\n",
+        "Current balance: 97.00 compute units\nUsage rate: 1.62/hr\n",
+        "Current balance: 94.50 compute units\nUsage rate: 1.62/hr\n",
     ]
     observed_cli_cmds: list[list[str]] = []
 
@@ -2720,7 +2721,7 @@ def test_colab_removes_hardcoded_paths_and_runs_native_usage_watchdog(
         observed_cli_cmds.append(argv_list)
         if "usage" in argv_list:
             text = usage_outputs.pop(0) if usage_outputs else (
-                "Current balance: 94.50 compute units\nUsage rate: 2.75/hr\n"
+                "Current balance: 94.50 compute units\nUsage rate: 1.62/hr\n"
             )
             return 0, text, ""
         if "exec" in argv_list:
@@ -2742,7 +2743,7 @@ def test_colab_removes_hardcoded_paths_and_runs_native_usage_watchdog(
     monkeypatch.setattr(conn_ok, "_run_cli", _native_cli)
 
     handle = conn_ok.provision(ResourceSpec(backend="colab", gpu="L4"), lease_id="lease-nat")
-    assert handle.burn_rate_per_hr == pytest.approx(2.75)
+    assert handle.burn_rate_per_hr == pytest.approx(1.62)
     assert handle.metadata["initial_balance_cu"] == pytest.approx(100.0)
 
     conn_ok.submit(

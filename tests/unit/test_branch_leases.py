@@ -967,7 +967,8 @@ def test_single_branch_mode_preserves_legacy_gpu_escalation_and_isolation(tmp_pa
         assert row_t4 is not None
         assert row_t4.branch_id is None
         assert row_t4.idempotency_key == f"lab-legacy:colab:T4:{h_t4.lease_id}"
-        assert row_t4.metadata == {}
+        assert "branch_id" not in row_t4.metadata
+        assert row_t4.metadata.get("work_dir") == h_t4.work_dir
 
         # Escalating T4 -> A100+HM terminates old single-branch T4 cleanly before provisioning A100.
         h_a100 = mgr.acquire_warm_worker("colab", ResourceSpec(backend="colab", gpu="A100+HM"))

@@ -1156,8 +1156,8 @@ def test_final_review_leases_supervisor_policy_connector_and_local_offline_egres
     pol_zero = CampaignPolicy(lab_id="lab-zero", max_compute_budget=0.0, reserve_budget=0.0)
     colab_zero = get_connector("colab", policy=pol_zero)
     assert isinstance(colab_zero, ColabConnector)
-    assert colab_zero.config.auto_watchdog is False
-    assert colab_zero.config.max_ccu is None
+    assert colab_zero.config.auto_watchdog is True
+    assert colab_zero.config.max_ccu == 0.0
     assert colab_zero.config.reserve_ccu is None
 
     ssh_inst = get_connector("ssh", policy=pol_with_budget)

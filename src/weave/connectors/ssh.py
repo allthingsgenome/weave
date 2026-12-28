@@ -177,11 +177,14 @@ class SshConnector:
         *,
         process_registry: ProcessRegistry | None = None,
     ) -> None:
+        if target is None and os.environ.get("WEAVE_SSH_HOST", "").strip():
+            target = SshTarget.from_env()
         self._target = target
         self._registry = process_registry or ProcessRegistry()
         self._teardown_registry = ProcessRegistry()
         self._lock = threading.RLock()
         self._leases: dict[str, WorkerHandle] = {}
+        self._terminated_leases: set[str] = set()
         self._jobs: dict[str, JobRef] = {}
         self._job_pgids: dict[str, int] = {}
         self._lease_jobs: dict[str, list[str]] = {}
@@ -401,7 +404,7 @@ class SshConnector:
         pull: bool = False,
     ) -> None:
         ssh_transport = shlex.join(self._ssh_base_args())
-        argv = ["rsync", "-az", "-s", "--partial", "--append-verify"]
+        argv = ["rsync", "-az", "-s", "--partial"]
         if pull:
             argv.extend(
                 [
@@ -553,6 +556,7 @@ class SshConnector:
                 },
             )
             with self._lock:
+                self._terminated_leases.discard(lease_id)
                 self._leases[lease_id] = handle
                 self._lease_jobs.setdefault(lease_id, [])
             return handle
@@ -578,7 +582,7 @@ class SshConnector:
         cache_sha256: str | None = None,
         exclude_dirs: frozenset[str] = frozenset(),
     ) -> StageManifest:
-        """Sync `local_src` to SSH remote via `rsync --partial --append-verify` + SHA-256."""
+        """Sync `local_src` to SSH remote via `rsync -az -s --partial` + SHA-256."""
         self._require_lease(handle.lease_id)
         self._require_target()
         if not os.path.lexists(local_src):
@@ -748,15 +752,16 @@ class SshConnector:
     def submit(self, handle: WorkerHandle, job: JobSpec) -> JobRef:
         """Launch a detached remote supervisor job over SSH (`setsid` + `state.json`)."""
         self._require_lease(handle.lease_id)
-        work_dir = resolve_job_cwd(handle.work_dir, job.cwd)
-        state_dir = posixpath.join(work_dir, ".weave_jobs", job.job_id)
+        job_cwd = resolve_job_cwd(handle.work_dir, job.cwd)
+        worker_root = validate_remote_path(handle.work_dir)
+        state_dir = posixpath.join(worker_root, ".weave_jobs", job.job_id)
         state_path = posixpath.join(state_dir, "state.json")
         log_path = posixpath.join(state_dir, "job.log")
 
         sup_script = render_remote_supervisor_script(
             job_id=job.job_id,
             cmd=list(job.cmd),
-            work_dir=work_dir,
+            work_dir=job_cwd,
             heartbeat_s=job.heartbeat_s,
             idle_self_destruct_s=job.idle_self_destruct_s,
             hard_ttl_s=job.hard_ttl_s,
@@ -769,7 +774,7 @@ class SshConnector:
             lease_id=handle.lease_id,
             backend="ssh",
             worker_ref=handle.worker_ref,
-            work_dir=work_dir,
+            work_dir=job_cwd,
             log_path=log_path,
             state_path=state_path,
             metadata={"checkpoint_dir": job.checkpoint_dir} if job.checkpoint_dir else {},
@@ -829,7 +834,7 @@ class SshConnector:
         *,
         anchor_root: Path | None = None,
     ) -> VerifiedManifest:
-        """Download remote artifact via `rsync --partial --append-verify` and verify SHA-256."""
+        """Download remote artifact via `rsync -az -s --partial` and verify SHA-256."""
         return self._stage_out_impl(handle, remote_src, local_dst, anchor_root=anchor_root)
 
     def _stage_out_impl(
@@ -932,11 +937,24 @@ class SshConnector:
             shutil.rmtree(tmp_stage, ignore_errors=True)
 
     def heartbeat(self, handle: WorkerHandle) -> HeartbeatStatus:
-        """Probe SSH host health and GPU telemetry."""
+        """Probe SSH host health, verify lease workspace, and rehydrate across restarts."""
+        with self._lock:
+            if handle.lease_id in self._terminated_leases:
+                return HeartbeatStatus(
+                    lease_id=handle.lease_id,
+                    alive=False,
+                    preempted=False,
+                    gpu_shape=handle.gpu_shape,
+                    burn_rate_per_hr=handle.burn_rate_per_hr,
+                    message="SSH lease terminated",
+                )
         try:
+            clean_work_dir = validate_remote_path(handle.work_dir)
             hb_code = "\n".join(
                 [
-                    "import json, subprocess",
+                    "import json, os, subprocess",
+                    f"_WORK_DIR = {clean_work_dir!r}",
+                    "work_dir_exists = os.path.isdir(_WORK_DIR) and not os.path.islink(_WORK_DIR)",
                     "stats = {}",
                     "try:",
                     "    p = subprocess.run(",
@@ -959,7 +977,7 @@ class SshConnector:
                     "            }",
                     "except Exception:",
                     "    pass",
-                    "out = {'alive': True, 'gpu_stats': stats}",
+                    "out = {'alive': True, 'work_dir_exists': work_dir_exists, 'gpu_stats': stats}",
                     "print('WEAVE_JSON:' + json.dumps(out), flush=True)",
                 ]
             )
@@ -977,6 +995,29 @@ class SshConnector:
                 burn_rate_per_hr=handle.burn_rate_per_hr,
                 message=str(exc),
             )
+        work_dir_ok = bool(info.get("work_dir_exists", True))
+        is_alive = bool(info.get("alive", True)) and work_dir_ok
+        if not is_alive:
+            msg = (
+                f"SSH lease work_dir missing: {handle.work_dir}"
+                if not work_dir_ok
+                else "ssh worker unavailable"
+            )
+            return HeartbeatStatus(
+                lease_id=handle.lease_id,
+                alive=False,
+                preempted=False,
+                gpu_shape=handle.gpu_shape,
+                burn_rate_per_hr=handle.burn_rate_per_hr,
+                message=msg,
+            )
+        with self._lock:
+            if (
+                handle.lease_id not in self._terminated_leases
+                and handle.lease_id not in self._leases
+            ):
+                self._leases[handle.lease_id] = handle
+                self._lease_jobs.setdefault(handle.lease_id, [])
         raw_gpu = info.get("gpu_stats")
         gpu_stats: dict[str, Any] = raw_gpu if isinstance(raw_gpu, dict) else {}
         vram_used = gpu_stats.get("vram_used_mb")
@@ -984,7 +1025,7 @@ class SshConnector:
         gpu_util = gpu_stats.get("gpu_util_pct")
         return HeartbeatStatus(
             lease_id=handle.lease_id,
-            alive=bool(info.get("alive", True)),
+            alive=True,
             preempted=False,
             gpu_shape=str(gpu_stats.get("gpu_name") or handle.gpu_shape or "") or None,
             vram_used_mb=float(vram_used) if vram_used is not None else None,
@@ -1006,6 +1047,7 @@ class SshConnector:
 
         with self._lock:
             self._leases.pop(handle.lease_id, None)
+            self._terminated_leases.add(handle.lease_id)
             lease_job_ids = self._lease_jobs.pop(handle.lease_id, [])
             for jid in lease_job_ids:
                 self._job_pgids.pop(jid, None)
@@ -1101,7 +1143,13 @@ class SshConnector:
             allow_during_stop=allow_during_stop,
         )
         killed = payload.get("killed_pgids", [])
-        return len(killed) if isinstance(killed, list) else 0
+        killed_sups = payload.get("killed_supervisor_pids", [])
+        unique_killed: set[int] = set()
+        if isinstance(killed, list):
+            unique_killed.update(int(x) for x in killed if isinstance(x, int))
+        if isinstance(killed_sups, list):
+            unique_killed.update(int(x) for x in killed_sups if isinstance(x, int))
+        return len(unique_killed)
 
     def prepare_isolated_eval_dir(self, handle: WorkerHandle, eval_id: int | str) -> str:
         """Create an isolated `0o700` evaluation directory outside agent work_dir."""

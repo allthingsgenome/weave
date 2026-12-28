@@ -3,9 +3,12 @@
 from __future__ import annotations
 
 import contextlib
+import errno
+import math
 import os
 import re
 import signal
+import stat
 import subprocess
 import threading
 import time
@@ -18,7 +21,11 @@ from typing import Any, Protocol, runtime_checkable
 
 from pydantic import BaseModel, ConfigDict, Field
 
-from weave.paths import PathContainmentError, SymlinkViolationError, assert_no_symlinks
+from weave.paths import (
+    PathContainmentError,
+    SymlinkViolationError,
+    open_dir_nofollow,
+)
 from weave.sandbox.base import MountSpec, ResourceLimits
 from weave.types import GpuSkuInfo, ResourceSpec, normalize_gpu_shape
 
@@ -88,7 +95,9 @@ _AUTH_FAIL_FAST_PATTERNS: tuple[str, ...] = (
 
 _BUDGET_FAIL_FAST_PATTERNS: tuple[str, ...] = (
     "reserve_budget",
-    "reserve",
+    "reserve_ccu",
+    "<= reserve",
+    "below reserve",
     "budget exhausted",
     "insufficient compute units",
 )
@@ -401,6 +410,31 @@ class ComputeConnector(Protocol):
     def list_leases(self) -> list[WorkerHandle]: ...
 
 
+def _validate_docs_tree_fd(cur_fd: int, root_label: str) -> None:
+    """Recursively verify no symlinks exist beneath an already-anchored directory fd."""
+    for entry in sorted(os.scandir(cur_fd), key=lambda e: e.name):
+        child_label = f"{root_label}/{entry.name}"
+        if entry.is_symlink():
+            raise SymlinkViolationError(f"Symlink disallowed in connector docs: {child_label}")
+        if entry.is_dir(follow_symlinks=False):
+            try:
+                sub_fd = os.open(
+                    entry.name,
+                    os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW,
+                    dir_fd=cur_fd,
+                )
+            except OSError as exc:
+                if exc.errno == errno.ELOOP:
+                    raise SymlinkViolationError(
+                        f"Symlink disallowed in connector docs: {child_label}"
+                    ) from exc
+                raise
+            try:
+                _validate_docs_tree_fd(sub_fd, child_label)
+            finally:
+                os.close(sub_fd)
+
+
 def resolve_connector_gpu_catalog(connector: Any) -> dict[str, GpuSkuInfo] | None:
     """Resolve optional plugin-supplied `gpu_catalog` mapping from `connector`."""
     raw_attr = getattr(connector, "gpu_catalog", None)
@@ -416,16 +450,61 @@ def resolve_connector_gpu_catalog(connector: Any) -> dict[str, GpuSkuInfo] | Non
         )
     catalog: dict[str, GpuSkuInfo] = {}
     for key, info in raw_catalog.items():
+        if not isinstance(key, str):
+            raise ValueError(
+                f"Connector gpu_catalog key must be a non-empty string, got {key!r}"
+            )
+        norm_key = normalize_gpu_shape(key)
+        if not norm_key:
+            raise ValueError(
+                f"Connector gpu_catalog key must be non-empty, got {key!r}"
+            )
         if not isinstance(info, GpuSkuInfo):
             raise TypeError(
                 f"Connector gpu_catalog[{key!r}] must be a GpuSkuInfo, got {type(info).__name__}"
             )
-        norm_key = normalize_gpu_shape(str(key)) or str(key).strip().upper()
-        norm_shape = normalize_gpu_shape(info.shape) or norm_key
+        if not isinstance(info.shape, str):
+            raise ValueError(
+                f"Connector gpu_catalog[{key!r}].shape must be a non-empty string, "
+                f"got {info.shape!r}"
+            )
+        norm_shape = normalize_gpu_shape(info.shape)
+        if not norm_shape:
+            raise ValueError(
+                f"Connector gpu_catalog[{key!r}].shape must be non-empty, got {info.shape!r}"
+            )
+        if norm_shape != norm_key:
+            raise ValueError(
+                f"Connector gpu_catalog key {key!r} (normalized {norm_key!r}) does not match "
+                f"info.shape {info.shape!r} (normalized {norm_shape!r})"
+            )
+        for field_name, val in (
+            ("vram_gb", info.vram_gb),
+            ("default_burn_rate_per_hr", info.default_burn_rate_per_hr),
+        ):
+            if (
+                isinstance(val, bool)
+                or not isinstance(val, (int, float))
+                or not math.isfinite(float(val))
+                or float(val) < 0.0
+            ):
+                raise ValueError(
+                    f"Connector gpu_catalog[{key!r}].{field_name} must be a finite number >= 0, "
+                    f"got {val!r}"
+                )
+        if not isinstance(info.high_burn, bool):
+            raise ValueError(
+                f"Connector gpu_catalog[{key!r}].high_burn must be a bool, "
+                f"got {info.high_burn!r}"
+            )
+        if norm_key in catalog:
+            raise ValueError(
+                f"Duplicate normalized key {norm_key!r} in connector gpu_catalog"
+            )
         catalog[norm_key] = GpuSkuInfo(
             shape=norm_shape,
-            vram_gb=info.vram_gb,
-            default_burn_rate_per_hr=info.default_burn_rate_per_hr,
+            vram_gb=float(info.vram_gb),
+            default_burn_rate_per_hr=float(info.default_burn_rate_per_hr),
             high_burn=info.high_burn,
             kind=info.kind,
         )
@@ -440,23 +519,71 @@ def resolve_connector_docs_path(connector: Any) -> Path | None:
     raw_path = raw_attr() if callable(raw_attr) else raw_attr
     if raw_path is None:
         return None
-    path = Path(raw_path).expanduser()
+    if not isinstance(raw_path, (str, os.PathLike)):
+        raise TypeError(
+            f"Connector docs_path must be a path or string, got {type(raw_path).__name__}"
+        )
+    raw_str = os.fspath(raw_path)
+    if "\x00" in raw_str:
+        raise PathContainmentError(f"NUL byte disallowed in connector docs_path: {raw_path!r}")
+    path = Path(raw_str).expanduser()
     if os.path.islink(path):
         raise SymlinkViolationError(f"Symlink disallowed in connector docs_path: {path}")
-    if not path.exists():
-        return None
-    if path.is_file():
-        if path.suffix != ".md":
-            raise PathContainmentError(
-                f"Connector docs_path file must have .md suffix: {path}"
+
+    if path.name in ("", ".", ".."):
+        resolved_path = path.resolve()
+    else:
+        resolved_path = path.parent.resolve() / path.name
+        if os.path.islink(resolved_path):
+            raise SymlinkViolationError(
+                f"Symlink disallowed in connector docs_path: {resolved_path}"
             )
-        assert_no_symlinks(path)
-        return path
-    if path.is_dir():
-        assert_no_symlinks(path)
-        return path
+
+    if not os.path.lexists(resolved_path):
+        return None
+
+    if resolved_path.is_file():
+        if resolved_path.suffix != ".md":
+            raise PathContainmentError(
+                f"Connector docs_path file must have .md suffix: {resolved_path}"
+            )
+        try:
+            fd = os.open(
+                str(resolved_path),
+                os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK,
+            )
+        except OSError as exc:
+            if exc.errno == errno.ELOOP:
+                raise SymlinkViolationError(
+                    f"Symlink disallowed in connector docs_path: {resolved_path}"
+                ) from exc
+            if exc.errno == errno.ENXIO:
+                raise PathContainmentError(
+                    f"Connector docs_path must be a regular .md file: {resolved_path}"
+                ) from exc
+            raise
+        try:
+            st = os.fstat(fd)
+            if not stat.S_ISREG(st.st_mode):
+                raise PathContainmentError(
+                    f"Connector docs_path must be a regular .md file: {resolved_path}"
+                )
+        finally:
+            os.close(fd)
+        return resolved_path
+
+    if resolved_path.is_dir():
+        root_fd = open_dir_nofollow(
+            resolved_path, create=False, anchor_root=resolved_path
+        )
+        try:
+            _validate_docs_tree_fd(root_fd, str(resolved_path))
+        finally:
+            os.close(root_fd)
+        return resolved_path
+
     raise PathContainmentError(
-        f"Connector docs_path must be a regular .md file or directory: {path}"
+        f"Connector docs_path must be a regular .md file or directory: {resolved_path}"
     )
 
 
