@@ -565,7 +565,11 @@ class FreehandApiAdapter:
         node_err = _remove_non_regular_transcript_node(transcript_path)
         # Missing file is expected on first write; symlinks/dirs/specials were safely cleared above.
         _ = node_err
-        atomic_write_text(transcript_path, serialized)
+        atomic_write_text(
+            transcript_path,
+            serialized,
+            anchor_root=transcript_path.parent.parent,
+        )
         return _sha256_bytes(serialized.encode("utf-8")), snapshot
 
     def _write_transcript_and_snapshot(
@@ -1212,7 +1216,11 @@ class FreehandApiAdapter:
                         log_path.unlink()
                     elif log_path.is_dir():
                         shutil.rmtree(log_path)
-                    atomic_write_text(log_path, full_output + "\n")
+                    atomic_write_text(
+                        log_path,
+                        full_output + "\n",
+                        anchor_root=ctx.worktree_dir,
+                    )
                     container_log_path = f"/workspace/.weave_agent/outputs/{log_name}"
                     truncated_output = _truncate_output_for_transcript(
                         full_output,

@@ -2379,7 +2379,8 @@ def test_host_scorer_defaults_to_no_timeout(
             )
         )
         assert raw_1.primary_score is not None and raw_1.primary_score > 0.95
-        assert grade_timeouts == [None]
+        # Both isolated validation (`mode="validate"`) and scoring (`mode="val"`) have no timeout.
+        assert grade_timeouts == [None, None]
     finally:
         fx.close()
 
@@ -2492,13 +2493,14 @@ def test_grader_cleans_up_uncommitted_archive_when_scorer_fails_and_retry_succee
         )
 
         real_invoke = grader._invoke_grade_worker
-        calls = 0
+        val_calls = 0
 
         def _flaky_invoke(payload: dict[str, Any], eval_scratch: Path) -> dict[str, Any]:
-            nonlocal calls
-            calls += 1
-            if calls == 1 and payload.get("mode") == "val":
-                raise GraderError("Isolated host scorer timed out after 300.0s")
+            nonlocal val_calls
+            if payload.get("mode") == "val":
+                val_calls += 1
+                if val_calls == 1:
+                    raise GraderError("Isolated host scorer timed out after 300.0s")
             return real_invoke(payload, eval_scratch)
 
         monkeypatch.setattr(grader, "_invoke_grade_worker", _flaky_invoke)

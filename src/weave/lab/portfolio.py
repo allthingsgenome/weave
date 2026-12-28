@@ -434,8 +434,7 @@ def _copy_base_eda_if_present(base_wt: Path, branch_wt: Path) -> None:
         content = b"".join(chunks).decode("utf-8", errors="replace")
     finally:
         os.close(fd)
-    dst_mem.mkdir(parents=True, exist_ok=True)
-    atomic_write_text(dst_eda, content, mode=0o644)
+    atomic_write_text(dst_eda, content, mode=0o644, anchor_root=branch_wt)
 
 
 class PortfolioOrchestrator:

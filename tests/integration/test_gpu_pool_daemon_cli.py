@@ -471,9 +471,15 @@ def _start_control_subscriber(
     stop_evt = threading.Event()
 
     async def _collect() -> None:
+        from weave.lab.broker import read_control_token
+
         reader, writer = await asyncio.open_unix_connection(str(sock_path))
         try:
-            writer.write(b'{"action":"subscribe"}\n')
+            payload: dict[str, Any] = {"action": "subscribe"}
+            tok = read_control_token(sock_path)
+            if tok:
+                payload["token"] = tok
+            writer.write((json.dumps(payload) + "\n").encode("utf-8"))
             await writer.drain()
             ack = json.loads((await reader.readline()).decode("utf-8"))
             assert ack["ok"] is True

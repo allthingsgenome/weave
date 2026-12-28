@@ -3520,7 +3520,11 @@ def reap_cmd(
                     )
                     skipped_connector_error_ids.append(lease.lease_id)
                     continue
-                if mgr.terminate_lease(lease.lease_id, final_state=LeaseState.TERMINATED):
+                if mgr.terminate_lease(
+                    lease.lease_id,
+                    final_state=LeaseState.TERMINATED,
+                    allow_db_only=force_db_only,
+                ):
                     reaped_ids.append(lease.lease_id)
 
         remaining = len(gdb.list_live_leases(lab_id=effective_lab_id))

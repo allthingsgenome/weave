@@ -1079,6 +1079,19 @@ class LedgerStore:
             db_decisions = len(self.db.list_decisions())
             db_steering_notes = self.db.count_steering_notes()
             if (
+                eval_entries < db_evals
+                or decision_entries < db_decisions
+                or steering_note_entries < db_steering_notes
+            ):
+                return (
+                    False,
+                    len(lines),
+                    "Ledger truncated relative to SQLite "
+                    f"(evals: ledger={eval_entries} vs db={db_evals}, "
+                    f"decisions: ledger={decision_entries} vs db={db_decisions}, "
+                    f"steering_notes: ledger={steering_note_entries} vs db={db_steering_notes})",
+                )
+            if (
                 eval_entries != db_evals
                 or decision_entries != db_decisions
                 or steering_note_entries != db_steering_notes
