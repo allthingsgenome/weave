@@ -1,7 +1,7 @@
 {
   "name": "weave",
   "displayName": "Weave",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "logo": "assets/icon.png",
   "description": "Autonomous virtual research laboratory platform with 3-zone OS sandbox isolation, blinded Zone 3 grading, warm compute leases, portfolio exploration, and pluggable domain tasks including seq2function and seq2initiation.",
   "keywords": [
