@@ -24,6 +24,8 @@ from pydantic import ValidationError
 from weave.connectors.base import ComputeConnector
 from weave.connectors.registry import get_connector
 from weave.lab.db import EgressAuditRecord, GlobalLeaseDB
+from weave.lab.distill import load_teacher_manifest
+from weave.lab.ensemble import EnsembleSpec, load_ensemble_spec
 from weave.lab.leases import LeaseManager
 from weave.lab.ledger import GENESIS_HASH, compute_entry_hash
 from weave.lab.pareto import compute_pareto_frontier
@@ -1208,6 +1210,8 @@ def _build_portfolio_summary(
                 "state": b.state.value,
                 "color_slot": b.color_slot,
                 "color_hex": branch_color_hex(b.color_slot),
+                "parent_branch_id": b.parent_branch_id,
+                "secondary_parent_ids": list(b.secondary_parent_ids),
                 "best_eval_id": best_ev.eval_id if best_ev is not None else b.best_eval_id,
                 "best_score": (
                     _finite_float(best_ev.primary_score) if best_ev is not None else None
@@ -1222,6 +1226,9 @@ def _build_portfolio_summary(
         "current_round": current_round,
         "max_parallel_branches": policy.max_parallel_branches if policy is not None else 1,
         "target_branches": policy.portfolio_branches if policy is not None else 1,
+        "portfolio_schedule": (
+            policy.portfolio_schedule.value if policy is not None else "sync"
+        ),
         "branch_count": len(ordered),
         "active_branch_count": sum(1 for b in ordered if b.state == BranchState.ACTIVE),
         "pruned_branch_count": sum(1 for b in ordered if b.state == BranchState.PRUNED),
@@ -1274,6 +1281,70 @@ def _build_portfolio_summary(
     return out
 
 
+def _ro_load_ensembles_for_web(
+    paths: LabPaths,
+    *,
+    feedback_mode: FeedbackMode,
+    has_redacted_evals: bool,
+) -> list[dict[str, Any]]:
+    """Load SHA-256-verified saved ensembles for `weave web`, enforcing strict score redaction."""
+    ens_dir = paths.ensembles_dir
+    if os.path.islink(ens_dir) or not ens_dir.is_dir():
+        return []
+    redact_scores = bool(
+        feedback_mode in (FeedbackMode.LADDER, FeedbackMode.THRESHOLDOUT)
+        or has_redacted_evals
+    )
+    latest_id: str | None = None
+    latest_path = ens_dir / "latest.json"
+    if not os.path.islink(latest_path) and latest_path.is_file():
+        with contextlib.suppress(Exception):
+            latest_id = load_ensemble_spec(latest_path).ensemble_id
+
+    specs: list[EnsembleSpec] = []
+    seen_ids: set[str] = set()
+    with contextlib.suppress(OSError):
+        for entry in sorted(ens_dir.iterdir(), key=lambda p: p.name):
+            if entry.name == "latest.json" or entry.suffix != ".json":
+                continue
+            if os.path.islink(entry) or not entry.is_file():
+                continue
+            with contextlib.suppress(Exception):
+                spec = load_ensemble_spec(entry)
+                if spec.ensemble_id not in seen_ids:
+                    seen_ids.add(spec.ensemble_id)
+                    specs.append(spec)
+    specs.sort(key=lambda s: (s.created_at, s.ensemble_id), reverse=True)
+
+    out: list[dict[str, Any]] = []
+    for spec in specs:
+        dumped = spec.model_dump(mode="json")
+        dumped["is_latest"] = bool(latest_id is not None and spec.ensemble_id == latest_id)
+        dumped["redacted"] = redact_scores
+        if redact_scores:
+            dumped["val_cv_score"] = None
+            dumped["val_in_sample_score"] = None
+            dumped["best_single_val_score"] = None
+            dumped["val_gain_over_best_single"] = None
+            dumped["mean_pairwise_error_corr"] = None
+            for m in dumped.get("members") or []:
+                if isinstance(m, dict):
+                    m["val_primary_score"] = None
+        out.append(dumped)
+    return out
+
+
+def _ro_fallback_teacher_manifest(paths: LabPaths) -> dict[str, Any] | None:
+    for cand in (
+        paths.lab_home / "public" / "teacher_manifest.json",
+        paths.lab_home / "public" / "train" / "teacher_manifest.json",
+    ):
+        if not os.path.islink(cand) and cand.is_file():
+            with contextlib.suppress(Exception):
+                return load_teacher_manifest(cand).model_dump(mode="json")
+    return None
+
+
 def _load_lab_db_snapshot(
     paths: LabPaths,
     policy: CampaignPolicy | None,
@@ -1298,6 +1369,8 @@ def _load_lab_db_snapshot(
             "rounds": [],
             "diversity_pairs": [],
             "steering_notes": [],
+            "teacher_manifest": _ro_fallback_teacher_manifest(paths),
+            "catalog_priors": [],
             "best_eval": None,
             "val_evals_used": 0,
             "baseline_evals_used": 0,
@@ -1316,6 +1389,16 @@ def _load_lab_db_snapshot(
                     anchors = raw_anchors
 
         dataset = _extract_dataset_summary(_ro_get_meta(conn, tables, "prepared_splits"))
+        raw_tm = _ro_get_meta(conn, tables, "teacher_manifest")
+        teacher_manifest = (
+            raw_tm if isinstance(raw_tm, dict) else _ro_fallback_teacher_manifest(paths)
+        )
+        raw_cp = _ro_get_meta(conn, tables, "catalog_priors")
+        catalog_priors = (
+            [item for item in raw_cp if isinstance(item, dict)]
+            if isinstance(raw_cp, list)
+            else []
+        )
         evals = _ro_list_evals(conn, tables)
         decisions = _ro_list_decisions(conn, tables)
         mirrors = _ro_list_mirrors(conn, tables)
@@ -1353,6 +1436,8 @@ def _load_lab_db_snapshot(
             "rounds": rounds,
             "diversity_pairs": diversity_pairs,
             "steering_notes": steering_notes,
+            "teacher_manifest": teacher_manifest,
+            "catalog_priors": catalog_priors,
             "best_eval": best_eval,
             "val_evals_used": val_evals_used,
             "baseline_evals_used": baseline_evals_used,
@@ -1834,6 +1919,12 @@ def _build_lab_summary_sync(paths: LabPaths) -> dict[str, Any]:
         anchors=snap.get("anchors"),
     )
 
+    eff_feedback = policy.feedback_mode if policy is not None else FeedbackMode.FULL
+    has_redacted = any(ev.redacted for ev in evals if ev.phase == "research")
+    ensembles = _ro_load_ensembles_for_web(
+        paths, feedback_mode=eff_feedback, has_redacted_evals=has_redacted
+    )
+
     return {
         "lab_id": lab_id,
         "policy": policy.model_dump(mode="json") if policy is not None else {},
@@ -1842,6 +1933,9 @@ def _build_lab_summary_sync(paths: LabPaths) -> dict[str, Any]:
         "integrity": integrity_out,
         "resources": resources,
         "portfolio": portfolio_summary,
+        "ensembles": ensembles,
+        "teacher_manifest": snap.get("teacher_manifest"),
+        "catalog_priors": snap.get("catalog_priors", []),
         "steering_note_count": len(steering_notes),
         "steering_notes": steering_notes,
         "val_evals_used": resources["val_evals_used"],
@@ -1915,6 +2009,7 @@ def _read_unredacted_ledger_sync(paths: LabPaths) -> dict[str, Any]:
             "pruned_round": b.pruned_round,
             "prune_rationale": b.prune_rationale,
             "parent_branch_id": b.parent_branch_id,
+            "secondary_parent_ids": list(b.secondary_parent_ids),
         }
         for b in branches
     }
@@ -4666,6 +4761,8 @@ def _load_ro_lab_data(
     rounds: list[RoundAllocation] = []
     diversity_pairs: list[dict[str, Any]] = []
     steering_notes: list[dict[str, Any]] = []
+    teacher_manifest: dict[str, Any] | None = None
+    catalog_priors: list[dict[str, Any]] = []
     eval_compute_cost = 0.0
     turns: list[dict[str, Any]] = []
     latest_ep: int | None = None
@@ -4678,6 +4775,12 @@ def _load_ro_lab_data(
             raw_db_anchors = _ro_get_meta(conn, tables, "anchors")
             if isinstance(raw_db_anchors, dict):
                 anchors = raw_db_anchors
+            raw_tm = _ro_get_meta(conn, tables, "teacher_manifest")
+            if isinstance(raw_tm, dict):
+                teacher_manifest = raw_tm
+            raw_cp = _ro_get_meta(conn, tables, "catalog_priors")
+            if isinstance(raw_cp, list):
+                catalog_priors = [item for item in raw_cp if isinstance(item, dict)]
 
             evals = _ro_list_evals(conn, tables)
             eval_compute_cost = _ro_unleased_eval_cost(conn, tables)
@@ -4782,6 +4885,9 @@ def _load_ro_lab_data(
             if isinstance(raw_anchors, dict):
                 anchors = raw_anchors
 
+    if teacher_manifest is None:
+        teacher_manifest = _ro_fallback_teacher_manifest(paths)
+
     all_leases, _live_leases, _lease_cost = _load_lab_leases(paths, lab_id)
 
     return {
@@ -4793,6 +4899,8 @@ def _load_ro_lab_data(
         "rounds": rounds,
         "diversity_pairs": diversity_pairs,
         "steering_notes": steering_notes,
+        "teacher_manifest": teacher_manifest,
+        "catalog_priors": catalog_priors,
         "eval_compute_cost": eval_compute_cost,
         "turns": turns,
         "latest_ep": latest_ep,
@@ -7951,6 +8059,11 @@ def _collect_live_state_sync(paths: LabPaths) -> dict[str, Any]:
     )
 
     capacity_wait = _read_capacity_wait_sync(paths)
+    eff_fb = policy.feedback_mode if policy is not None else FeedbackMode.FULL
+    has_redacted = any(ev.redacted for ev in evals if ev.phase == "research")
+    ensembles = _ro_load_ensembles_for_web(
+        paths, feedback_mode=eff_fb, has_redacted_evals=has_redacted
+    )
 
     return {
         "lab_id": lab_id,
@@ -7976,6 +8089,9 @@ def _collect_live_state_sync(paths: LabPaths) -> dict[str, Any]:
         "anchors": ro_data["anchors"],
         "diversity_pairs": ro_data["diversity_pairs"],
         "steering_notes": ro_data["steering_notes"],
+        "ensembles": ensembles,
+        "teacher_manifest": ro_data["teacher_manifest"],
+        "catalog_priors": ro_data["catalog_priors"],
         "capacity_wait": capacity_wait,
     }
 
@@ -8145,6 +8261,7 @@ def _build_live_payload_from_state(
                 "color_slot": branch.color_slot,
                 "color_hex": branch_color_hex(branch.color_slot),
                 "parent_branch_id": branch.parent_branch_id,
+                "secondary_parent_ids": list(branch.secondary_parent_ids),
                 "created_round": branch.created_round,
                 "pruned_round": branch.pruned_round,
                 "prune_rationale": branch.prune_rationale,
@@ -8185,6 +8302,9 @@ def _build_live_payload_from_state(
         "current_round": current_round,
         "max_parallel_branches": policy.max_parallel_branches if policy is not None else 1,
         "target_branches": policy.portfolio_branches if policy is not None else 1,
+        "portfolio_schedule": (
+            policy.portfolio_schedule.value if policy is not None else "sync"
+        ),
         "coordinator_active": coordinator_active,
         "palette": list(PORTFOLIO_PALETTE),
         "branches": portfolio_branches_out,
@@ -8286,6 +8406,9 @@ def _build_live_payload_from_state(
         "active_job": active_job,
         "training": training,
         "portfolio": portfolio_payload,
+        "ensembles": state.get("ensembles", []),
+        "teacher_manifest": state.get("teacher_manifest"),
+        "catalog_priors": state.get("catalog_priors", []),
         "steering_note_count": len(steering_notes),
         "steering_notes": steering_notes,
         "last_mirror": state["last_mirror"],

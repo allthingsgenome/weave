@@ -54,13 +54,13 @@ Weave integrates five modular components connected via lazy Python entry points:
 
 - **Compute Connectors (`weave.connectors`)** — Uniform 7-verb protocol across `local`, `colab`, and `ssh` (`SshTarget.from_env()`, defaulting to user-private `~/.weave_remote`) with warm GPU workers, single-container Colab batch GPU pool probing, detached remote supervision, chunked SHA-256 sync, periodic checkpoint mirroring with preemption recovery, native `colab usage` budget watchdogs, write-ahead global lease accounting (`~/.weave/global_leases.db`), and plugin hooks (`gpu_catalog`, Zone 2 `docs_path`) for custom backends.
 
-- **Agent Layer (`weave.agents`)** — Built-in FreeHand direct-API runtime (`freehand_api` for OpenAI, Anthropic, and Gemini) plus external CLI adapters (`agy`, `claude`, `codex`, `freehand`) supporting both single-branch research and Coordinator-directed **portfolio exploration** (`--branches >= 2`) with host-verified cross-branch evidence (`verified_evidence.md`), Zone 1 behavioral diversity metrics, continuous/episodic orchestration, and honest isolation-tier stamping.
+- **Agent Layer (`weave.agents`)** — Built-in FreeHand direct-API runtime (`freehand_api` for OpenAI, Anthropic, and Gemini) plus external CLI adapters (`agy`, `claude`, `codex`, `freehand`) supporting single-branch research and Coordinator-directed **portfolio exploration** (`--branches >= 2`, `--portfolio-schedule sync|async`, multi-parent `--parents` crossover forks, host-verified `verified_evidence.md`, Zone 1 behavioral diversity metrics, and honest isolation-tier stamping).
 
 - **Tasks (`weave.tasks`)** — Pluggable `TaskSpec` contract (`seq2function`, `seq2initiation`) pairing host-side split audits, clustered paired bootstrap, Scaled Benchmark Score (`SBS`), hard `eval_limits` (`metric_floors`/`metric_ceilings`/latency/checkpoint size), and Ladder/Thresholdout feedback gating with concise `<4 KB` agent briefs.
 
 - **3-Zone Sandbox (`weave.sandbox`)** — Fail-closed `bubblewrap` and `Apptainer` (`--sandbox-sif` / `WEAVE_SANDBOX_SIF`) isolation with private `/tmp`, `systemd-run` cgroup caps, read-only overmounted `/workspace/.git`, a domain-allowlisted host egress proxy, and a Zone 1 LLM credential relay.
 
-- **Research Lab (`weave.lab`)** — Per-campaign `LabDaemon` and `CampaignEngine` coordinating the UDS JSON-RPC broker, SQLite WAL state, dual raw/sanitized hash-chained ledgers, Zone 1 isolated git worktrees, live steering inbox (`weave steer` / `weave note`), and blinded Zone 3 / remote GPU grading.
+- **Research Lab (`weave.lab`)** — Per-campaign `LabDaemon` and `CampaignEngine` coordinating the UDS JSON-RPC broker, SQLite WAL state, dual raw/sanitized hash-chained ledgers, Zone 1 isolated git worktrees, live steering inbox (`weave steer` / `weave note`), host-only OOF-CV diversity ensembling (`weave ensemble`), Stage 2 teacher→student distillation (`weave init --teachers`), opt-in local prior architecture catalog (`weave catalog`), and blinded Zone 3 / remote GPU grading.
 
 ---
 
@@ -101,7 +101,7 @@ pixi run weave init \
   --max-ckpt-mb 512 \
   --metric-floor rc_consistency.pearson_r=0.80
 
-# Multi-branch portfolio exploration (--branches >= 2) or 1 bp seq2initiation (--task seq2initiation)
+# Multi-branch portfolio exploration (--branches >= 2, optional async slot-filling)
 pixi run weave init \
   --lab-id initiation-portfolio-v1 \
   --task seq2initiation \
@@ -111,6 +111,7 @@ pixi run weave init \
   --task-config preset=epic \
   --branches 4 \
   --max-parallel-branches 2 \
+  --portfolio-schedule async \
   --branch-spec "cnn: dilated residual CNN" \
   --branch-spec "unet: multiscale U-Net"
 ```
@@ -146,12 +147,22 @@ weave eval --checkpoint remote:/content/weave/checkpoints --backend colab --gpu 
 weave decide keep --eval-id 8 --promote --rationale "RC-equivariant head lifts validation r (+0.033)"
 ```
 
-### 4. Inspect, Report, Export, Sealed Test & Cleanup
+### 4. Ensemble, Distill, Catalog, Report & Sealed Test
 
 ```bash
 pixi run weave status --lab-id mpra-promoter-v1
 pixi run weave report --lab-id mpra-promoter-v1 --format both --out ./reports/mpra
 pixi run weave eval-test --lab-id mpra-promoter-v1 --eval-id 8
+
+# Host-only OOF-CV diversity ensembling & sealed ensemble replay:
+pixi run weave ensemble --lab-id mpra-promoter-v1 --method caruana --max-members 5
+pixi run weave eval-test --lab-id mpra-promoter-v1 --ensemble latest
+
+# Publish a sanitized architecture prior and launch a Stage 2 compact distilled student lab:
+pixi run weave catalog publish --lab-id mpra-promoter-v1 --tags mpra,cnn
+pixi run weave init --lab-id mpra-student-v1 --train /path/to/train.parquet --val /path/to/val.parquet \
+  --teachers mpra-promoter-v1 --catalog-priors auto --max-infer-s 10 --max-ckpt-mb 64
+
 pixi run weave export-submission --lab-id initiation-portfolio-v1 --eval-id 8 --template-bed /path/to/template.test.bed.gz --output submission.txt.gz
 pixi run weave reap
 ```
@@ -191,10 +202,12 @@ Open the printed tokenized `http://127.0.0.1:8765/?token=...` URL in your browse
 | `weave exec` | Agent | Run sync or detached compute jobs (`status`, `logs`, `cancel`, `--fresh-lease`) with checkpoint mirroring |
 | `weave eval` | Agent | Submit a checkpoint or predictions for blinded Zone 1/Zone 3 or remote evaluation |
 | `weave decide` | Agent | Record `keep`, `pivot`, `discard`, or `stop` with git checkpoint/rollback |
-| `weave portfolio` | Coordinator | Create/fork/prune branches, allocate rounds, and write shared findings via broker |
+| `weave portfolio` | Coordinator | Create/fork/crossover (`--parents`) or prune branches, allocate rounds, write shared findings |
+| `weave ensemble` | Host | Build SHA-256-verified OOF-CV diversity ensembles (`caruana`, `simplex`, `equal`) over archived val preds |
+| `weave catalog` | Host | Publish, list, inspect, and remove sanitized local prior architectures (`~/.weave/catalog/`) |
 | `weave note` | Host | Send an audited non-blocking human steering note to a live `LabDaemon` |
 | `weave steer` | Host | Send a steering note and/or monotonic budget/eval top-up to a live `LabDaemon` |
-| `weave eval-test` | Host | Replay an archived historical evaluation against sealed test and OOD suites |
+| `weave eval-test` | Host | Replay an archived evaluation (`--eval-id`) or ensemble (`--ensemble`) against sealed test/OOD suites |
 | `weave export-submission` | Host | Quantize, validate, and export EPIC `.txt.gz` (and optional `.bed.gz`) submissions |
 | `weave status` | Host / Agent | Show policy, anchors, best eval, budgets, leases, mirrors, and integrity |
 | `weave report` | Host | Export self-contained Markdown and/or JSON campaign reports |

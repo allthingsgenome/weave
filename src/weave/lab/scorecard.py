@@ -287,6 +287,7 @@ def build_portfolio_scorecard(
                 "architecture_family": br.architecture_family,
                 "state": br.state.value,
                 "parent_branch_id": br.parent_branch_id,
+                "secondary_parent_ids": list(br.secondary_parent_ids),
                 "rounds_allocated": len({a.round_id for a in b_allocs}),
                 "evals_used": b_evals_used,
                 "valid_evals": b_valid_evals,
@@ -348,11 +349,13 @@ def build_portfolio_scorecard(
     pruned_branches = sum(1 for br in branches if br.state == BranchState.PRUNED)
     completed_branches = sum(1 for br in branches if br.state == BranchState.COMPLETED)
     failed_branches = sum(1 for br in branches if br.state == BranchState.FAILED)
+    crossover_branches = sum(1 for br in branches if br.secondary_parent_ids)
 
     notes_total, notes_injected, mean_lag_s = _summarize_steering_notes(steering_notes)
 
     return {
         "score_metrics_redacted": score_metrics_redacted,
+        "portfolio_schedule": policy.portfolio_schedule.value,
         "budget_unit": policy.budget_unit,
         "primary_metric": primary_metric,
         "higher_is_better": higher_is_better,
@@ -365,6 +368,7 @@ def build_portfolio_scorecard(
             "pruned_branches": pruned_branches,
             "completed_branches": completed_branches,
             "failed_branches": failed_branches,
+            "crossover_branches": crossover_branches,
             "total_evals": total_evals,
             "valid_evals": len(valid_research_evals),
             "limit_violation_evals": limit_violation_evals,
@@ -391,6 +395,7 @@ def build_portfolio_scorecard(
             "pruned_branches": pruned_branches,
             "pruned_cost_share": _safe_div(pruned_cost, total_cost),
             "forked_branches": forked_branches,
+            "crossover_branches": crossover_branches,
             "forks_beating_parent": None if score_metrics_redacted else forks_beating_parent,
             "steering_notes_total": notes_total,
             "steering_notes_injected": notes_injected,

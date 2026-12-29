@@ -23,8 +23,9 @@ from rich.table import Table
 
 from weave.lab.catalog import CatalogEntry
 from weave.lab.db import EgressAuditRecord
+from weave.lab.distill import load_teacher_manifest
 from weave.lab.engine import BaselineSummary, CampaignSummary, _probe_control_sock_active
-from weave.lab.ensemble import EnsembleSpec
+from weave.lab.ensemble import EnsembleSpec, load_ensemble_spec
 from weave.lab.ledger import GENESIS_HASH, compute_entry_hash, verify_lab_integrity
 from weave.lab.pareto import compute_pareto_frontier
 from weave.lab.portfolio import build_portfolio_diversity, resolve_portfolio_winning_commit
@@ -1053,6 +1054,7 @@ def _build_host_portfolio_payload(
                 "color_slot": branch.color_slot,
                 "color_hex": branch_color_hex(branch.color_slot),
                 "parent_branch_id": branch.parent_branch_id,
+                "secondary_parent_ids": list(branch.secondary_parent_ids),
                 "base_commit": branch.base_commit,
                 "head_commit": branch.head_commit,
                 "best_eval_id": best_eval_id,
@@ -1117,6 +1119,7 @@ def _build_host_portfolio_payload(
         "current_round": max_round_id,
         "target_branches": int(policy.portfolio_branches),
         "max_parallel_branches": int(policy.max_parallel_branches),
+        "portfolio_schedule": policy.portfolio_schedule.value,
         "remaining_budget": remaining_budget,
         "remaining_evals": remaining_evals,
         "budget_unit": policy.budget_unit,
@@ -1192,6 +1195,82 @@ def _read_active_capacity_wait(paths: LabPaths, now_utc: datetime) -> dict[str, 
     return payload
 
 
+def _ro_load_ensembles(paths: LabPaths) -> list[dict[str, Any]]:
+    """Read and SHA-256-verify saved Zone 1 `EnsembleSpec` JSON files (newest first)."""
+    ens_dir = paths.ensembles_dir
+    if os.path.islink(ens_dir) or not ens_dir.is_dir():
+        return []
+    latest_id: str | None = None
+    latest_path = ens_dir / "latest.json"
+    if not os.path.islink(latest_path) and latest_path.is_file():
+        with contextlib.suppress(Exception):
+            latest_id = load_ensemble_spec(latest_path).ensemble_id
+
+    specs: list[EnsembleSpec] = []
+    seen_ids: set[str] = set()
+    with contextlib.suppress(OSError):
+        for entry in sorted(ens_dir.iterdir(), key=lambda p: p.name):
+            if entry.name == "latest.json" or entry.suffix != ".json":
+                continue
+            if os.path.islink(entry) or not entry.is_file():
+                continue
+            with contextlib.suppress(Exception):
+                spec = load_ensemble_spec(entry)
+                if spec.ensemble_id not in seen_ids:
+                    seen_ids.add(spec.ensemble_id)
+                    specs.append(spec)
+    specs.sort(key=lambda s: (s.created_at, s.ensemble_id), reverse=True)
+    results: list[dict[str, Any]] = []
+    for spec in specs:
+        dumped = spec.model_dump(mode="json")
+        dumped["is_latest"] = bool(latest_id is not None and spec.ensemble_id == latest_id)
+        results.append(dumped)
+    return results
+
+
+def _ro_load_breadth_meta(
+    paths: LabPaths,
+) -> tuple[dict[str, Any] | None, list[dict[str, Any]]]:
+    """Read optional Stage 2 `teacher_manifest` and staged `catalog_priors` metadata."""
+    teacher_manifest: dict[str, Any] | None = None
+    catalog_priors: list[dict[str, Any]] = []
+    conn = _open_ro_sqlite(paths.db_path)
+    if conn is not None:
+        try:
+            tables = _ro_table_names(conn)
+            if "campaign_meta" in tables:
+                for key in ("teacher_manifest", "catalog_priors"):
+                    row = conn.execute(
+                        "SELECT value_json FROM campaign_meta WHERE key = ?",
+                        (key,),
+                    ).fetchone()
+                    if row is None:
+                        continue
+                    with contextlib.suppress(Exception):
+                        parsed = json.loads(str(row["value_json"]))
+                        if key == "teacher_manifest" and isinstance(parsed, dict):
+                            teacher_manifest = parsed
+                        elif key == "catalog_priors" and isinstance(parsed, list):
+                            catalog_priors = [
+                                item for item in parsed if isinstance(item, dict)
+                            ]
+        except sqlite3.Error:
+            pass
+        finally:
+            conn.close()
+
+    if teacher_manifest is None:
+        for cand in (
+            paths.lab_home / "public" / "teacher_manifest.json",
+            paths.lab_home / "public" / "train" / "teacher_manifest.json",
+        ):
+            if not os.path.islink(cand) and cand.is_file():
+                with contextlib.suppress(Exception):
+                    teacher_manifest = load_teacher_manifest(cand).model_dump(mode="json")
+                    break
+    return teacher_manifest, catalog_priors
+
+
 def build_lab_status_payload(paths: LabPaths) -> dict[str, Any]:
     """Build complete Zone 1 status snapshot for `weave status`."""
     policy, integrity = _verify_lab_integrity_ro(paths)
@@ -1237,6 +1316,9 @@ def build_lab_status_payload(paths: LabPaths) -> dict[str, Any]:
         if ttl_fields["ttl_warning"]:
             ttl_warnings.append(str(ttl_fields["ttl_warning"]))
 
+    ensembles = _ro_load_ensembles(paths)
+    teacher_manifest, catalog_priors = _ro_load_breadth_meta(paths)
+
     payload: dict[str, Any] = {
         "source": "host_zone1",
         "lab_id": policy.lab_id,
@@ -1267,6 +1349,9 @@ def build_lab_status_payload(paths: LabPaths) -> dict[str, Any]:
         "best_sbs": best_eval.sbs_score if best_eval is not None else None,
         "best_eval": best_eval.model_dump(mode="json") if best_eval is not None else None,
         "anchors": anchors,
+        "ensembles": ensembles,
+        "teacher_manifest": teacher_manifest,
+        "catalog_priors": catalog_priors,
         "active_leases": active_lease_dicts,
         "capacity_wait": capacity_wait,
         "ttl_warnings": ttl_warnings,
@@ -1499,7 +1584,8 @@ def render_campaign_report_markdown(report: Mapping[str, Any]) -> str:
                 (
                     f"- Round: `{portfolio.get('current_round', 0)}` | "
                     f"Branches: `{len(p_branches)} / {target_n}` | "
-                    f"Max Parallel: `{portfolio.get('max_parallel_branches', 1)}`"
+                    f"Max Parallel: `{portfolio.get('max_parallel_branches', 1)}` | "
+                    f"Schedule: `{portfolio.get('portfolio_schedule') or 'sync'}`"
                 ),
                 "",
             ]
@@ -1516,6 +1602,13 @@ def render_campaign_report_markdown(report: Mapping[str, Any]) -> str:
                 bid = str(br.get("branch_id") or "-").replace("|", "\\|")
                 bname = str(br.get("display_name") or bid).replace("|", "\\|")
                 bfam = str(br.get("architecture_family") or "-").replace("|", "\\|")
+                sec_parents = [
+                    str(s).replace("|", "\\|")
+                    for s in (br.get("secondary_parent_ids") or [])
+                    if s
+                ]
+                if sec_parents:
+                    bfam = f"{bfam} (+{','.join(sec_parents)})"
                 bstate = str(br.get("state") or "-")
                 bround = _resolve_branch_round(br)
                 best_id = br.get("best_eval_id")
@@ -1615,7 +1708,8 @@ def render_campaign_report_markdown(report: Mapping[str, Any]) -> str:
             f"- Coordinator: pruned=`{sc_coord.get('pruned_branches', 0)}` "
             f"(cost share `{pruned_share_txt}`), "
             f"forked=`{sc_coord.get('forked_branches', 0)}` "
-            f"(beating parent: `{forks_beating_txt}`), "
+            f"(crossover=`{sc_coord.get('crossover_branches', 0)}`, "
+            f"beating parent: `{forks_beating_txt}`), "
             f"steering notes (coordinator-injected)=`{notes_injected}/{notes_total}` "
             f"(mean lag `{_fmt_num(sc_coord.get('mean_steering_lag_s'), precision=3)}s`)"
             f"{mirror_note}"
@@ -1645,6 +1739,70 @@ def render_campaign_report_markdown(report: Mapping[str, Any]) -> str:
                     f"{kpd} | {b_row.get('limit_violation_count', 0)} | "
                     f"{_fmt_num(b_row.get('fork_delta_vs_parent'), precision=4)} |"
                 )
+
+    report_ensembles = [
+        e for e in (report.get("ensembles") or []) if isinstance(e, Mapping)
+    ]
+    if report_ensembles:
+        lines.extend(
+            [
+                "",
+                "## Diversity Ensembles",
+                "",
+                "| Ensemble ID | Method | Members | OOF-CV Score | Gain vs Best Single "
+                "| Mean Error Corr | Infer (s) | Ckpt (MiB) |",
+                "| :--- | :--- | :--- | ---: | ---: | ---: | ---: | ---: |",
+            ]
+        )
+        for ens in report_ensembles:
+            eid_txt = str(ens.get("ensemble_id") or "-").replace("|", "\\|")
+            if ens.get("is_latest"):
+                eid_txt = f"{eid_txt} (latest)"
+            members_raw = [
+                m for m in (ens.get("members") or []) if isinstance(m, Mapping)
+            ]
+            members_txt = ", ".join(
+                f"#{m.get('eval_id')} ({_fmt_num(m.get('weight'), precision=2)})"
+                for m in members_raw
+            ) or "-"
+            gain_val = ens.get("val_gain_over_best_single")
+            gain_txt = (
+                f"{float(gain_val):+.5g}"
+                if isinstance(gain_val, (int, float))
+                and not isinstance(gain_val, bool)
+                and math.isfinite(float(gain_val))
+                else "-"
+            )
+            lines.append(
+                f"| `{eid_txt}` | `{ens.get('method') or '-'}` | {members_txt} | "
+                f"{_fmt_num(ens.get('val_cv_score'), precision=6)} | {gain_txt} | "
+                f"{_fmt_num(ens.get('mean_pairwise_error_corr'), precision=4)} | "
+                f"{_fmt_num(ens.get('total_infer_s'), precision=4)} | "
+                f"{_fmt_num(ens.get('total_ckpt_mb'), precision=4)} |"
+            )
+
+    t_manifest = report.get("teacher_manifest")
+    c_priors = [p for p in (report.get("catalog_priors") or []) if isinstance(p, Mapping)]
+    if isinstance(t_manifest, Mapping) or c_priors:
+        lines.extend(["", "## Distillation & Prior Architecture Provenance", ""])
+        if isinstance(t_manifest, Mapping):
+            t_eids = ", ".join(f"#{x}" for x in (t_manifest.get("teacher_eval_ids") or []))
+            t_rows = t_manifest.get("n_rows", 0)
+            lines.append(
+                f"- **Stage 2 Teachers:** `{t_manifest.get('n_teachers', 0)}` teacher(s) "
+                f"from `{t_manifest.get('source_lab_id', '-')}` "
+                f"(ensemble `{t_manifest.get('source_ensemble_id', '-')}`, "
+                f"evals {t_eids or '-'}) -> `{t_manifest.get('targets_file', '-')}` "
+                f"({t_rows} train rows)"
+            )
+        if c_priors:
+            prior_labels = ", ".join(
+                f"`{p.get('entry_id')}` "
+                f"({p.get('architecture_family') or p.get('task_name') or '-'})"
+                for p in c_priors
+                if p.get("entry_id")
+            )
+            lines.append(f"- **Staged Catalog Priors (`/lab/priors/`):** {prior_labels}")
 
     lines.extend(["", "## Evaluation & Decision Trajectory", ""])
     if evals:
@@ -1885,6 +2043,9 @@ def render_portfolio_table(
     max_parallel = portfolio_data.get("max_parallel_branches")
     if max_parallel is not None:
         meta_parts.append(f"max parallel {max_parallel}")
+    schedule = portfolio_data.get("portfolio_schedule")
+    if isinstance(schedule, str) and schedule.strip() and schedule.strip().lower() != "sync":
+        meta_parts.append(f"schedule {schedule.strip().lower()}")
     title = f"Portfolio Branches ({', '.join(meta_parts)})" if meta_parts else "Portfolio Branches"
 
     table = Table(title=title)
@@ -1918,6 +2079,9 @@ def render_portfolio_table(
         branch_id = str(branch.get("branch_id") or "-")
         display_name = str(branch.get("display_name") or branch_id)
         family = str(branch.get("architecture_family") or "-")
+        sec_parents = [str(s) for s in (branch.get("secondary_parent_ids") or []) if s]
+        if sec_parents:
+            family = f"{family} (+{','.join(sec_parents)})"
         state_txt = _style_branch_state(str(branch.get("state") or "-"))
         round_txt = _resolve_branch_round(branch)
 
@@ -2180,6 +2344,37 @@ def render_status_panel(console: Console, status: Mapping[str, Any]) -> None:
 
     if status.get("head_commit"):
         table.add_row("Git HEAD", str(status["head_commit"])[:12])
+
+    st_ensembles = [e for e in (status.get("ensembles") or []) if isinstance(e, Mapping)]
+    if st_ensembles:
+        latest_ens = next((e for e in st_ensembles if e.get("is_latest")), st_ensembles[0])
+        gain_v = latest_ens.get("val_gain_over_best_single")
+        gain_part = (
+            f", gain={float(gain_v):+.5g}"
+            if isinstance(gain_v, (int, float))
+            and not isinstance(gain_v, bool)
+            and math.isfinite(float(gain_v))
+            else ""
+        )
+        table.add_row(
+            "Ensembles",
+            f"{len(st_ensembles)} saved (latest: {latest_ens.get('ensemble_id')} "
+            f"[{latest_ens.get('method', '-')}], "
+            f"OOF-CV={_fmt_num(latest_ens.get('val_cv_score'), precision=6)}{gain_part})",
+        )
+
+    st_teachers = status.get("teacher_manifest")
+    if isinstance(st_teachers, Mapping):
+        table.add_row(
+            "Stage 2 Teachers",
+            f"{st_teachers.get('n_teachers', 0)} teacher(s) from "
+            f"{st_teachers.get('source_lab_id', '-')} -> {st_teachers.get('targets_file', '-')}",
+        )
+
+    st_priors = [p for p in (status.get("catalog_priors") or []) if isinstance(p, Mapping)]
+    if st_priors:
+        pids = [str(p.get("entry_id")) for p in st_priors if p.get("entry_id")]
+        table.add_row("Catalog Priors", f"{len(pids)} staged ({', '.join(pids)})")
 
     branch_info = status.get("branch")
     if isinstance(branch_info, Mapping):

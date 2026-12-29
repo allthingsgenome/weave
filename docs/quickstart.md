@@ -179,6 +179,7 @@ pixi run weave init \
   --max-val-evals 12 \
   --branches 3 \
   --max-parallel-branches 2 \
+  --portfolio-schedule async \
   --branch-spec "kmer: regularized k-mer ridge/GBM model" \
   --branch-spec "cnn: reverse-complement equivariant 1D CNN" \
   --branch-spec "hybrid: motif-stem + residual dilated blocks"
@@ -189,5 +190,41 @@ pixi run weave run \
   --max-parallel-branches 2 \
   --web
 ```
+
+In portfolio mode, `--portfolio-schedule async` refills freed slots immediately without waiting for slow siblings, and the Coordinator can fork multi-parent crossovers via `weave portfolio create-branch --parents primary,secondary` (mounting secondary parents read-only at `/lab/parents/<id>/`).
+
+---
+
+## 8. Ensembling, Stage 2 Distillation & Local Prior Catalog
+
+After a portfolio (or single-branch) campaign produces diverse models, you can blend them strictly in Zone 1, replay the ensemble on sealed test data, publish sanitized winning code to your local prior catalog, and distill the ensemble into a compact Stage 2 student:
+
+```bash
+# 1. Host-only OOF-CV diversity ensembling (caruana | simplex | equal)
+pixi run weave ensemble --lab-id demo-portfolio --method caruana --max-members 5
+
+# 2. Replay the full ensemble inside Zone 3 on sealed held-out test / OOD suites
+pixi run weave eval-test --lab-id demo-portfolio --ensemble latest
+
+# 3. Publish a sanitized code prior (no weights, datasets, or secrets) to ~/.weave/catalog/
+pixi run weave catalog publish --lab-id demo-portfolio --tags seq2function,cnn
+pixi run weave catalog list --task seq2function
+
+# 4. Initialize a Stage 2 compact student lab with teacher soft targets (public train ONLY)
+#    and read-only staged catalog priors at /lab/priors/INDEX.md
+pixi run weave init \
+  --lab-id demo-student \
+  --task seq2function \
+  --train ./demo_data/train.parquet \
+  --val ./demo_data/val.parquet \
+  --test ./demo_data/test.parquet \
+  --target-cols activity \
+  --teachers demo-portfolio \
+  --catalog-priors auto \
+  --max-infer-s 10 \
+  --max-ckpt-mb 64
+```
+
+*(For GPU teacher inference during Stage 2 init, pass `--teacher-backend colab --teacher-gpu L4` or `--teacher-backend ssh`.)*
 
 See [Remote Compute & HPC Setup](remote-compute.md) to add Colab or SSH GPUs, or [Authoring Custom Tasks](custom-tasks.md) to plug in your own benchmark.

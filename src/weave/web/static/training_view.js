@@ -1859,6 +1859,14 @@ export function renderPortfolioScorecardPanel(
   title.textContent = "Portfolio Efficiency Scorecard";
   header.appendChild(title);
 
+  if (sc.portfolio_schedule === "async") {
+    const schedBadge = doc.createElement("span");
+    schedBadge.className = "schedule-async-badge";
+    schedBadge.textContent = "ASYNC";
+    schedBadge.title = "Continuous slot-filling async portfolio scheduler";
+    header.appendChild(schedBadge);
+  }
+
   if (scorecardState.redacted) {
     const badge = doc.createElement("span");
     badge.className = "diversity-redacted-badge";
@@ -1951,8 +1959,21 @@ export function renderPortfolioScorecardPanel(
     rowTh.setAttribute("scope", "row");
     rowTh.className = "scorecard-row-th";
     const label = row.display_name || row.branch_id || "-";
-    rowTh.title = label;
-    rowTh.textContent = shortBranchName(label, 14);
+    const secParents = Array.isArray(row.secondary_parent_ids)
+      ? row.secondary_parent_ids.filter(Boolean)
+      : [];
+    if (secParents.length > 0) {
+      const parentChain = [row.parent_branch_id, ...secParents].filter(Boolean).join(" + ");
+      rowTh.title = `${label} (crossover: ${parentChain})`;
+      rowTh.textContent = shortBranchName(label, 12);
+      const xBadge = doc.createElement("span");
+      xBadge.className = "crossover-badge";
+      xBadge.textContent = `×${secParents.length + (row.parent_branch_id ? 1 : 0)}`;
+      rowTh.appendChild(xBadge);
+    } else {
+      rowTh.title = label;
+      rowTh.textContent = shortBranchName(label, 14);
+    }
     tr.appendChild(rowTh);
 
     const kpd = `${row.keep_count ?? 0}/${row.pivot_count ?? 0}/${row.discard_count ?? 0}`;
@@ -1992,6 +2013,147 @@ export function renderPortfolioScorecardPanel(
   table.append(thead, tbody);
   tableWrap.appendChild(table);
   panelEl.appendChild(tableWrap);
+}
+
+export function computeBreadthPanelState(live, summary) {
+  const ensembles =
+    live && Array.isArray(live.ensembles) && live.ensembles.length > 0
+      ? live.ensembles
+      : summary && Array.isArray(summary.ensembles)
+        ? summary.ensembles
+        : [];
+  const teacherManifest =
+    live && live.teacher_manifest && typeof live.teacher_manifest === "object"
+      ? live.teacher_manifest
+      : summary && summary.teacher_manifest && typeof summary.teacher_manifest === "object"
+        ? summary.teacher_manifest
+        : null;
+  const catalogPriors =
+    live && Array.isArray(live.catalog_priors) && live.catalog_priors.length > 0
+      ? live.catalog_priors
+      : summary && Array.isArray(summary.catalog_priors)
+        ? summary.catalog_priors
+        : [];
+  const visible = ensembles.length > 0 || teacherManifest !== null || catalogPriors.length > 0;
+  return { visible, ensembles, teacherManifest, catalogPriors };
+}
+
+export function renderBreadthPanel(
+  panelEl,
+  breadthState,
+  { doc = typeof document !== "undefined" ? document : null } = {}
+) {
+  if (!panelEl || !doc) return;
+  if (!breadthState || !breadthState.visible) {
+    panelEl.hidden = true;
+    panelEl.replaceChildren();
+    return;
+  }
+
+  const ensembles = Array.isArray(breadthState.ensembles) ? breadthState.ensembles : [];
+  const tm = breadthState.teacherManifest;
+  const priors = Array.isArray(breadthState.catalogPriors) ? breadthState.catalogPriors : [];
+
+  panelEl.hidden = false;
+  panelEl.replaceChildren();
+
+  const header = doc.createElement("div");
+  header.className = "diversity-panel-header";
+  const title = doc.createElement("span");
+  title.className = "diversity-panel-title";
+  title.textContent = "Ensembles, Distillation & Priors";
+  header.appendChild(title);
+  panelEl.appendChild(header);
+
+  if (tm || priors.length > 0) {
+    const strip = doc.createElement("div");
+    strip.className = "scorecard-kpi-strip";
+    if (tm) {
+      const chip = doc.createElement("div");
+      chip.className = "scorecard-kpi-chip";
+      const kEl = doc.createElement("span");
+      kEl.className = "scorecard-kpi-label";
+      kEl.textContent = "Stage 2 Teachers";
+      const vEl = doc.createElement("span");
+      vEl.className = "scorecard-kpi-value";
+      vEl.textContent = `${tm.n_teachers ?? 0} from ${tm.source_lab_id || "-"} (${tm.n_rows ?? 0} train rows)`;
+      chip.append(kEl, vEl);
+      strip.appendChild(chip);
+    }
+    if (priors.length > 0) {
+      const chip = doc.createElement("div");
+      chip.className = "scorecard-kpi-chip";
+      const kEl = doc.createElement("span");
+      kEl.className = "scorecard-kpi-label";
+      kEl.textContent = "Catalog Priors";
+      const vEl = doc.createElement("span");
+      vEl.className = "scorecard-kpi-value";
+      const ids = priors.map((p) => p && p.entry_id).filter(Boolean);
+      vEl.textContent = ids.length > 0 ? ids.join(", ") : `${priors.length} staged`;
+      chip.append(kEl, vEl);
+      strip.appendChild(chip);
+    }
+    panelEl.appendChild(strip);
+  }
+
+  if (ensembles.length > 0) {
+    const tableWrap = doc.createElement("div");
+    tableWrap.className = "scorecard-table-wrap";
+    tableWrap.tabIndex = 0;
+    tableWrap.setAttribute("role", "region");
+    tableWrap.setAttribute("aria-label", "Saved diversity ensembles");
+
+    const table = doc.createElement("table");
+    table.className = "scorecard-table";
+
+    const thead = doc.createElement("thead");
+    const headRow = doc.createElement("tr");
+    for (const col of ["Ensemble", "Method", "Members", "OOF-CV", "Gain", "Corr", "Infer (s)"]) {
+      const th = doc.createElement("th");
+      th.setAttribute("scope", "col");
+      th.textContent = col;
+      headRow.appendChild(th);
+    }
+    thead.appendChild(headRow);
+
+    const tbody = doc.createElement("tbody");
+    for (const ens of ensembles) {
+      const tr = doc.createElement("tr");
+      const rowTh = doc.createElement("th");
+      rowTh.setAttribute("scope", "row");
+      rowTh.className = "scorecard-row-th";
+      const ensId = String(ens.ensemble_id || "-");
+      rowTh.title = ensId;
+      rowTh.textContent = ens.is_latest ? `${shortBranchName(ensId, 16)} ★` : shortBranchName(ensId, 18);
+      tr.appendChild(rowTh);
+
+      const members = Array.isArray(ens.members) ? ens.members : [];
+      const memberStr = members.map((m) => `#${m.eval_id}`).join(", ") || "-";
+      const redacted = Boolean(ens.redacted);
+      const gainStr = redacted
+        ? "REDACTED"
+        : isFiniteNum(ens.val_gain_over_best_single)
+          ? `${ens.val_gain_over_best_single >= 0 ? "+" : ""}${fmtScorecardNum(ens.val_gain_over_best_single, 4)}`
+          : "-";
+      const vals = [
+        String(ens.method || "-"),
+        memberStr,
+        redacted ? "REDACTED" : fmtScorecardNum(ens.val_cv_score, 5),
+        gainStr,
+        redacted ? "REDACTED" : fmtScorecardNum(ens.mean_pairwise_error_corr, 3),
+        fmtScorecardNum(ens.total_infer_s, 3),
+      ];
+      for (const val of vals) {
+        const td = doc.createElement("td");
+        td.textContent = val;
+        tr.appendChild(td);
+      }
+      tbody.appendChild(tr);
+    }
+    table.append(thead, tbody);
+    tableWrap.appendChild(table);
+    panelEl.appendChild(tableWrap);
+  }
 }
 
 export function createTrainingView(hostEl) {
@@ -2128,7 +2290,13 @@ export function createTrainingView(hostEl) {
   scorecardPanel.setAttribute("aria-label", "Portfolio efficiency scorecard");
   scorecardPanel.hidden = true;
 
-  portfolioPanelsGrid.append(diversityPanel, scorecardPanel);
+  const breadthPanel = document.createElement("aside");
+  breadthPanel.className = "portfolio-breadth-panel";
+  breadthPanel.dataset.role = "portfolio-breadth-panel";
+  breadthPanel.setAttribute("aria-label", "Diversity ensembles, distillation and catalog priors");
+  breadthPanel.hidden = true;
+
+  portfolioPanelsGrid.append(diversityPanel, scorecardPanel, breadthPanel);
   stage.append(canvas, svg, portfolioControls, progressStack, bottomProgressStack, tooltip);
   hostEl.replaceChildren(stage, portfolioPanelsGrid);
 
@@ -2360,7 +2528,10 @@ export function createTrainingView(hostEl) {
     renderPortfolioDiversityPanel(diversityPanel, diversityState, { doc: document });
     const scorecardState = computePortfolioScorecardState(live, summary);
     renderPortfolioScorecardPanel(scorecardPanel, scorecardState, { doc: document });
-    portfolioPanelsGrid.hidden = diversityPanel.hidden && scorecardPanel.hidden;
+    const breadthState = computeBreadthPanelState(live, summary);
+    renderBreadthPanel(breadthPanel, breadthState, { doc: document });
+    portfolioPanelsGrid.hidden =
+      diversityPanel.hidden && scorecardPanel.hidden && breadthPanel.hidden;
 
     const gridCount = 4;
     const hasLoss = trainData.hasLoss;
@@ -3312,7 +3483,9 @@ export function createTrainingView(hostEl) {
     branchPillsEl.replaceChildren();
     renderPortfolioDiversityPanel(diversityPanel, { visible: false }, { doc: document });
     renderPortfolioScorecardPanel(scorecardPanel, { visible: false }, { doc: document });
-    portfolioPanelsGrid.hidden = true;
+    const breadthState = computeBreadthPanelState(live, summary);
+    renderBreadthPanel(breadthPanel, breadthState, { doc: document });
+    portfolioPanelsGrid.hidden = breadthPanel.hidden;
 
     // Training loss & local metric series
     const stepPoints = Array.isArray(training.step_points) ? training.step_points : [];

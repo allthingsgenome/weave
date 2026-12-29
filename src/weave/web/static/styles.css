@@ -707,7 +707,8 @@ body[data-section]:not([data-section="home"]) {
 }
 
 .portfolio-diversity-panel,
-.portfolio-scorecard-panel {
+.portfolio-scorecard-panel,
+.portfolio-breadth-panel {
   display: flex;
   flex-direction: column;
   gap: 10px;
@@ -721,8 +722,23 @@ body[data-section]:not([data-section="home"]) {
 }
 
 .portfolio-diversity-panel[hidden],
-.portfolio-scorecard-panel[hidden] {
+.portfolio-scorecard-panel[hidden],
+.portfolio-breadth-panel[hidden] {
   display: none;
+}
+
+.schedule-async-badge,
+.crossover-badge {
+  display: inline-block;
+  margin-inline-start: 6px;
+  padding: 1px 5px;
+  border-radius: 4px;
+  font-size: 0.68rem;
+  font-weight: 600;
+  letter-spacing: 0.04em;
+  border: 1px solid var(--rule-panel);
+  background: rgba(100, 181, 246, 0.14);
+  color: var(--accent, #7dd3fc);
 }
 
 .scorecard-kpi-strip {

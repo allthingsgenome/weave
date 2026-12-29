@@ -150,7 +150,8 @@ def render_verified_evidence_markdown(
         "",
         (
             f"- **Round:** `{current_round}` | **Primary Metric:** `{policy.primary_metric}` "
-            f"({direction}) | **Feedback Mode:** `{policy.feedback_mode.value}`"
+            f"({direction}) | **Feedback Mode:** `{policy.feedback_mode.value}` | "
+            f"**Schedule:** `{policy.portfolio_schedule.value}`"
         ),
     ]
 
@@ -187,14 +188,28 @@ def render_verified_evidence_markdown(
 
     lines.extend(["", "## Branch Standings", ""])
     if branches:
-        lines.extend(
-            [
-                "| Branch | Family | State | Best Eval | Score | 95% CI vs Base | Infer (s) "
-                "| Ckpt (MiB) | Pareto | Commit | Evals | Cost | Flags |",
-                "| :--- | :--- | :--- | ---: | ---: | :--- | ---: | ---: | :--- | :--- "
-                "| ---: | ---: | :--- |",
-            ]
+        has_any_parents = any(
+            br.parent_branch_id is not None or bool(br.secondary_parent_ids)
+            for br in branches
         )
+        if has_any_parents:
+            lines.extend(
+                [
+                    "| Branch | Family | Parents | State | Best Eval | Score | 95% CI vs Base "
+                    "| Infer (s) | Ckpt (MiB) | Pareto | Commit | Evals | Cost | Flags |",
+                    "| :--- | :--- | :--- | :--- | ---: | ---: | :--- | ---: | ---: | :--- | :--- "
+                    "| ---: | ---: | :--- |",
+                ]
+            )
+        else:
+            lines.extend(
+                [
+                    "| Branch | Family | State | Best Eval | Score | 95% CI vs Base | Infer (s) "
+                    "| Ckpt (MiB) | Pareto | Commit | Evals | Cost | Flags |",
+                    "| :--- | :--- | :--- | ---: | ---: | :--- | ---: | ---: | :--- | :--- "
+                    "| ---: | ---: | :--- |",
+                ]
+            )
         for br in branches:
             b_evals = evals_by_branch.get(br.branch_id, [])
             best_ev: EvalReceipt | None = (
@@ -225,11 +240,25 @@ def render_verified_evidence_markdown(
             )
             bid = br.branch_id.replace("|", "\\|")
             fam = br.architecture_family.replace("|", "\\|")
-            lines.append(
-                f"| `{bid}` | `{fam}` | `{br.state.value}` | {best_id_txt} | {score_txt} "
-                f"| {ci_txt} | {infer_txt} | {ckpt_txt} | {pareto_txt} | {commit_txt} "
-                f"| {br.evals_used} | {_fmt_num(br.cumulative_cost, precision=4)} | {flags_txt} |"
-            )
+            cost_txt = _fmt_num(br.cumulative_cost, precision=4)
+            if has_any_parents:
+                parent_parts: list[str] = []
+                if br.parent_branch_id:
+                    parent_parts.append(f"`{br.parent_branch_id.replace('|', '\\|')}`")
+                for sp in br.secondary_parent_ids:
+                    parent_parts.append(f"+`{sp.replace('|', '\\|')}`")
+                parents_txt = " ".join(parent_parts) if parent_parts else "-"
+                lines.append(
+                    f"| `{bid}` | `{fam}` | {parents_txt} | `{br.state.value}` | {best_id_txt} "
+                    f"| {score_txt} | {ci_txt} | {infer_txt} | {ckpt_txt} | {pareto_txt} "
+                    f"| {commit_txt} | {br.evals_used} | {cost_txt} | {flags_txt} |"
+                )
+            else:
+                lines.append(
+                    f"| `{bid}` | `{fam}` | `{br.state.value}` | {best_id_txt} | {score_txt} "
+                    f"| {ci_txt} | {infer_txt} | {ckpt_txt} | {pareto_txt} | {commit_txt} "
+                    f"| {br.evals_used} | {cost_txt} | {flags_txt} |"
+                )
     else:
         lines.append("_No branches created yet._")
 
