@@ -203,7 +203,7 @@ def test_cli_init_portfolio_flags_and_validation(sandbox_tmp_dir: Path) -> None:
         ),
         (
             "bad-too-many-branches",
-            ["--branches", "17"],
+            ["--branches", "65"],
         ),
     ]
     for bad_id, extra_args in invalid_cases:

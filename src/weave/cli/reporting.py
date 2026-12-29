@@ -21,8 +21,10 @@ from rich.console import Console
 from rich.panel import Panel
 from rich.table import Table
 
+from weave.lab.catalog import CatalogEntry
 from weave.lab.db import EgressAuditRecord
 from weave.lab.engine import BaselineSummary, CampaignSummary, _probe_control_sock_active
+from weave.lab.ensemble import EnsembleSpec
 from weave.lab.ledger import GENESIS_HASH, compute_entry_hash, verify_lab_integrity
 from weave.lab.pareto import compute_pareto_frontier
 from weave.lab.portfolio import build_portfolio_diversity, resolve_portfolio_winning_commit
@@ -1745,6 +1747,8 @@ def render_init_summary(
     anchors: Mapping[str, Any],
     head_commit: str,
     attached_from: Path | None,
+    teacher_manifest: Mapping[str, Any] | None = None,
+    catalog_priors: Sequence[Mapping[str, Any]] | None = None,
 ) -> None:
     """Print Rich summary table after `weave init`."""
     table = Table(title=f"Weave Lab Initialized: {policy.lab_id}", show_header=False)
@@ -1784,10 +1788,25 @@ def render_init_summary(
             "Exploration Mode",
             f"portfolio ({policy.portfolio_branches} branches, "
             f"max_parallel={policy.max_parallel_branches}, "
+            f"schedule={policy.portfolio_schedule.value}, "
             f"shared_eda={'yes' if policy.shared_eda_enabled else 'no'})",
         )
         if policy.portfolio_branch_specs:
             table.add_row("Branch Specs", "; ".join(policy.portfolio_branch_specs))
+    if teacher_manifest is not None:
+        table.add_row(
+            "Stage 2 Teachers",
+            f"{teacher_manifest.get('n_teachers', 0)} teacher(s) from "
+            f"{teacher_manifest.get('source_lab_id', '?')} "
+            f"({teacher_manifest.get('source_ensemble_id', '?')}) -> "
+            f"{teacher_manifest.get('targets_file', '-')}",
+        )
+    if catalog_priors:
+        prior_ids = [str(p.get("entry_id") or "") for p in catalog_priors if p.get("entry_id")]
+        table.add_row(
+            "Catalog Priors",
+            f"{len(prior_ids)} staged at /lab/priors/ ({', '.join(prior_ids)})",
+        )
     console.print(table)
 
 
@@ -2390,6 +2409,168 @@ def render_sealed_test_report(console: Console, result: Mapping[str, Any]) -> No
     console.print(table)
 
 
+def render_ensemble_spec(console: Console, spec: EnsembleSpec) -> None:
+    """Render Rich summary and member weights table for `weave ensemble`."""
+    summary = Table(
+        title=f"Diversity Ensemble: {spec.ensemble_id} ({spec.method})", show_header=False
+    )
+    summary.add_column("Field", style="bold cyan")
+    summary.add_column("Value")
+    summary.add_row("Lab ID", spec.lab_id)
+    summary.add_row("Task / Metric", f"{spec.task_name} / {spec.primary_metric}")
+    summary.add_row("OOF-CV Val Score", _fmt_num(spec.val_cv_score, precision=6))
+    summary.add_row("In-Sample Val Score", _fmt_num(spec.val_in_sample_score, precision=6))
+    summary.add_row(
+        "Best Single Member",
+        f"eval #{spec.best_single_eval_id} ({_fmt_num(spec.best_single_val_score, precision=6)})",
+    )
+    gain = spec.val_gain_over_best_single
+    gain_txt = f"{gain:+.6g}" if isinstance(gain, float) and math.isfinite(gain) else "-"
+    summary.add_row("Val CV Gain vs Best Single", gain_txt)
+    summary.add_row(
+        "Mean Pairwise Error Corr",
+        _fmt_num(spec.mean_pairwise_error_corr, precision=4),
+    )
+    summary.add_row(
+        "Total Infer / Ckpt",
+        f"{_fmt_num(spec.total_infer_s, precision=4)} s / "
+        f"{_fmt_num(spec.total_ckpt_mb, precision=4)} MiB",
+    )
+    summary.add_row("Spec SHA-256", spec.spec_sha256[:16] + "...")
+    console.print(summary)
+
+    members_table = Table(title="Ensemble Members")
+    members_table.add_column("Eval ID", justify="right", style="bold cyan")
+    members_table.add_column("Branch")
+    members_table.add_column("Weight", justify="right")
+    members_table.add_column("Val Score", justify="right")
+    members_table.add_column("Infer (s)", justify="right")
+    members_table.add_column("Ckpt (MiB)", justify="right")
+    for m in spec.members:
+        members_table.add_row(
+            f"#{m.eval_id}",
+            m.branch_id or "-",
+            f"{m.weight:.4f}",
+            _fmt_num(m.val_primary_score, precision=6),
+            _fmt_num(m.infer_s, precision=4),
+            _fmt_num(m.ckpt_mb, precision=4),
+        )
+    console.print(members_table)
+
+
+def render_sealed_ensemble_report(console: Console, result: Mapping[str, Any]) -> None:
+    """Render Rich summary table for host-only `weave eval-test --ensemble`."""
+    table = Table(
+        title=(
+            f"Sealed Ensemble Evaluation: {result.get('ensemble_id')} "
+            f"({result.get('method', '-')})"
+        )
+    )
+    table.add_column("Suite", style="bold cyan")
+    table.add_column("Rows", justify="right")
+    table.add_column("Ensemble Score")
+    table.add_column("Best Single", justify="right")
+    table.add_column("Delta", justify="right")
+    table.add_column("Infer (s)", justify="right")
+
+    suites: Mapping[str, Any] = result.get("suites") or {}
+    deltas: Mapping[str, Any] = result.get("delta_vs_best_single") or {}
+    infer_map: Mapping[str, Any] = result.get("infer_s") or {}
+    for suite_name, payload in sorted(suites.items()):
+        if not isinstance(payload, Mapping):
+            continue
+        raw_n = payload.get("n_eval")
+        if raw_n is None:
+            raw_n = payload.get("n_rows")
+        n_rows = raw_n if raw_n is not None else "-"
+        delta_info = deltas.get(suite_name)
+        dmap = delta_info if isinstance(delta_info, Mapping) else {}
+        ens_score = dmap.get("ensemble_score")
+        base_score = dmap.get("best_single_score")
+        delta_val = dmap.get("delta")
+        metric_name = dmap.get("metric") or payload.get("primary_metric") or "score"
+        ens_txt = (
+            f"{metric_name}={_fmt_num(ens_score, precision=6)}"
+            if ens_score is not None
+            else _fmt_num(payload.get("primary_score"), precision=6)
+        )
+        base_txt = _fmt_num(base_score, precision=6)
+        if isinstance(delta_val, (int, float)) and not isinstance(delta_val, bool):
+            delta_txt = f"{float(delta_val):+.6g}"
+        else:
+            delta_txt = "-"
+        table.add_row(
+            suite_name,
+            str(n_rows),
+            ens_txt,
+            base_txt,
+            delta_txt,
+            _fmt_num(infer_map.get(suite_name), precision=4),
+        )
+    console.print(table)
+
+
+def render_catalog_list(console: Console, entries: Sequence[CatalogEntry]) -> None:
+    """Render Rich table for `weave catalog list`."""
+    if not entries:
+        console.print("No entries in local prior catalog.")
+        return
+    table = Table(title=f"Local Prior Architecture Catalog ({len(entries)} entries)")
+    table.add_column("Entry ID", style="bold cyan")
+    table.add_column("Task")
+    table.add_column("Family")
+    table.add_column("Gain", justify="right")
+    table.add_column("Score", justify="right")
+    table.add_column("Infer (s)", justify="right")
+    table.add_column("Tags")
+    for e in entries:
+        gain_txt = (
+            f"{e.gain_over_anchor:+.5g}"
+            if e.gain_over_anchor is not None and math.isfinite(e.gain_over_anchor)
+            else "-"
+        )
+        table.add_row(
+            e.entry_id,
+            e.task_name,
+            e.architecture_family or "-",
+            gain_txt,
+            _fmt_num(e.primary_score, precision=5),
+            _fmt_num(e.infer_s, precision=3),
+            ", ".join(e.tags) if e.tags else "-",
+        )
+    console.print(table)
+
+
+def render_catalog_entry(
+    console: Console, entry: CatalogEntry, files: Sequence[str]
+) -> None:
+    """Render Rich detail table for `weave catalog inspect`."""
+    table = Table(title=f"Catalog Entry: {entry.entry_id}", show_header=False)
+    table.add_column("Field", style="bold cyan")
+    table.add_column("Value")
+    table.add_row("Entry ID", entry.entry_id)
+    table.add_row("Source Lab / Eval", f"{entry.source_lab_id} / eval #{entry.source_eval_id}")
+    if entry.source_branch_id:
+        table.add_row("Source Branch", entry.source_branch_id)
+    table.add_row("Task / Metric", f"{entry.task_name} / {entry.primary_metric}")
+    table.add_row("Architecture Family", entry.architecture_family or "-")
+    if entry.summary:
+        table.add_row("Summary", entry.summary)
+    table.add_row("Primary Score", _fmt_num(entry.primary_score, precision=6))
+    table.add_row("Gain Over Anchor", _fmt_num(entry.gain_over_anchor, precision=6))
+    table.add_row(
+        "Infer / Ckpt",
+        f"{_fmt_num(entry.infer_s, precision=4)} s / "
+        f"{_fmt_num(entry.ckpt_mb, precision=4)} MiB",
+    )
+    table.add_row("Tags", ", ".join(entry.tags) if entry.tags else "-")
+    table.add_row("Code SHA-256", entry.code_sha256[:16] + "...")
+    table.add_row("Entry SHA-256", entry.entry_sha256[:16] + "...")
+    files_preview = ", ".join(files[:12]) + (" ..." if len(files) > 12 else "")
+    table.add_row("Code Files", f"{len(files)} file(s): {files_preview}")
+    console.print(table)
+
+
 def render_doctor_report(console: Console, diagnostics: Mapping[str, Any]) -> None:
     """Render Rich diagnostics table for `weave doctor`."""
     table = Table(title="Weave Environment Doctor")
@@ -2500,12 +2681,16 @@ __all__ = [
     "render_campaign_report_json",
     "render_campaign_report_markdown",
     "render_campaign_summary",
+    "render_catalog_entry",
+    "render_catalog_list",
     "render_decision_record",
     "render_doctor_report",
+    "render_ensemble_spec",
     "render_eval_receipt",
     "render_init_summary",
     "render_portfolio_table",
     "render_reap_report",
+    "render_sealed_ensemble_report",
     "render_sealed_test_report",
     "render_status_panel",
     "verify_lab_integrity",

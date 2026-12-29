@@ -18,6 +18,7 @@ import shutil
 import signal
 import socket
 import stat
+import tarfile
 import tempfile
 import threading
 import time
@@ -63,8 +64,15 @@ from weave.lab.broker import (
     PortfolioBrokerHandler,
     get_current_broker_auth,
 )
+from weave.lab.catalog import (
+    CATALOG_EXCLUDED_DIRS,
+    CATALOG_EXCLUDED_EXTENSIONS,
+    MAX_CATALOG_FILE_BYTES,
+    MAX_CATALOG_TOTAL_BYTES,
+)
 from weave.lab.db import BudgetExceededError, EgressAuditRecord, GlobalLeaseDB, LabDB
 from weave.lab.egress import HostEgressProxy, HostLlmRelay
+from weave.lab.ensemble import EnsembleSpec
 from weave.lab.grader import (
     BlindedGrader,
     EvalLimitExceededError,
@@ -85,6 +93,8 @@ from weave.lab.portfolio import (
 from weave.lab.workspace import (
     WorkspaceManager,
     resolve_workspace_stage_excludes,
+    resolve_zone1_git_dir,
+    run_git_hardened,
 )
 from weave.paths import (
     LabPaths,
@@ -120,6 +130,7 @@ from weave.types import (
     IsolationTier,
     LeaseRecord,
     LeaseState,
+    PortfolioSchedule,
     ResourceSpec,
     RoundAllocation,
     TurnEvent,
@@ -3624,6 +3635,142 @@ class LabDaemon(PortfolioBrokerHandler):
             return {}, None
         return staged, root
 
+    def _snapshot_parent_code_dirs(
+        self,
+        parent_commits: Mapping[str, str],
+        *,
+        staging_root: Path | None = None,
+    ) -> tuple[dict[str, Path], Path | None]:
+        """Extract immutable Zone 1 git snapshots for secondary crossover parents."""
+        if not parent_commits:
+            return {}, None
+
+        base_git_dir = resolve_zone1_git_dir(self.paths, branch_id=None)
+        if base_git_dir is None:
+            raise RuntimeError(
+                "Cannot snapshot parent code dirs: no Zone 1 git repository for "
+                f"{self.paths.lab_home}"
+            )
+        work_tree = self.paths.worktree_dir
+        created_root = staging_root is None
+        root = (
+            staging_root
+            if staging_root is not None
+            else self.paths.scratch_dir / f"parent_code_{uuid.uuid4().hex[:8]}"
+        )
+        staged: dict[str, Path] = {}
+        root_initialized = False
+
+        try:
+            for raw_pid, raw_commit in sorted(parent_commits.items()):
+                safe_pid = validate_branch_id(raw_pid)
+                commit_sha = str(raw_commit or "").strip()
+                if (
+                    not commit_sha
+                    or commit_sha.startswith("-")
+                    or ".." in commit_sha
+                    or any(ch.isspace() or ord(ch) < 32 for ch in commit_sha)
+                ):
+                    raise ValueError(
+                        f"Invalid git ref/commit {raw_commit!r} for parent branch {safe_pid!r}"
+                    )
+
+                if not root_initialized:
+                    if os.path.islink(root):
+                        raise SymlinkViolationError(
+                            f"Symlink disallowed at parent code staging dir: {root}"
+                        )
+                    root.mkdir(parents=True, exist_ok=True)
+                    os.chmod(root, 0o700)
+                    root_initialized = True
+
+                dst_parent = root / safe_pid
+                dst_parent.mkdir(parents=True, exist_ok=True)
+                os.chmod(dst_parent, 0o700)
+
+                parent_git_dir = (
+                    resolve_zone1_git_dir(self.paths, branch_id=safe_pid) or base_git_dir
+                )
+                tar_path = root / f".archive_{safe_pid}_{uuid.uuid4().hex[:8]}.tar"
+                try:
+                    run_git_hardened(
+                        parent_git_dir,
+                        work_tree,
+                        "archive",
+                        "--format=tar",
+                        f"--output={tar_path}",
+                        commit_sha,
+                    )
+                    total_bytes = 0
+                    with tarfile.open(tar_path, "r:") as tf:
+                        for member in tf.getmembers():
+                            # Strictly allow regular files only (no symlinks, hardlinks, devices).
+                            if not member.isfile():
+                                continue
+                            raw_name = member.name.lstrip("/")
+                            if not raw_name or "\x00" in raw_name:
+                                continue
+                            rel = PurePosixPath(raw_name)
+                            parts = [p for p in rel.parts if p not in {"", "."}]
+                            if not parts or any(p == ".." for p in parts):
+                                continue
+                            if any(part in CATALOG_EXCLUDED_DIRS for part in parts[:-1]):
+                                continue
+                            fname = parts[-1]
+                            lower_name = fname.lower()
+                            if (
+                                lower_name == ".env"
+                                or lower_name.startswith(".env.")
+                                or Path(fname).suffix.lower() in CATALOG_EXCLUDED_EXTENSIONS
+                            ):
+                                continue
+                            if member.size < 0 or member.size > MAX_CATALOG_FILE_BYTES:
+                                continue
+                            if total_bytes + member.size > MAX_CATALOG_TOTAL_BYTES:
+                                continue
+                            extracted = tf.extractfile(member)
+                            if extracted is None:
+                                continue
+                            data = extracted.read(MAX_CATALOG_FILE_BYTES + 1)
+                            if len(data) > MAX_CATALOG_FILE_BYTES:
+                                continue
+                            if total_bytes + len(data) > MAX_CATALOG_TOTAL_BYTES:
+                                continue
+                            target_file = dst_parent.joinpath(*parts)
+                            assert_contained_within(target_file, dst_parent)
+                            cur_dir = dst_parent
+                            for seg in parts[:-1]:
+                                cur_dir = cur_dir / seg
+                                if os.path.islink(cur_dir):
+                                    raise SymlinkViolationError(
+                                        f"Symlink disallowed in parent snapshot dir: {cur_dir}"
+                                    )
+                                cur_dir.mkdir(exist_ok=True)
+                                os.chmod(cur_dir, 0o700)
+                            fd = os.open(
+                                str(target_file),
+                                os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW,
+                                0o400,
+                            )
+                            try:
+                                os.write(fd, data)
+                            finally:
+                                os.close(fd)
+                            total_bytes += len(data)
+                finally:
+                    with contextlib.suppress(OSError):
+                        tar_path.unlink()
+
+                staged[safe_pid] = dst_parent
+        except BaseException:
+            if created_root and root_initialized and not os.path.islink(root):
+                shutil.rmtree(root, ignore_errors=True)
+            raise
+
+        if not root_initialized:
+            return {}, None
+        return staged, root
+
     def _build_local_exec_mounts(
         self,
         *,
@@ -3697,6 +3844,17 @@ class LabDaemon(PortfolioBrokerHandler):
                     read_only=True,
                 )
             )
+        priors_dir = self.paths.priors_dir
+        if os.path.islink(priors_dir):
+            raise SymlinkViolationError(f"Symlink disallowed at priors_dir: {priors_dir}")
+        if priors_dir.is_dir():
+            mounts.append(
+                MountSpec(
+                    host_path=priors_dir,
+                    container_path="/lab/priors",
+                    read_only=True,
+                )
+            )
         if role == "coordinator" and self._db is not None:
             staged_mems, _ = self._snapshot_branch_memory_dirs(
                 staging_root=coord_mem_staging_root
@@ -3709,7 +3867,37 @@ class LabDaemon(PortfolioBrokerHandler):
                         read_only=True,
                     )
                 )
-        _ = branch_id
+        if branch_id is not None and self._db is not None:
+            br = self._db.get_branch(branch_id)
+            if br is not None and br.secondary_parent_ids:
+                parent_commits: dict[str, str] = {}
+                for sid in br.secondary_parent_ids:
+                    commit = br.secondary_parent_commits.get(sid)
+                    if not commit:
+                        sec_rec = self._db.get_branch(sid)
+                        commit = (
+                            (sec_rec.head_commit or sec_rec.base_commit or "HEAD")
+                            if sec_rec is not None
+                            else "HEAD"
+                        )
+                    parent_commits[sid] = commit
+                parent_stage_root = (
+                    coord_mem_staging_root / "parents"
+                    if coord_mem_staging_root is not None
+                    else None
+                )
+                staged_parents, _ = self._snapshot_parent_code_dirs(
+                    parent_commits,
+                    staging_root=parent_stage_root,
+                )
+                for safe_pid, staged_parent_dir in sorted(staged_parents.items()):
+                    mounts.append(
+                        MountSpec(
+                            host_path=staged_parent_dir,
+                            container_path=f"/lab/parents/{safe_pid}",
+                            read_only=True,
+                        )
+                    )
         return mounts
 
     def _resolve_live_log_poll_interval_s(self, backend: str) -> float | None:
@@ -5209,7 +5397,10 @@ class LabDaemon(PortfolioBrokerHandler):
         mirror_worker: CheckpointMirrorWorker | None = None
         coord_mem_staging: Path | None = (
             self.paths.scratch_dir / f"coord_exec_mem_{job_id}"
-            if (backend == "local" and auth_ctx.role == "coordinator")
+            if (
+                backend == "local"
+                and (auth_ctx.role == "coordinator" or effective_branch_id is not None)
+            )
             else None
         )
         try:
@@ -6144,6 +6335,8 @@ class CampaignEngine:
         round_id: int | None = None,
         shared_memory_dir: Path | None = None,
         branch_memory_dirs: Mapping[str, Path] | None = None,
+        parent_code_dirs: Mapping[str, Path] | None = None,
+        priors_dir: Path | None = None,
     ) -> AgentContext:
         host_state_dir.mkdir(parents=True, exist_ok=True)
         os.chmod(host_state_dir, 0o700)
@@ -6194,6 +6387,26 @@ class CampaignEngine:
                 branch_memory_dirs
             )
 
+        effective_parent_code_dirs: dict[str, Path] = {}
+        raw_override_parents = context_overrides.get("parent_code_dirs")
+        if isinstance(raw_override_parents, Mapping):
+            for pid, ppath in raw_override_parents.items():
+                effective_parent_code_dirs[validate_branch_id(str(pid))] = Path(ppath)
+        if parent_code_dirs:
+            for pid, ppath in parent_code_dirs.items():
+                effective_parent_code_dirs[validate_branch_id(str(pid))] = Path(ppath)
+
+        effective_priors_dir: Path | None = priors_dir
+        if effective_priors_dir is None and "priors_dir" in context_overrides:
+            raw_priors = context_overrides.get("priors_dir")
+            effective_priors_dir = Path(raw_priors) if raw_priors is not None else None
+        if effective_priors_dir is None:
+            cand_priors = self.daemon.paths.priors_dir
+            if os.path.islink(cand_priors):
+                raise SymlinkViolationError(f"Symlink disallowed at priors_dir: {cand_priors}")
+            if cand_priors.is_dir():
+                effective_priors_dir = cand_priors
+
         ctx_kwargs: dict[str, Any] = {
             "lab_id": self.daemon.policy.lab_id,
             "session_mode": session_mode,
@@ -6221,6 +6434,8 @@ class CampaignEngine:
             "branch_id": branch_id,
             "shared_memory_dir": shared_memory_dir,
             "branch_memory_dirs": staged_branch_memory_dirs,
+            "parent_code_dirs": effective_parent_code_dirs,
+            "priors_dir": effective_priors_dir,
             "initial_meter": self.daemon.build_meter_snapshot(branch_id=branch_id),
             "meter_provider": meter_provider,
         }
@@ -6744,6 +6959,7 @@ class CampaignEngine:
         coordinator_model: str | None = None,
         coordinator_adapter: AgentAdapter | None = None,
         branch_adapter_factory: Callable[[str], AgentAdapter] | None = None,
+        portfolio_schedule: PortfolioSchedule | str | None = None,
         **context_overrides: Any,
     ) -> CampaignSummary:
         """Execute continuous, episodic, or multi-branch portfolio research within hard ceilings."""
@@ -6767,6 +6983,7 @@ class CampaignEngine:
                     coordinator_model=coordinator_model,
                     coordinator_adapter=coordinator_adapter,
                     branch_adapter_factory=branch_adapter_factory,
+                    portfolio_schedule=portfolio_schedule,
                     **context_overrides,
                 ),
             )
@@ -7014,6 +7231,45 @@ class CampaignEngine:
                 resolved_suites = dict(prepared.ood_inputs_paths)
             return self.daemon.grader.run_sealed_test(
                 eval_id,
+                resolved_suites,
+                backend=backend,
+                gpu=gpu,
+                separate_eval_vm=separate_eval_vm,
+                allow_over_budget=allow_over_budget,
+                task_config_overrides=task_config_overrides,
+            )
+
+    def run_sealed_ensemble_test(
+        self,
+        ensemble: EnsembleSpec,
+        suites: Mapping[str, Path] | None = None,
+        *,
+        backend: str = "local",
+        gpu: str | None = None,
+        separate_eval_vm: bool = False,
+        allow_over_budget: bool = False,
+        task_config_overrides: Mapping[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        """Replay all archived members of `ensemble` against sealed OOD/test suites."""
+        if not self.daemon.is_running and (
+            _is_daemon_lock_held(self.daemon.daemon_lock_path)
+            or _probe_control_sock_active(self.daemon.control_sock)
+        ):
+            raise RuntimeError(
+                f"Cannot run sealed ensemble test for lab {self.daemon.paths.lab_home.name!r} "
+                "while another LabDaemon is active (daemon.lock / control.sock in use); "
+                "stop the active campaign first."
+            )
+        with self._ensure_daemon_running():
+            self.daemon.verify_integrity()
+            resolved_suites = dict(suites) if suites is not None else None
+            if not resolved_suites:
+                prepared = self.daemon._resolve_prepared_splits()
+                if prepared is None or not prepared.ood_inputs_paths:
+                    raise ValueError("No OOD suites provided or registered in prepared_splits")
+                resolved_suites = dict(prepared.ood_inputs_paths)
+            return self.daemon.grader.run_sealed_ensemble_test(
+                ensemble,
                 resolved_suites,
                 backend=backend,
                 gpu=gpu,

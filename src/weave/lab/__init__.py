@@ -6,6 +6,16 @@ from weave.lab.broker import (
     LabBrokerServer,
     LabControlServer,
 )
+from weave.lab.catalog import (
+    CatalogEntry,
+    CatalogError,
+    CatalogIndex,
+    inspect_catalog_entry,
+    list_catalog_entries,
+    publish_lab_to_catalog,
+    remove_catalog_entry,
+    stage_catalog_priors_for_lab,
+)
 from weave.lab.db import (
     BudgetExceededError,
     EgressAuditRecord,
@@ -13,6 +23,12 @@ from weave.lab.db import (
     InvalidLeaseTransitionError,
     LabDB,
     LeaseConflictError,
+)
+from weave.lab.distill import (
+    DistillError,
+    TeacherDistillManifest,
+    load_teacher_manifest,
+    materialize_teacher_targets,
 )
 from weave.lab.egress import (
     EGRESS_PROFILES,
@@ -30,6 +46,15 @@ from weave.lab.engine import (
     LabDaemon,
     amend_lab_budget,
 )
+from weave.lab.ensemble import (
+    EnsembleError,
+    EnsembleMemberSpec,
+    EnsembleSpec,
+    build_diversity_ensemble,
+    compute_weighted_predictions,
+    load_ensemble_spec,
+    save_ensemble_spec,
+)
 from weave.lab.grader import (
     BlindedGrader,
     EvalLimitExceededError,
@@ -39,6 +64,7 @@ from weave.lab.grader import (
     PredictionExecutionError,
     PredictionValidationError,
     RemoteEvalConnector,
+    load_verified_archive_manifest,
 )
 from weave.lab.leases import LeaseManager
 from weave.lab.ledger import (
@@ -72,8 +98,15 @@ __all__ = [
     "BudgetExceededError",
     "CampaignEngine",
     "CampaignSummary",
+    "CatalogEntry",
+    "CatalogError",
+    "CatalogIndex",
     "ControlCommandHandler",
+    "DistillError",
     "EgressAuditRecord",
+    "EnsembleError",
+    "EnsembleMemberSpec",
+    "EnsembleSpec",
     "EvalArchiveManifest",
     "EvalLimitExceededError",
     "EvalRequest",
@@ -93,11 +126,24 @@ __all__ = [
     "PredictionExecutionError",
     "PredictionValidationError",
     "RemoteEvalConnector",
+    "TeacherDistillManifest",
     "WorkspaceError",
     "WorkspaceManager",
     "amend_lab_budget",
+    "build_diversity_ensemble",
     "compute_entry_hash",
+    "compute_weighted_predictions",
+    "inspect_catalog_entry",
     "is_ip_public",
+    "list_catalog_entries",
+    "load_ensemble_spec",
+    "load_teacher_manifest",
+    "load_verified_archive_manifest",
+    "materialize_teacher_targets",
+    "publish_lab_to_catalog",
     "redact_eval_receipt",
+    "remove_catalog_entry",
+    "save_ensemble_spec",
+    "stage_catalog_priors_for_lab",
     "verify_lab_integrity",
 ]

@@ -44,12 +44,16 @@ from weave.cli.reporting import (
     render_campaign_report_json,
     render_campaign_report_markdown,
     render_campaign_summary,
+    render_catalog_entry,
+    render_catalog_list,
     render_decision_record,
     render_doctor_report,
+    render_ensemble_spec,
     render_eval_receipt,
     render_init_summary,
     render_portfolio_table,
     render_reap_report,
+    render_sealed_ensemble_report,
     render_sealed_test_report,
     render_status_panel,
 )
@@ -58,8 +62,17 @@ from weave.connectors.colab import resolve_colab_budget_script, resolve_colab_si
 from weave.connectors.registry import get_connector, list_connectors
 from weave.lab._uds import _MAX_UDS_PATH_BYTES
 from weave.lab.broker import LabControlClient
+from weave.lab.catalog import (
+    inspect_catalog_entry,
+    list_catalog_entries,
+    publish_lab_to_catalog,
+    remove_catalog_entry,
+    stage_catalog_priors_for_lab,
+)
 from weave.lab.db import GlobalLeaseDB, LabDB
+from weave.lab.distill import materialize_teacher_targets
 from weave.lab.engine import CampaignEngine, LabDaemon, amend_lab_budget
+from weave.lab.ensemble import build_diversity_ensemble, load_ensemble_spec
 from weave.lab.leases import LeaseManager
 from weave.lab.ledger import LedgerStore
 from weave.lab.workspace import WorkspaceManager
@@ -69,6 +82,7 @@ from weave.paths import (
     SymlinkViolationError,
     assert_no_symlinks,
     atomic_write_text,
+    default_catalog_dir,
     default_weave_home,
 )
 from weave.sandbox import (
@@ -78,6 +92,7 @@ from weave.sandbox import (
     SandboxMountError,
     SandboxSpec,
     is_systemd_run_available,
+    select_sandbox_backend,
     validate_mounts_forbid_host_tmp,
 )
 from weave.sandbox.base import _FORBIDDEN_TMP_ROOTS
@@ -97,6 +112,7 @@ from weave.types import (
     FeedbackMode,
     LeaseRecord,
     LeaseState,
+    PortfolioSchedule,
     parse_gpu_pool,
 )
 from weave.web.server import start_web_server
@@ -150,6 +166,63 @@ portfolio_app = typer.Typer(
     no_args_is_help=True,
 )
 app.add_typer(portfolio_app, name="portfolio")
+
+catalog_app = typer.Typer(
+    name="catalog",
+    help="Opt-in local prior architecture catalog ('Local CAMEO') management.",
+    no_args_is_help=True,
+)
+app.add_typer(catalog_app, name="catalog")
+
+
+def _rmtree_force_writable(path: Path) -> None:
+    """Remove a directory tree even if it contains read-only `0o444`/`0o555` staged files."""
+    if not os.path.lexists(path) or os.path.islink(path):
+        return
+    for root, dirs, files in os.walk(path, topdown=True, followlinks=False):
+        root_p = Path(root)
+        with contextlib.suppress(OSError):
+            os.chmod(root_p, 0o700)
+        for dname in dirs:
+            dp = root_p / dname
+            if not os.path.islink(dp):
+                with contextlib.suppress(OSError):
+                    os.chmod(dp, 0o700)
+        for fname in files:
+            fp = root_p / fname
+            if not os.path.islink(fp):
+                with contextlib.suppress(OSError):
+                    os.chmod(fp, 0o600)
+    shutil.rmtree(path, ignore_errors=True)
+
+
+def _parse_positive_int_csv(raw_values: Sequence[str] | None, *, flag_name: str) -> list[int]:
+    """Parse repeatable / comma-separated positive integer IDs."""
+    items = _parse_csv_list(raw_values)
+    result: list[int] = []
+    seen: set[int] = set()
+    for token in items:
+        try:
+            val = int(token)
+        except ValueError as exc:
+            raise ValueError(f"{flag_name} expects integer IDs, got {token!r}") from exc
+        if val < 1:
+            raise ValueError(f"{flag_name} expects positive integer IDs >= 1, got {val}")
+        if val not in seen:
+            seen.add(val)
+            result.append(val)
+    return result
+
+
+def _parse_portfolio_schedule_opt(raw: str | None) -> PortfolioSchedule | None:
+    if raw is None:
+        return None
+    norm = raw.strip().lower()
+    if norm == PortfolioSchedule.SYNC.value:
+        return PortfolioSchedule.SYNC
+    if norm == PortfolioSchedule.ASYNC.value:
+        return PortfolioSchedule.ASYNC
+    raise ValueError(f"--portfolio-schedule must be 'sync' or 'async', got {raw!r}")
 
 
 def _console() -> Console:
@@ -849,7 +922,7 @@ def init_cmd(
         typer.Option(
             "--branches",
             min=1,
-            max=16,
+            max=64,
             help="Number of architecture branches (1 = single-branch, >=2 = portfolio mode).",
         ),
     ] = 1,
@@ -858,10 +931,17 @@ def init_cmd(
         typer.Option(
             "--max-parallel-branches",
             min=1,
-            max=16,
+            max=64,
             help="Max concurrent branches in portfolio mode (defaults to min(branches, 2)).",
         ),
     ] = None,
+    portfolio_schedule: Annotated[
+        str,
+        typer.Option(
+            "--portfolio-schedule",
+            help="Portfolio branch scheduling mode (sync|async; default: sync).",
+        ),
+    ] = "sync",
     branch_spec: Annotated[
         list[str] | None,
         typer.Option(
@@ -876,6 +956,64 @@ def init_cmd(
             help="Disable Round 0 Coordinator shared CPU EDA in portfolio mode.",
         ),
     ] = False,
+    teachers: Annotated[
+        str | None,
+        typer.Option(
+            "--teachers",
+            help=(
+                "Optional Stage 2 teacher source (ensemble spec JSON path, teacher lab home, "
+                "or teacher lab ID under --labs-root) to materialize read-only "
+                "train distillation targets."
+            ),
+        ),
+    ] = None,
+    teacher_max_members: Annotated[
+        int,
+        typer.Option(
+            "--teacher-max-members",
+            min=1,
+            help="Max teacher models when auto-building an ensemble from a source lab.",
+        ),
+    ] = 5,
+    teacher_eval_ids: Annotated[
+        list[str] | None,
+        typer.Option(
+            "--teacher-eval-ids",
+            help="Optional CSV/repeatable eval IDs from the source teacher lab.",
+        ),
+    ] = None,
+    catalog_priors: Annotated[
+        str | None,
+        typer.Option(
+            "--catalog-priors",
+            help=(
+                "Optional opt-in local prior catalog selector ('auto' or CSV entry IDs) "
+                "staged read-only at /lab/priors/."
+            ),
+        ),
+    ] = None,
+    catalog_max_priors: Annotated[
+        int,
+        typer.Option(
+            "--catalog-max-priors",
+            min=1,
+            help="Max prior architectures to stage when --catalog-priors auto is used.",
+        ),
+    ] = 5,
+    catalog_dir: Annotated[
+        Path | None,
+        typer.Option(
+            "--catalog-dir",
+            help="Optional local catalog directory override (defaults to <labs-root>/catalog).",
+        ),
+    ] = None,
+    sandbox_sif: Annotated[
+        Path | None,
+        typer.Option(
+            "--sandbox-sif",
+            help="Optional Apptainer SIF image path (used by --teachers Zone 3 distillation).",
+        ),
+    ] = None,
     max_infer_s: Annotated[
         float | None,
         typer.Option(
@@ -971,6 +1109,16 @@ def init_cmd(
 
     exploration_mode = ExplorationMode.PORTFOLIO if branches >= 2 else ExplorationMode.SINGLE
     shared_eda_enabled = not skip_shared_eda
+
+    try:
+        resolved_portfolio_schedule = (
+            _parse_portfolio_schedule_opt(portfolio_schedule) or PortfolioSchedule.SYNC
+        )
+        parsed_teacher_eval_ids = _parse_positive_int_csv(
+            teacher_eval_ids, flag_name="--teacher-eval-ids"
+        )
+    except Exception as exc:
+        raise _fail(str(exc)) from exc
 
     try:
         parsed_metric_floors: dict[str, float] = {}
@@ -1196,6 +1344,7 @@ def init_cmd(
             exploration_mode=exploration_mode,
             portfolio_branches=branches,
             max_parallel_branches=resolved_max_parallel,
+            portfolio_schedule=resolved_portfolio_schedule,
             portfolio_branch_specs=cleaned_branch_specs,
             shared_eda_enabled=shared_eda_enabled,
             eval_limits=eval_limits,
@@ -1206,10 +1355,50 @@ def init_cmd(
             paths.policy_sha256_path, policy.canonical_sha256() + "\n", mode=0o600
         )
 
+        teacher_manifest_payload: dict[str, Any] | None = None
+        if teachers is not None and teachers.strip():
+            eff_sif = sandbox_sif.expanduser() if sandbox_sif is not None else None
+            if eff_sif is None:
+                env_sif = os.environ.get("WEAVE_SANDBOX_SIF", "").strip()
+                if env_sif:
+                    eff_sif = Path(env_sif)
+            distill_sandbox = select_sandbox_backend(norm_sandbox_backend, sif_path=eff_sif)
+            distill_manifest = materialize_teacher_targets(
+                source=teachers.strip(),
+                target_paths=paths,
+                target_policy=policy,
+                target_prepared=prepared,
+                sandbox=distill_sandbox,
+                weave_home=wh if wh is not None else paths.catalog_dir.parent,
+                max_members=teacher_max_members,
+                eval_ids=parsed_teacher_eval_ids or None,
+            )
+            teacher_manifest_payload = distill_manifest.model_dump(mode="json")
+
+        staged_priors_payload: list[dict[str, Any]] = []
+        if catalog_priors is not None and catalog_priors.strip():
+            eff_catalog_dir = (
+                catalog_dir.expanduser().resolve()
+                if catalog_dir is not None
+                else paths.catalog_dir
+            )
+            staged_entries = stage_catalog_priors_for_lab(
+                target_priors_dir=paths.priors_dir,
+                selector=catalog_priors.strip(),
+                task_name=task_name,
+                catalog_dir=eff_catalog_dir,
+                max_priors=catalog_max_priors,
+            )
+            staged_priors_payload = [e.model_dump(mode="json") for e in staged_entries]
+
         db = LabDB(paths.db_path)
         db.set_meta("worktree_dir", str(paths.worktree_dir))
         db.set_meta("prepared_splits", prepared.model_dump(mode="json"))
         db.set_meta("split_audit", audit.model_dump(mode="json"))
+        if teacher_manifest_payload is not None:
+            db.set_meta("teacher_manifest", teacher_manifest_payload)
+        if staged_priors_payload:
+            db.set_meta("catalog_priors", staged_priors_payload)
 
         trivial = task.compute_trivial_floor(
             prepared,
@@ -1266,22 +1455,27 @@ def init_cmd(
             with contextlib.suppress(Exception):
                 db.close()
         if not lab_home_existed:
-            shutil.rmtree(paths.lab_home, ignore_errors=True)
+            _rmtree_force_writable(paths.lab_home)
         raise _fail(str(exc)) from exc
 
     if json_out:
+        init_json: dict[str, Any] = {
+            "lab_id": policy.lab_id,
+            "lab_home": str(paths.lab_home),
+            "worktree_dir": str(paths.worktree_dir),
+            "head_commit": head_commit,
+            "policy_sha256": policy.canonical_sha256(),
+            "policy": policy.model_dump(mode="json"),
+            "anchors": anchors,
+            "audit": audit.model_dump(mode="json"),
+        }
+        if teacher_manifest_payload is not None:
+            init_json["teacher_manifest"] = teacher_manifest_payload
+        if staged_priors_payload:
+            init_json["catalog_priors"] = staged_priors_payload
         typer.echo(
             json.dumps(
-                {
-                    "lab_id": policy.lab_id,
-                    "lab_home": str(paths.lab_home),
-                    "worktree_dir": str(paths.worktree_dir),
-                    "head_commit": head_commit,
-                    "policy_sha256": policy.canonical_sha256(),
-                    "policy": policy.model_dump(mode="json"),
-                    "anchors": anchors,
-                    "audit": audit.model_dump(mode="json"),
-                },
+                init_json,
                 indent=2,
                 sort_keys=True,
                 allow_nan=False,
@@ -1296,6 +1490,8 @@ def init_cmd(
         anchors=anchors,
         head_commit=head_commit,
         attached_from=attached_from,
+        teacher_manifest=teacher_manifest_payload,
+        catalog_priors=staged_priors_payload or None,
     )
 
 
@@ -1441,6 +1637,7 @@ def _execute_research_campaign(
     acquire_retries: int | None,
     acquire_interval_s: float | None,
     max_parallel_branches: int | None = None,
+    portfolio_schedule: str | None = None,
     coordinator_model: str | None = None,
     sandbox_sif: Path | None = None,
     json_out: bool,
@@ -1451,6 +1648,10 @@ def _execute_research_campaign(
         raise _fail(
             f"--session-mode must be 'auto', 'continuous', or 'episodic', got {session_mode!r}"
         )
+    try:
+        resolved_schedule = _parse_portfolio_schedule_opt(portfolio_schedule)
+    except ValueError as exc:
+        raise _fail(str(exc)) from exc
     acquire_interval_s = _validate_optional_finite_float(
         acquire_interval_s, "--acquire-interval-s", min_value=0.0
     )
@@ -1513,6 +1714,7 @@ def _execute_research_campaign(
             max_episodes=max_episodes,
             max_parallel_branches=max_parallel_branches,
             coordinator_model=resolved_coordinator_model,
+            portfolio_schedule=resolved_schedule,
             **overrides,
         )
     except typer.Exit:
@@ -1618,8 +1820,15 @@ def run_cmd(
         typer.Option(
             "--max-parallel-branches",
             min=1,
-            max=16,
+            max=64,
             help="Runtime override for max concurrent portfolio branches.",
+        ),
+    ] = None,
+    portfolio_schedule: Annotated[
+        str | None,
+        typer.Option(
+            "--portfolio-schedule",
+            help="Optional runtime override for portfolio schedule (sync|async).",
         ),
     ] = None,
     coordinator_model: Annotated[
@@ -1663,6 +1872,7 @@ def run_cmd(
         acquire_retries=acquire_retries,
         acquire_interval_s=acquire_interval_s,
         max_parallel_branches=max_parallel_branches,
+        portfolio_schedule=portfolio_schedule,
         coordinator_model=coordinator_model,
         sandbox_sif=sandbox_sif,
         json_out=json_out,
@@ -1780,8 +1990,15 @@ def resume_cmd(
         typer.Option(
             "--max-parallel-branches",
             min=1,
-            max=16,
+            max=64,
             help="Runtime override for max concurrent portfolio branches.",
+        ),
+    ] = None,
+    portfolio_schedule: Annotated[
+        str | None,
+        typer.Option(
+            "--portfolio-schedule",
+            help="Optional runtime override for portfolio schedule (sync|async).",
         ),
     ] = None,
     coordinator_model: Annotated[
@@ -1894,6 +2111,7 @@ def resume_cmd(
         acquire_retries=acquire_retries,
         acquire_interval_s=acquire_interval_s,
         max_parallel_branches=max_parallel_branches,
+        portfolio_schedule=portfolio_schedule,
         coordinator_model=coordinator_model,
         sandbox_sif=sandbox_sif,
         json_out=json_out,
@@ -2406,6 +2624,23 @@ def portfolio_create_branch_cmd(
         str | None,
         typer.Option("--parent-commit", help="Optional parent git commit SHA/ref to fork from."),
     ] = None,
+    secondary_parents: Annotated[
+        list[str] | None,
+        typer.Option(
+            "--secondary-parents",
+            help=(
+                "Optional CSV/repeatable secondary parent branch IDs mounted read-only "
+                "at /lab/parents/<id>/ for multi-parent crossover."
+            ),
+        ),
+    ] = None,
+    parents: Annotated[
+        str | None,
+        typer.Option(
+            "--parents",
+            help="Shorthand CSV 'primary,secondary1,secondary2' for multi-parent crossover fork.",
+        ),
+    ] = None,
     directives: Annotated[
         str,
         typer.Option("--directives", help="Optional directives for the branch researcher."),
@@ -2440,6 +2675,13 @@ def portfolio_create_branch_cmd(
         params["parent_branch_id"] = parent_branch
     if parent_commit is not None:
         params["parent_commit"] = parent_commit
+    parsed_secondary = _parse_csv_list(secondary_parents)
+    if parsed_secondary:
+        params["secondary_parent_ids"] = parsed_secondary
+    if parents is not None:
+        parsed_parents = _parse_csv_list([parents])
+        if parsed_parents:
+            params["parents"] = parsed_parents
 
     result = _call_portfolio_rpc(params, broker_sock=broker_sock, broker_token=broker_token)
     if json_out:
@@ -2461,6 +2703,9 @@ def portfolio_create_branch_cmd(
         if branch.get("parent_commit"):
             parent_txt += f" @ {str(branch['parent_commit'])[:12]}"
         table.add_row("Parent", parent_txt)
+    if branch.get("secondary_parent_ids"):
+        sec_ids = [str(x) for x in branch["secondary_parent_ids"]]
+        table.add_row("Secondary Parents", ", ".join(sec_ids))
     if branch.get("base_commit"):
         table.add_row("Base Commit", str(branch["base_commit"])[:12])
     table.add_row(
@@ -2660,6 +2905,318 @@ def portfolio_status_cmd(
 
 
 # ---------------------------------------------------------------------------
+# Subcommand 6b: weave ensemble (host-only OOF-CV diversity ensembling)
+# ---------------------------------------------------------------------------
+
+
+@app.command("ensemble")
+def ensemble_cmd(
+    lab_id: Annotated[str | None, typer.Option("--lab-id", help="Lab identifier.")] = None,
+    lab_home: Annotated[
+        Path | None, typer.Option("--lab-home", help="Explicit lab home directory.")
+    ] = None,
+    labs_root: Annotated[
+        Path | None, typer.Option("--labs-root", help="Root Weave directory.")
+    ] = None,
+    method: Annotated[
+        str,
+        typer.Option("--method", help="Blending method (caruana|simplex|equal)."),
+    ] = "caruana",
+    max_members: Annotated[
+        int,
+        typer.Option("--max-members", min=1, help="Max diverse models in the ensemble."),
+    ] = 5,
+    eval_ids: Annotated[
+        list[str] | None,
+        typer.Option(
+            "--eval-ids",
+            "--eval-id",
+            help="Optional explicit eval IDs (CSV or repeatable).",
+        ),
+    ] = None,
+    include_baseline: Annotated[
+        bool,
+        typer.Option("--include-baseline", help="Include baseline evals in candidate pool."),
+    ] = False,
+    include_limit_violators: Annotated[
+        bool,
+        typer.Option(
+            "--include-limit-violators",
+            help="Allow evals that violated eval_limits into the candidate pool.",
+        ),
+    ] = False,
+    cv_folds: Annotated[
+        int,
+        typer.Option("--cv-folds", min=2, help="Number of grouped/block OOF-CV folds."),
+    ] = 5,
+    ensemble_id: Annotated[
+        str | None,
+        typer.Option("--ensemble-id", help="Optional custom ensemble identifier."),
+    ] = None,
+    seed: Annotated[int, typer.Option("--seed", help="Deterministic CV fold seed.")] = 42,
+    out: Annotated[
+        Path | None,
+        typer.Option("--out", help="Optional path to also write EnsembleSpec JSON."),
+    ] = None,
+    json_out: Annotated[bool, typer.Option("--json", help="Emit JSON output.")] = False,
+) -> None:
+    """Host-only OOF-CV diversity-weighted ensembling over archived validation predictions."""
+    norm_method = method.strip().lower()
+    if norm_method not in {"caruana", "simplex", "equal"}:
+        raise _fail(f"--method must be 'caruana', 'simplex', or 'equal', got {method!r}")
+    try:
+        parsed_eval_ids = _parse_positive_int_csv(eval_ids, flag_name="--eval-ids")
+        paths = _resolve_host_lab_paths(lab_id=lab_id, lab_home=lab_home, labs_root=labs_root)
+    except Exception as exc:
+        raise _fail(str(exc)) from exc
+    if not paths.policy_path.is_file():
+        raise _fail(f"Lab policy not found at {paths.policy_path}")
+
+    try:
+        spec = build_diversity_ensemble(
+            paths,
+            method=cast(Any, norm_method),
+            max_members=max_members,
+            eval_ids=parsed_eval_ids or None,
+            include_baseline=include_baseline,
+            include_limit_violators=include_limit_violators,
+            n_cv_folds=cv_folds,
+            ensemble_id=ensemble_id,
+            seed=seed,
+            persist=True,
+        )
+    except Exception as exc:
+        raise _fail(str(exc)) from exc
+
+    serialized = spec.model_dump_json(indent=2) + "\n"
+    if out is not None:
+        try:
+            out_path = _validate_output_path_no_symlinks(out, "--out")
+            atomic_write_text(out_path, serialized)
+        except Exception as exc:
+            raise _fail(str(exc)) from exc
+
+    if json_out:
+        sys.stdout.write(serialized)
+        sys.stdout.flush()
+    else:
+        render_ensemble_spec(_console(), spec)
+        saved_path = paths.ensembles_dir / f"{spec.ensemble_id}.json"
+        _console().print(f"Saved ensemble spec to {saved_path}")
+        if out is not None:
+            _console().print(f"Also wrote ensemble spec to {out.expanduser().resolve()}")
+
+
+# ---------------------------------------------------------------------------
+# Subcommand 6c: weave catalog (opt-in local prior architecture catalog)
+# ---------------------------------------------------------------------------
+
+
+@catalog_app.command("publish")
+def catalog_publish_cmd(
+    lab_id: Annotated[str | None, typer.Option("--lab-id", help="Source lab identifier.")] = None,
+    lab_home: Annotated[
+        Path | None, typer.Option("--lab-home", help="Explicit source lab home directory.")
+    ] = None,
+    labs_root: Annotated[
+        Path | None, typer.Option("--labs-root", help="Root Weave directory.")
+    ] = None,
+    catalog_dir: Annotated[
+        Path | None,
+        typer.Option("--catalog-dir", help="Optional local catalog directory override."),
+    ] = None,
+    eval_id: Annotated[
+        int | None,
+        typer.Option("--eval-id", min=1, help="Specific eval ID to publish (defaults to best)."),
+    ] = None,
+    entry_id: Annotated[
+        str | None,
+        typer.Option("--entry-id", help="Optional custom catalog entry ID."),
+    ] = None,
+    summary: Annotated[
+        str,
+        typer.Option("--summary", help="Optional short scientific summary of the architecture."),
+    ] = "",
+    family: Annotated[
+        str | None,
+        typer.Option("--family", help="Optional architecture family label."),
+    ] = None,
+    tags: Annotated[
+        list[str] | None,
+        typer.Option("--tag", "--tags", help="Optional tags (CSV or repeatable)."),
+    ] = None,
+    overwrite: Annotated[
+        bool,
+        typer.Option("--overwrite", help="Overwrite an existing entry with the same ID."),
+    ] = False,
+    allow_raw_scores: Annotated[
+        bool,
+        typer.Option(
+            "--allow-raw-scores/--no-raw-scores",
+            help="Include raw validation scores for non-FULL feedback labs.",
+        ),
+    ] = True,
+    json_out: Annotated[bool, typer.Option("--json", help="Emit JSON output.")] = False,
+) -> None:
+    """Sanitize and publish an archived lab architecture into the local prior catalog."""
+    try:
+        paths = _resolve_host_lab_paths(lab_id=lab_id, lab_home=lab_home, labs_root=labs_root)
+    except Exception as exc:
+        raise _fail(str(exc)) from exc
+    if not paths.policy_path.is_file():
+        raise _fail(f"Lab policy not found at {paths.policy_path}")
+
+    eff_catalog_dir = (
+        catalog_dir.expanduser().resolve() if catalog_dir is not None else paths.catalog_dir
+    )
+    parsed_tags = _parse_csv_list(tags)
+    try:
+        entry = publish_lab_to_catalog(
+            paths,
+            eval_id=eval_id,
+            entry_id=entry_id,
+            summary=summary,
+            tags=parsed_tags,
+            catalog_dir=eff_catalog_dir,
+            overwrite=overwrite,
+            allow_raw_scores=allow_raw_scores,
+            architecture_family=family,
+        )
+    except Exception as exc:
+        raise _fail(str(exc)) from exc
+
+    if json_out:
+        typer.echo(entry.model_dump_json(indent=2))
+        return
+
+    _, files = inspect_catalog_entry(entry.entry_id, catalog_dir=eff_catalog_dir)
+    render_catalog_entry(_console(), entry, files)
+
+
+@catalog_app.command("list")
+def catalog_list_cmd(
+    labs_root: Annotated[
+        Path | None, typer.Option("--labs-root", help="Root Weave directory.")
+    ] = None,
+    catalog_dir: Annotated[
+        Path | None,
+        typer.Option("--catalog-dir", help="Optional local catalog directory override."),
+    ] = None,
+    task: Annotated[
+        str | None, typer.Option("--task", help="Filter entries by task name.")
+    ] = None,
+    tag: Annotated[
+        str | None, typer.Option("--tag", help="Filter entries by tag (case-insensitive).")
+    ] = None,
+    json_out: Annotated[bool, typer.Option("--json", help="Emit JSON output.")] = False,
+) -> None:
+    """List verified entries in the local prior architecture catalog."""
+    eff_catalog_dir = (
+        catalog_dir.expanduser().resolve()
+        if catalog_dir is not None
+        else default_catalog_dir(_resolve_weave_home(labs_root))
+    )
+    try:
+        entries = list_catalog_entries(
+            catalog_dir=eff_catalog_dir,
+            task_name=task,
+            tag=tag,
+        )
+    except Exception as exc:
+        raise _fail(str(exc)) from exc
+
+    if json_out:
+        typer.echo(
+            json.dumps(
+                [e.model_dump(mode="json") for e in entries],
+                indent=2,
+                sort_keys=True,
+                allow_nan=False,
+            )
+        )
+        return
+
+    render_catalog_list(_console(), entries)
+
+
+@catalog_app.command("inspect")
+def catalog_inspect_cmd(
+    entry_id: Annotated[str, typer.Argument(help="Catalog entry ID to inspect and verify.")],
+    labs_root: Annotated[
+        Path | None, typer.Option("--labs-root", help="Root Weave directory.")
+    ] = None,
+    catalog_dir: Annotated[
+        Path | None,
+        typer.Option("--catalog-dir", help="Optional local catalog directory override."),
+    ] = None,
+    json_out: Annotated[bool, typer.Option("--json", help="Emit JSON output.")] = False,
+) -> None:
+    """Verify integrity and inspect a local prior catalog entry."""
+    eff_catalog_dir = (
+        catalog_dir.expanduser().resolve()
+        if catalog_dir is not None
+        else default_catalog_dir(_resolve_weave_home(labs_root))
+    )
+    try:
+        entry, files = inspect_catalog_entry(entry_id, catalog_dir=eff_catalog_dir)
+    except Exception as exc:
+        raise _fail(str(exc)) from exc
+
+    if json_out:
+        typer.echo(
+            json.dumps(
+                {"entry": entry.model_dump(mode="json"), "files": files},
+                indent=2,
+                sort_keys=True,
+                allow_nan=False,
+            )
+        )
+        return
+
+    render_catalog_entry(_console(), entry, files)
+
+
+@catalog_app.command("remove")
+def catalog_remove_cmd(
+    entry_id: Annotated[str, typer.Argument(help="Catalog entry ID to remove.")],
+    labs_root: Annotated[
+        Path | None, typer.Option("--labs-root", help="Root Weave directory.")
+    ] = None,
+    catalog_dir: Annotated[
+        Path | None,
+        typer.Option("--catalog-dir", help="Optional local catalog directory override."),
+    ] = None,
+    json_out: Annotated[bool, typer.Option("--json", help="Emit JSON output.")] = False,
+) -> None:
+    """Remove an entry from the local prior architecture catalog."""
+    eff_catalog_dir = (
+        catalog_dir.expanduser().resolve()
+        if catalog_dir is not None
+        else default_catalog_dir(_resolve_weave_home(labs_root))
+    )
+    try:
+        removed = remove_catalog_entry(entry_id, catalog_dir=eff_catalog_dir)
+    except Exception as exc:
+        raise _fail(str(exc)) from exc
+
+    if json_out:
+        typer.echo(
+            json.dumps(
+                {"entry_id": entry_id, "removed": removed},
+                indent=2,
+                sort_keys=True,
+                allow_nan=False,
+            )
+        )
+        return
+
+    if removed:
+        _console().print(f"Removed catalog entry [bold cyan]{entry_id}[/bold cyan].")
+    else:
+        _console().print(f"Catalog entry [bold cyan]{entry_id}[/bold cyan] was not found.")
+
+
+# ---------------------------------------------------------------------------
 # Subcommand 7: weave eval-test (host-only sealed OOD/test grading)
 # ---------------------------------------------------------------------------
 
@@ -2667,8 +3224,19 @@ def portfolio_status_cmd(
 @app.command("eval-test")
 def eval_test_cmd(
     eval_id: Annotated[
-        int, typer.Option("--eval-id", min=1, help="Archived evaluation ID to replay.")
-    ],
+        int | None,
+        typer.Option("--eval-id", min=1, help="Archived evaluation ID to replay."),
+    ] = None,
+    ensemble: Annotated[
+        str | None,
+        typer.Option(
+            "--ensemble",
+            help=(
+                "Ensemble spec ID, 'latest', or JSON file path to replay and blend "
+                "on sealed suites."
+            ),
+        ),
+    ] = None,
     lab_id: Annotated[str | None, typer.Option("--lab-id", help="Lab identifier.")] = None,
     lab_home: Annotated[
         Path | None, typer.Option("--lab-home", help="Explicit lab home directory.")
@@ -2733,7 +3301,10 @@ def eval_test_cmd(
     out: Annotated[Path | None, typer.Option("--out", help="Write JSON results to file.")] = None,
     json_out: Annotated[bool, typer.Option("--json", help="Emit JSON output.")] = False,
 ) -> None:
-    """Host-only sealed OOD/test replay grading for an archived evaluation."""
+    """Host-only sealed OOD/test replay grading for an archived evaluation or ensemble."""
+    if (eval_id is None) == (ensemble is None):
+        raise _fail("Provide exactly one of --eval-id or --ensemble")
+
     acquire_interval_s = _validate_optional_finite_float(
         acquire_interval_s, "--acquire-interval-s", min_value=0.0
     )
@@ -2764,28 +3335,44 @@ def eval_test_cmd(
             acquire_interval_s=acquire_interval_s,
         )
         engine = CampaignEngine(daemon)
-        result = engine.run_sealed_test(
-            eval_id,
-            suites=parsed_suites or None,
-            backend=backend,
-            gpu=gpu,
-            separate_eval_vm=separate_eval_vm,
-            allow_over_budget=allow_over_budget,
-            task_config_overrides=task_config_overrides or None,
-        )
+        if ensemble is not None:
+            spec = load_ensemble_spec(ensemble, paths=paths)
+            result = engine.run_sealed_ensemble_test(
+                spec,
+                suites=parsed_suites or None,
+                backend=backend,
+                gpu=gpu,
+                separate_eval_vm=separate_eval_vm,
+                allow_over_budget=allow_over_budget,
+                task_config_overrides=task_config_overrides or None,
+            )
+        else:
+            assert eval_id is not None
+            result = engine.run_sealed_test(
+                eval_id,
+                suites=parsed_suites or None,
+                backend=backend,
+                gpu=gpu,
+                separate_eval_vm=separate_eval_vm,
+                allow_over_budget=allow_over_budget,
+                task_config_overrides=task_config_overrides or None,
+            )
     except Exception as exc:
         raise _fail(str(exc)) from exc
 
     serialized = json.dumps(result, indent=2, sort_keys=True, allow_nan=False) + "\n"
     if out is not None:
-        out_path = out.expanduser().resolve()
+        out_path = _validate_output_path_no_symlinks(out, "--out")
         atomic_write_text(out_path, serialized)
 
     if json_out:
         sys.stdout.write(serialized)
         sys.stdout.flush()
     else:
-        render_sealed_test_report(_console(), result)
+        if ensemble is not None:
+            render_sealed_ensemble_report(_console(), result)
+        else:
+            render_sealed_test_report(_console(), result)
         if out is not None:
             _console().print(f"Saved sealed OOD results to {out.expanduser().resolve()}")
 
