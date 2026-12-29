@@ -11,9 +11,10 @@ import os
 import re
 import sqlite3
 import stat
+import threading
 import time
 from collections import Counter
-from collections.abc import AsyncGenerator, Mapping, Sequence
+from collections.abc import AsyncGenerator, Iterator, Mapping, Sequence
 from datetime import UTC, datetime, timedelta
 from functools import lru_cache
 from pathlib import Path
@@ -2842,13 +2843,20 @@ def _scan_capacity_wait_signature(paths: LabPaths) -> tuple[int, int] | None:
 
 
 class _RoDbVersionWatcher:
-    """Reusable read-only SQLite connection gating idle polls via `PRAGMA data_version`."""
+    """Thread-safe read-only SQLite watcher gating idle polls via `PRAGMA data_version`."""
 
     def __init__(self, db_path: Path) -> None:
         self._db_path = db_path
+        self._lock = threading.Lock()
+        self._closed = False
         self._conn: sqlite3.Connection | None = None
         self._inode: tuple[int, int] | None = None
         self._last_data_version: int | None = None
+
+    @property
+    def closed(self) -> bool:
+        with self._lock:
+            return self._closed
 
     def _current_inode(self) -> tuple[int, int] | None:
         try:
@@ -2867,37 +2875,87 @@ class _RoDbVersionWatcher:
         except sqlite3.Error:
             return None
 
-    def acquire_if_changed(self) -> tuple[sqlite3.Connection | None, bool]:
-        """Return `(conn, changed)`. If `changed` is False, DB has no new external writes."""
-        inode = self._current_inode()
-        if inode is None:
-            self.close()
-            return None, False
-        if self._conn is None or self._inode != inode:
-            self.close()
-            conn = _open_ro_sqlite(self._db_path, check_same_thread=False)
-            if conn is None:
-                return None, False
-            self._conn = conn
-            self._inode = inode
-            self._last_data_version = self._read_data_version(conn)
-            return conn, True
-        dv = self._read_data_version(self._conn)
-        if dv is None:
-            self.close()
-            return None, True
-        if self._last_data_version is not None and dv == self._last_data_version:
-            return self._conn, False
-        self._last_data_version = dv
-        return self._conn, True
-
-    def close(self) -> None:
+    def _close_conn_locked(self) -> None:
+        """Close any cached connection while `self._lock` is already held."""
         if self._conn is not None:
             with contextlib.suppress(Exception):
                 self._conn.close()
             self._conn = None
         self._inode = None
         self._last_data_version = None
+
+    @contextlib.contextmanager
+    def locked_connection_if_changed(
+        self,
+        *,
+        force_reopen: bool = False,
+    ) -> Iterator[tuple[sqlite3.Connection | None, bool]]:
+        """Hold `self._lock` across version checks and caller read queries.
+
+        Yields `(conn, changed)`:
+        - `(None, False)` once closed, or when the DB is missing/unopenable.
+        - `(conn, False)` when the DB inode and `PRAGMA data_version` are unchanged.
+        - `(conn, True)` when freshly opened or external writes changed `data_version`.
+        - `(None, True)` when `PRAGMA data_version` failed and the cached handle was dropped.
+        """
+        with self._lock:
+            if self._closed:
+                yield None, False
+                return
+            if force_reopen:
+                self._close_conn_locked()
+            inode = self._current_inode()
+            if inode is None:
+                self._close_conn_locked()
+                yield None, False
+                return
+            if self._conn is None or self._inode != inode:
+                self._close_conn_locked()
+                conn = _open_ro_sqlite(self._db_path, check_same_thread=False)
+                if conn is None:
+                    yield None, False
+                    return
+                self._conn = conn
+                self._inode = inode
+                self._last_data_version = self._read_data_version(conn)
+                yield conn, True
+                return
+            dv = self._read_data_version(self._conn)
+            if dv is None:
+                self._close_conn_locked()
+                yield None, True
+                return
+            if self._last_data_version is not None and dv == self._last_data_version:
+                yield self._conn, False
+                return
+            self._last_data_version = dv
+            yield self._conn, True
+
+    def close(self) -> None:
+        """Permanently close this watcher and its cached SQLite connection under `self._lock`."""
+        with self._lock:
+            self._closed = True
+            self._close_conn_locked()
+
+
+@contextlib.contextmanager
+def _poller_db_connection(
+    db_path: Path,
+    watcher: _RoDbVersionWatcher | None,
+    *,
+    force_reopen: bool = False,
+) -> Iterator[tuple[sqlite3.Connection | None, bool]]:
+    """Acquire a read-only SQLite connection, keeping `watcher._lock` held when pooled."""
+    if watcher is not None:
+        with watcher.locked_connection_if_changed(force_reopen=force_reopen) as result:
+            yield result
+        return
+    owned_conn = _open_ro_sqlite(db_path)
+    try:
+        yield owned_conn, True
+    finally:
+        if owned_conn is not None:
+            owned_conn.close()
 
 
 def _ro_max_pk(conn: sqlite3.Connection, tables: set[str], table: str, pk_col: str) -> int:
@@ -2930,15 +2988,8 @@ def _init_poll_cursor_sync(
         "live_jobs": _scan_live_jobs_signatures(paths),
         "capacity_wait": _scan_capacity_wait_signature(paths),
     }
-    owned_conn: sqlite3.Connection | None = None
-    if db_watcher is not None:
-        db_watcher.close()
-        conn, _ = db_watcher.acquire_if_changed()
-    else:
-        owned_conn = _open_ro_sqlite(paths.db_path)
-        conn = owned_conn
-    if conn is not None:
-        try:
+    with _poller_db_connection(paths.db_path, db_watcher, force_reopen=True) as (conn, _):
+        if conn is not None:
             tables = _ro_table_names(conn)
             cursor["eval_id"] = _ro_max_pk(conn, tables, "evals", "eval_id")
             cursor["decision_id"] = _ro_max_pk(conn, tables, "decisions", "decision_id")
@@ -2961,14 +3012,10 @@ def _init_poll_cursor_sync(
                 for rid, allocs in by_round.items()
                 if allocs and all(a.status in {"completed", "pruned", "failed"} for a in allocs)
             }
-        finally:
-            if owned_conn is not None:
-                owned_conn.close()
 
     if lease_watcher is not None:
-        lease_watcher.close()
-        gconn, _ = lease_watcher.acquire_if_changed()
-        leases = _load_lab_leases_from_conn(gconn, lab_id)[0] if gconn is not None else []
+        with lease_watcher.locked_connection_if_changed(force_reopen=True) as (gconn, _):
+            leases = _load_lab_leases_from_conn(gconn, lab_id)[0] if gconn is not None else []
     else:
         leases, _live, _cost = _load_lab_leases(paths, lab_id)
     cursor["leases"] = {
@@ -2987,15 +3034,8 @@ def _poll_sqlite_changes_sync(
     lease_watcher: _RoDbVersionWatcher | None = None,
 ) -> list[tuple[str, dict[str, Any]]]:
     events: list[tuple[str, dict[str, Any]]] = []
-    owned_conn: sqlite3.Connection | None = None
-    db_changed = True
-    if db_watcher is not None:
-        conn, db_changed = db_watcher.acquire_if_changed()
-    else:
-        owned_conn = _open_ro_sqlite(paths.db_path)
-        conn = owned_conn
-    if conn is not None and db_changed:
-        try:
+    with _poller_db_connection(paths.db_path, db_watcher) as (conn, db_changed):
+        if conn is not None and db_changed:
             tables = _ro_table_names(conn)
             for ev in _ro_list_evals(conn, tables, after_eval_id=int(cursor["eval_id"])):
                 if ev.eval_id > cursor["eval_id"]:
@@ -3204,16 +3244,13 @@ def _poll_sqlite_changes_sync(
                             },
                         )
                     )
-        finally:
-            if owned_conn is not None:
-                owned_conn.close()
 
     leases_changed = True
     all_leases: list[LeaseRecord] = []
     if lease_watcher is not None:
-        gconn, leases_changed = lease_watcher.acquire_if_changed()
-        if gconn is not None and leases_changed:
-            all_leases = _load_lab_leases_from_conn(gconn, lab_id)[0]
+        with lease_watcher.locked_connection_if_changed() as (gconn, leases_changed):
+            if gconn is not None and leases_changed:
+                all_leases = _load_lab_leases_from_conn(gconn, lab_id)[0]
     else:
         all_leases, _live_leases, _lease_cost = _load_lab_leases(paths, lab_id)
     if leases_changed:
@@ -3335,19 +3372,20 @@ async def stream_lab_events(
     control_sock = paths.run_dir / "control.sock"
     db_watcher = _RoDbVersionWatcher(paths.db_path)
     lease_watcher = _RoDbVersionWatcher(paths.global_leases_db)
+    sub: tuple[asyncio.StreamReader, asyncio.StreamWriter] | None = None
 
     def _should_stop() -> bool:
         return bool(stop_signal.is_set()) or (asyncio_stop is not None and asyncio_stop.is_set())
 
-    sub = await _open_control_subscription(control_sock)
-    cursor = await asyncio.to_thread(
-        _init_poll_cursor_sync,
-        paths,
-        lab_id,
-        db_watcher=db_watcher,
-        lease_watcher=lease_watcher,
-    )
     try:
+        sub = await _open_control_subscription(control_sock)
+        cursor = await asyncio.to_thread(
+            _init_poll_cursor_sync,
+            paths,
+            lab_id,
+            db_watcher=db_watcher,
+            lease_watcher=lease_watcher,
+        )
         if sub is not None:
             yield ": connected\n\n"
         else:
@@ -3461,8 +3499,23 @@ async def stream_lab_events(
             else:
                 await asyncio.sleep(poll_interval_s)
     finally:
-        db_watcher.close()
-        lease_watcher.close()
+        def _close_watchers() -> None:
+            try:
+                db_watcher.close()
+            finally:
+                lease_watcher.close()
+
+        close_fut = asyncio.get_running_loop().run_in_executor(None, _close_watchers)
+        try:
+            await asyncio.shield(close_fut)
+        except BaseException:
+            # Under an already-cancelled task/AnyIO cancel scope, `await` raises
+            # immediately while `close_fut` stays scheduled in the executor thread
+            # to wait for any active poll lock before closing SQLite handles.
+            if sub is not None:
+                _reader, pending_writer = sub
+                pending_writer.close()
+            raise
         if sub is not None:
             _reader, pending_writer = sub
             await _close_stream_writer(pending_writer)
