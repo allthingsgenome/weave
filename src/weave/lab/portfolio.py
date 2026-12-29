@@ -431,6 +431,17 @@ def _parse_portfolio_schedule(
     raise ValueError(f"portfolio_schedule must be 'sync' or 'async', got {raw!r}")
 
 
+def _parse_coordinator_wake_every(raw: Any) -> int | None:
+    """Validate optional positive integer `coordinator_wake_every` (>= 1)."""
+    if raw is None:
+        return None
+    if isinstance(raw, bool) or not isinstance(raw, int) or raw < 1:
+        raise ValueError(
+            f"coordinator_wake_every must be a positive integer >= 1 when specified, got {raw!r}"
+        )
+    return int(raw)
+
+
 def _parse_branch_id_list(raw: Any, *, name: str) -> list[str]:
     """Parse a sequence or comma-separated string of branch IDs, validating each entry."""
     if raw is None:
@@ -1609,38 +1620,44 @@ class PortfolioOrchestrator:
     ) -> None:
         branch_id = branch.branch_id
         if self.daemon.stop_requested:
+            with self._rpc_lock:
+                self._in_flight_branch_ids.discard(branch_id)
             return
 
-        latest_branch = self.daemon.db.get_branch(branch_id)
-        latest_alloc = self.daemon.db.get_round_allocation(round_id, branch_id)
-        if (
-            latest_branch is None
-            or latest_branch.state in _TERMINAL_BRANCH_STATES
-            or latest_alloc is None
-            or latest_alloc.status in _TERMINAL_ALLOC_STATUSES
-        ):
-            return
+        with self._rpc_lock:
+            latest_branch = self.daemon.db.get_branch(branch_id)
+            latest_alloc = self.daemon.db.get_round_allocation(round_id, branch_id)
+            if (
+                latest_branch is None
+                or latest_branch.state in _TERMINAL_BRANCH_STATES
+                or latest_alloc is None
+                or latest_alloc.status in _TERMINAL_ALLOC_STATUSES
+            ):
+                self._in_flight_branch_ids.discard(branch_id)
+                return
 
-        branch_wt = self.daemon.paths.branch_worktree_dir(branch_id)
-        branch_ws = self.daemon.workspace.for_branch(branch_id)
-        start_branch_cost = float(self.daemon._branch_total_cost(branch_id))
-        prior_round_spent = float(latest_alloc.cost_spent)
+            branch_wt = self.daemon.paths.branch_worktree_dir(branch_id)
+            branch_ws = self.daemon.workspace.for_branch(branch_id)
+            start_branch_cost = float(self.daemon._branch_total_cost(branch_id))
+            prior_round_spent = float(latest_alloc.cost_spent)
 
-        self.daemon.clear_branch_stop(branch_id)
-        self.daemon._set_branch_round_base_cost(branch_id, start_branch_cost - prior_round_spent)
-        self.daemon.db.update_branch_state(
-            branch_id,
-            BranchState.ACTIVE,
-            round_budget_cap=latest_alloc.budget_cap,
-            round_eval_cap=latest_alloc.eval_cap,
-        )
-        running_alloc = latest_alloc.model_copy(
-            update={
-                "status": "running",
-                "started_at": latest_alloc.started_at or datetime.now(UTC),
-            }
-        )
-        self.daemon.db.upsert_round_allocation(running_alloc)
+            self.daemon.clear_branch_stop(branch_id)
+            self.daemon._set_branch_round_base_cost(
+                branch_id, start_branch_cost - prior_round_spent
+            )
+            self.daemon.db.update_branch_state(
+                branch_id,
+                BranchState.ACTIVE,
+                round_budget_cap=latest_alloc.budget_cap,
+                round_eval_cap=latest_alloc.eval_cap,
+            )
+            running_alloc = latest_alloc.model_copy(
+                update={
+                    "status": "running",
+                    "started_at": latest_alloc.started_at or datetime.now(UTC),
+                }
+            )
+            self.daemon.db.upsert_round_allocation(running_alloc)
 
         if branch_adapter_factory is not None:
             branch_adapter = branch_adapter_factory(branch_id)
@@ -1899,63 +1916,69 @@ class PortfolioOrchestrator:
                 with contextlib.suppress(Exception):
                     head_sha = branch_ws.head_commit()
 
-            cur_branch = self.daemon.db.get_branch(branch_id)
-            cur_alloc = self.daemon.db.get_round_allocation(round_id, branch_id)
-            final_round_cost = max(
-                prior_round_spent + cost_delta_this_run,
-                float(cur_alloc.cost_spent) if cur_alloc is not None else 0.0,
-                float(self.daemon._branch_round_live_cost(branch_id, cur_alloc)),
-            )
-
-            if cur_branch is not None and cur_branch.state != BranchState.PRUNED:
-                if unhandled_error:
-                    self.daemon.db.update_branch_state(
-                        branch_id,
-                        BranchState.FAILED,
-                        head_commit=head_sha or cur_branch.head_commit,
-                    )
-                    if cur_alloc is not None:
-                        self.daemon.db.upsert_round_allocation(
-                            cur_alloc.model_copy(
-                                update={
-                                    "status": "failed",
-                                    "cost_spent": final_round_cost,
-                                    "finished_at": datetime.now(UTC),
-                                }
-                            )
-                        )
-                elif interrupted or self.daemon.stop_requested:
-                    self.daemon.db.update_branch_state(
-                        branch_id,
-                        BranchState.PENDING,
-                        head_commit=head_sha or cur_branch.head_commit,
-                    )
-                    if cur_alloc is not None and cur_alloc.status not in _TERMINAL_ALLOC_STATUSES:
-                        self.daemon.db.upsert_round_allocation(
-                            cur_alloc.model_copy(
-                                update={
-                                    "status": "running",
-                                    "cost_spent": final_round_cost,
-                                }
-                            )
-                        )
-                else:
-                    self.daemon.db.update_branch_state(
-                        branch_id,
-                        BranchState.ROUND_COMPLETE,
-                        head_commit=head_sha or cur_branch.head_commit,
-                    )
-                    if cur_alloc is not None and cur_alloc.status not in _TERMINAL_ALLOC_STATUSES:
-                        self.daemon.db.upsert_round_allocation(
-                            cur_alloc.model_copy(
-                                update={
-                                    "status": "completed",
-                                    "cost_spent": final_round_cost,
-                                    "finished_at": datetime.now(UTC),
-                                }
-                            )
-                        )
             with self._rpc_lock:
+                cur_branch = self.daemon.db.get_branch(branch_id)
+                cur_alloc = self.daemon.db.get_round_allocation(round_id, branch_id)
+                final_round_cost = max(
+                    prior_round_spent + cost_delta_this_run,
+                    float(cur_alloc.cost_spent) if cur_alloc is not None else 0.0,
+                    float(self.daemon._branch_round_live_cost(branch_id, cur_alloc)),
+                )
+
+                if cur_branch is not None and cur_branch.state != BranchState.PRUNED:
+                    if unhandled_error:
+                        self.daemon.db.update_branch_state(
+                            branch_id,
+                            BranchState.FAILED,
+                            head_commit=head_sha or cur_branch.head_commit,
+                        )
+                        if cur_alloc is not None:
+                            self.daemon.db.upsert_round_allocation(
+                                cur_alloc.model_copy(
+                                    update={
+                                        "status": "failed",
+                                        "cost_spent": final_round_cost,
+                                        "finished_at": datetime.now(UTC),
+                                    }
+                                )
+                            )
+                    elif interrupted or self.daemon.stop_requested:
+                        self.daemon.db.update_branch_state(
+                            branch_id,
+                            BranchState.PENDING,
+                            head_commit=head_sha or cur_branch.head_commit,
+                        )
+                        if (
+                            cur_alloc is not None
+                            and cur_alloc.status not in _TERMINAL_ALLOC_STATUSES
+                        ):
+                            self.daemon.db.upsert_round_allocation(
+                                cur_alloc.model_copy(
+                                    update={
+                                        "status": "running",
+                                        "cost_spent": final_round_cost,
+                                    }
+                                )
+                            )
+                    else:
+                        self.daemon.db.update_branch_state(
+                            branch_id,
+                            BranchState.ROUND_COMPLETE,
+                            head_commit=head_sha or cur_branch.head_commit,
+                        )
+                        if (
+                            cur_alloc is not None
+                            and cur_alloc.status not in _TERMINAL_ALLOC_STATUSES
+                        ):
+                            self.daemon.db.upsert_round_allocation(
+                                cur_alloc.model_copy(
+                                    update={
+                                        "status": "completed",
+                                        "cost_spent": final_round_cost,
+                                        "finished_at": datetime.now(UTC),
+                                    }
+                                )
+                            )
                 self._in_flight_branch_ids.discard(branch_id)
 
     def _finalize_portfolio_completion(
@@ -2093,8 +2116,15 @@ class PortfolioOrchestrator:
         max_episodes_hit: threading.Event,
         record_result: Callable[[SessionResult], None],
         context_overrides: Mapping[str, Any],
+        coordinator_wake_every: int | None = None,
     ) -> tuple[str, str | None]:
         """Execute asynchronous continuous slot-filling portfolio orchestration."""
+        effective_wake_every = (
+            _parse_coordinator_wake_every(coordinator_wake_every)
+            if coordinator_wake_every is not None
+            else _parse_coordinator_wake_every(getattr(policy, "coordinator_wake_every", None))
+        )
+
         policy, blocked = self.engine._check_research_preflight()
         if blocked is not None:
             return blocked, None
@@ -2131,6 +2161,9 @@ class PortfolioOrchestrator:
         self.daemon._active_round_id = None
 
         in_flight: dict[concurrent.futures.Future[None], tuple[str, int]] = {}
+        coord_future: concurrent.futures.Future[SessionResult] | None = None
+        completed_since_coord = 0
+        branch_finished_during_coord = False
         worker_errors: list[tuple[str, int, Exception]] = []
         any_completed = False
         draining = False
@@ -2142,6 +2175,11 @@ class PortfolioOrchestrator:
             for bid, _ in list(in_flight.values()):
                 with contextlib.suppress(Exception):
                     self.daemon.request_branch_stop(bid)
+
+        def _request_stop_coordinator() -> None:
+            if coord_future is not None and not coord_future.done():
+                with contextlib.suppress(Exception):
+                    resolved_coord.interrupt()
 
         def _submit_available_slots(pool: concurrent.futures.ThreadPoolExecutor) -> int:
             nonlocal draining, pending_stop_reason
@@ -2165,93 +2203,124 @@ class PortfolioOrchestrator:
 
             with self._rpc_lock:
                 active_ids = frozenset(self._in_flight_branch_ids)
-            runnable = self._collect_runnable_allocations(in_flight_branches=active_ids)
-            to_launch = runnable[:free_slots]
-            if not to_launch:
+                runnable = self._collect_runnable_allocations(in_flight_branches=active_ids)
+                to_launch = runnable[:free_slots]
+                if not to_launch:
+                    return 0
+
+                claimed: list[tuple[BranchRecord, RoundAllocation]] = []
+                for br, al in to_launch:
+                    if (
+                        self.daemon.stop_requested
+                        or self.daemon.agent_stop_requested
+                        or max_episodes_hit.is_set()
+                    ):
+                        break
+                    cur_br = self.daemon.db.get_branch(br.branch_id)
+                    cur_al = self.daemon.db.get_round_allocation(al.round_id, br.branch_id)
+                    if (
+                        cur_br is None
+                        or cur_br.state in _TERMINAL_BRANCH_STATES
+                        or cur_al is None
+                        or cur_al.status in _TERMINAL_ALLOC_STATUSES
+                        or cur_br.branch_id in self._in_flight_branch_ids
+                    ):
+                        continue
+                    self._in_flight_branch_ids.add(cur_br.branch_id)
+                    claimed.append((cur_br, cur_al))
+
+            if not claimed:
                 return 0
 
-            max_launch_round = max(al.round_id for _, al in to_launch)
+            max_launch_round = max(al.round_id for _, al in claimed)
             if max_launch_round > 1 or self.daemon.db.count_evals() > 0:
                 self.refresh_verified_evidence(round_id=max_launch_round)
 
             submitted = 0
-            for br, al in to_launch:
-                if (
-                    self.daemon.stop_requested
-                    or self.daemon.agent_stop_requested
-                    or max_episodes_hit.is_set()
-                ):
-                    break
-                cur_br = self.daemon.db.get_branch(br.branch_id)
-                cur_al = self.daemon.db.get_round_allocation(al.round_id, br.branch_id)
-                if (
-                    cur_br is None
-                    or cur_br.state in _TERMINAL_BRANCH_STATES
-                    or cur_al is None
-                    or cur_al.status in _TERMINAL_ALLOC_STATUSES
-                ):
-                    continue
+            try:
+                for cur_br, cur_al in claimed:
+                    slot_payload: dict[str, Any] = {
+                        "branch_id": cur_br.branch_id,
+                        "round_id": cur_al.round_id,
+                        "schedule": PortfolioSchedule.ASYNC.value,
+                        "in_flight_count": len(in_flight) + 1,
+                        "max_parallel_branches": eff_parallel,
+                    }
+                    self.daemon.ledger.record_portfolio_event(
+                        "portfolio_slot_started",
+                        slot_payload,
+                        lab_id=policy.lab_id,
+                        isolation_tier=resolved_coord.capabilities.isolation_tier,
+                    )
+                    self.daemon._publish_event(
+                        "portfolio_slot_started",
+                        message=(
+                            f"Started async slot for {cur_br.branch_id} "
+                            f"(round {cur_al.round_id})"
+                        ),
+                        data=slot_payload,
+                        branch_id=cur_br.branch_id,
+                        round_id=cur_al.round_id,
+                    )
+                    fut = pool.submit(
+                        self._run_branch_round,
+                        round_id=cur_al.round_id,
+                        branch=cur_br,
+                        alloc=cur_al,
+                        adapter_name=adapter_name,
+                        session_mode=session_mode,
+                        adapter=adapter,
+                        branch_adapter_factory=branch_adapter_factory,
+                        alloc_episode_id=try_alloc_branch_ep,
+                        record_result=record_result,
+                        context_overrides=context_overrides,
+                    )
+                    in_flight[fut] = (cur_br.branch_id, cur_al.round_id)
+                    submitted += 1
+            except BaseException:
+                submitted_ids = {bid for bid, _ in in_flight.values()}
                 with self._rpc_lock:
-                    self._in_flight_branch_ids.add(cur_br.branch_id)
-                slot_payload: dict[str, Any] = {
-                    "branch_id": cur_br.branch_id,
-                    "round_id": cur_al.round_id,
-                    "schedule": PortfolioSchedule.ASYNC.value,
-                    "in_flight_count": len(in_flight) + 1,
-                    "max_parallel_branches": eff_parallel,
-                }
-                self.daemon.ledger.record_portfolio_event(
-                    "portfolio_slot_started",
-                    slot_payload,
-                    lab_id=policy.lab_id,
-                    isolation_tier=resolved_coord.capabilities.isolation_tier,
-                )
-                self.daemon._publish_event(
-                    "portfolio_slot_started",
-                    message=(
-                        f"Started async slot for {cur_br.branch_id} "
-                        f"(round {cur_al.round_id})"
-                    ),
-                    data=slot_payload,
-                    branch_id=cur_br.branch_id,
-                    round_id=cur_al.round_id,
-                )
-                fut = pool.submit(
-                    self._run_branch_round,
-                    round_id=cur_al.round_id,
-                    branch=cur_br,
-                    alloc=cur_al,
-                    adapter_name=adapter_name,
-                    session_mode=session_mode,
-                    adapter=adapter,
-                    branch_adapter_factory=branch_adapter_factory,
-                    alloc_episode_id=try_alloc_branch_ep,
-                    record_result=record_result,
-                    context_overrides=context_overrides,
-                )
-                in_flight[fut] = (cur_br.branch_id, cur_al.round_id)
-                submitted += 1
+                    for cur_br, _ in claimed:
+                        if cur_br.branch_id not in submitted_ids:
+                            self._in_flight_branch_ids.discard(cur_br.branch_id)
+                raise
             return submitted
 
-        def _wake_coordinator(pool: concurrent.futures.ThreadPoolExecutor) -> None:
-            nonlocal draining, agent_stop_seen, pending_stop_reason, error_msg
+        def _start_coordinator_async(
+            coord_pool: concurrent.futures.ThreadPoolExecutor,
+        ) -> bool:
+            nonlocal coord_future, completed_since_coord, branch_finished_during_coord
+            nonlocal draining, pending_stop_reason
+            if coord_future is not None:
+                return False
+            if (
+                draining
+                or agent_stop_seen
+                or self.daemon.agent_stop_requested
+                or self.daemon.stop_requested
+                or max_episodes_hit.is_set()
+            ):
+                return False
             _, pre_blocked = self.engine._check_research_preflight()
             if pre_blocked is not None:
                 draining = True
                 if pending_stop_reason is None:
                     pending_stop_reason = pre_blocked
-                return
+                return False
             coord_ep = try_alloc_branch_ep()
             if coord_ep is None:
                 max_episodes_hit.set()
                 draining = True
                 if pending_stop_reason is None:
                     pending_stop_reason = "max_episodes"
-                return
+                return False
 
             next_coord_round = max(1, int(self.daemon.db.max_round_id()))
-            sorted_in_flight = sorted({bid for bid, _ in in_flight.values()})
-            coord_res = self._run_coordinator_pass(
+            sorted_in_flight = tuple(sorted({bid for bid, _ in in_flight.values()}))
+            completed_since_coord = 0
+            branch_finished_during_coord = False
+            coord_future = coord_pool.submit(
+                self._run_coordinator_pass,
                 round_id=next_coord_round,
                 coord_adapter=resolved_coord,
                 session_mode=session_mode,
@@ -2262,133 +2331,185 @@ class PortfolioOrchestrator:
                 portfolio_schedule=PortfolioSchedule.ASYNC,
                 in_flight_branches=sorted_in_flight,
             )
-            record_result(coord_res)
-
-            if self.daemon.agent_stop_requested:
-                agent_stop_seen = True
-                draining = True
-                pending_stop_reason = "agent_stop"
-                _request_stop_in_flight()
-                return
-            if self.daemon.stop_requested or coord_res.status == "interrupted":
-                draining = True
-                pending_stop_reason, error_msg = self._map_stop_reason()
-                _request_stop_in_flight()
-                return
-            if coord_res.status == "error":
-                draining = True
-                pending_stop_reason = "error"
-                error_msg = coord_res.error
-                _request_stop_in_flight()
-                return
-
-            _submit_available_slots(pool)
+            return True
 
         try:
-            with concurrent.futures.ThreadPoolExecutor(
-                max_workers=eff_parallel,
-                thread_name_prefix="weave-async",
-            ) as pool:
-                _submit_available_slots(pool)
+            with (
+                concurrent.futures.ThreadPoolExecutor(
+                    max_workers=eff_parallel,
+                    thread_name_prefix="weave-async",
+                ) as pool,
+                concurrent.futures.ThreadPoolExecutor(
+                    max_workers=1,
+                    thread_name_prefix="weave-async-coord",
+                ) as coord_pool,
+            ):
+                try:
+                    _submit_available_slots(pool)
 
-                # Resume case: branches already exist, all previous allocations are terminal.
-                if not in_flight and not draining:
-                    _wake_coordinator(pool)
+                    # Resume case: branches already exist, all previous allocations are terminal.
+                    if not in_flight and not draining:
+                        _start_coordinator_async(coord_pool)
 
-                while in_flight:
-                    done, _ = concurrent.futures.wait(
-                        list(in_flight.keys()),
-                        return_when=concurrent.futures.FIRST_COMPLETED,
-                    )
-                    slot_errors: list[tuple[str, int, Exception]] = []
-                    for fut in done:
-                        bid, rid = in_flight.pop(fut)
-                        with self._rpc_lock:
-                            self._in_flight_branch_ids.discard(bid)
-                        try:
-                            fut.result()
-                        except Exception as exc:
-                            br_after = self.daemon.db.get_branch(bid)
-                            if br_after is None or br_after.state != BranchState.PRUNED:
-                                slot_errors.append((bid, rid, exc))
-                                worker_errors.append((bid, rid, exc))
-                        else:
-                            br_after = self.daemon.db.get_branch(bid)
-                            al_after = self.daemon.db.get_round_allocation(rid, bid)
-                            if al_after is not None and al_after.status == "completed":
-                                any_completed = True
-                            slot_done_payload: dict[str, Any] = {
-                                "branch_id": bid,
-                                "round_id": rid,
-                                "state": (
-                                    br_after.state.value if br_after is not None else "unknown"
-                                ),
-                                "status": (
-                                    al_after.status if al_after is not None else "unknown"
-                                ),
-                                "schedule": PortfolioSchedule.ASYNC.value,
-                            }
-                            self.daemon.ledger.record_portfolio_event(
-                                "portfolio_slot_completed",
-                                slot_done_payload,
-                                lab_id=policy.lab_id,
-                                isolation_tier=resolved_coord.capabilities.isolation_tier,
-                            )
-                            self.daemon._publish_event(
-                                "portfolio_slot_completed",
-                                message=f"Completed async slot for {bid} (round {rid})",
-                                data=slot_done_payload,
-                                branch_id=bid,
-                                round_id=rid,
-                            )
+                    while in_flight or coord_future is not None:
+                        wait_set: list[concurrent.futures.Future[Any]] = list(in_flight.keys())
+                        if coord_future is not None:
+                            wait_set.append(coord_future)
 
-                    integrity_err = self.daemon.pop_integrity_error()
-                    if integrity_err is not None:
-                        _request_stop_in_flight()
-                        raise integrity_err
-
-                    if self.daemon.stop_requested:
-                        draining = True
-                        pending_stop_reason, error_msg = self._map_stop_reason()
-                        _request_stop_in_flight()
-                        continue
-
-                    if max_episodes_hit.is_set():
-                        draining = True
-                        if pending_stop_reason is None:
-                            pending_stop_reason = "max_episodes"
-                        continue
-
-                    if agent_stop_seen or self.daemon.agent_stop_requested:
-                        agent_stop_seen = True
-                        draining = True
-                        if pending_stop_reason is None:
-                            pending_stop_reason = "agent_stop"
-                        continue
-
-                    if self.daemon.db.count_evals() > 0 or self.daemon.db.max_round_id() >= 1:
-                        self.refresh_verified_evidence(
-                            round_id=max(1, int(self.daemon.db.max_round_id()))
+                        done, _ = concurrent.futures.wait(
+                            wait_set,
+                            return_when=concurrent.futures.FIRST_COMPLETED,
                         )
 
-                    if not draining:
-                        # Immediately refill freed slots from already-queued allocations.
-                        _submit_available_slots(pool)
+                        coord_done = coord_future is not None and coord_future in done
+                        branch_done = [fut for fut in done if fut in in_flight]
 
-                        # Fail fast if all attempted workers crashed and nothing remains queued.
-                        if (
-                            slot_errors
-                            and not in_flight
-                            and not any_completed
-                            and not self._collect_runnable_allocations()
+                        for fut in branch_done:
+                            bid, rid = in_flight.pop(fut)
+                            with self._rpc_lock:
+                                self._in_flight_branch_ids.discard(bid)
+                            try:
+                                fut.result()
+                            except Exception as exc:
+                                br_after = self.daemon.db.get_branch(bid)
+                                if br_after is None or br_after.state != BranchState.PRUNED:
+                                    worker_errors.append((bid, rid, exc))
+                                    completed_since_coord += 1
+                                    if coord_future is not None:
+                                        branch_finished_during_coord = True
+                            else:
+                                br_after = self.daemon.db.get_branch(bid)
+                                al_after = self.daemon.db.get_round_allocation(rid, bid)
+                                if al_after is not None and al_after.status == "completed":
+                                    any_completed = True
+                                if br_after is None or br_after.state != BranchState.PRUNED:
+                                    completed_since_coord += 1
+                                    if coord_future is not None:
+                                        branch_finished_during_coord = True
+                                slot_done_payload: dict[str, Any] = {
+                                    "branch_id": bid,
+                                    "round_id": rid,
+                                    "state": (
+                                        br_after.state.value
+                                        if br_after is not None
+                                        else "unknown"
+                                    ),
+                                    "status": (
+                                        al_after.status if al_after is not None else "unknown"
+                                    ),
+                                    "schedule": PortfolioSchedule.ASYNC.value,
+                                }
+                                self.daemon.ledger.record_portfolio_event(
+                                    "portfolio_slot_completed",
+                                    slot_done_payload,
+                                    lab_id=policy.lab_id,
+                                    isolation_tier=resolved_coord.capabilities.isolation_tier,
+                                )
+                                self.daemon._publish_event(
+                                    "portfolio_slot_completed",
+                                    message=f"Completed async slot for {bid} (round {rid})",
+                                    data=slot_done_payload,
+                                    branch_id=bid,
+                                    round_id=rid,
+                                )
+
+                        if coord_done:
+                            finished_coord = coord_future
+                            coord_future = None
+                            assert finished_coord is not None
+                            coord_res = finished_coord.result()
+                            record_result(coord_res)
+
+                            if self.daemon.stop_requested:
+                                draining = True
+                                pending_stop_reason, error_msg = self._map_stop_reason()
+                                _request_stop_in_flight()
+                            elif self.daemon.agent_stop_requested:
+                                agent_stop_seen = True
+                                draining = True
+                                pending_stop_reason = "agent_stop"
+                                _request_stop_in_flight()
+                            elif coord_res.status == "interrupted":
+                                draining = True
+                                pending_stop_reason, error_msg = self._map_stop_reason()
+                                _request_stop_in_flight()
+                            elif coord_res.status == "error":
+                                draining = True
+                                pending_stop_reason = "error"
+                                error_msg = coord_res.error
+                                _request_stop_in_flight()
+
+                        integrity_err = self.daemon.pop_integrity_error()
+                        if integrity_err is not None:
+                            raise integrity_err
+
+                        if self.daemon.stop_requested:
+                            draining = True
+                            pending_stop_reason, error_msg = self._map_stop_reason()
+                            _request_stop_in_flight()
+                            _request_stop_coordinator()
+                            continue
+
+                        if agent_stop_seen or self.daemon.agent_stop_requested:
+                            agent_stop_seen = True
+                            draining = True
+                            if pending_stop_reason is None:
+                                pending_stop_reason = "agent_stop"
+                            _request_stop_in_flight()
+                            continue
+
+                        if max_episodes_hit.is_set():
+                            draining = True
+                            if pending_stop_reason is None:
+                                pending_stop_reason = "max_episodes"
+                            continue
+
+                        if branch_done and (
+                            self.daemon.db.count_evals() > 0 or self.daemon.db.max_round_id() >= 1
                         ):
-                            pending_stop_reason = "error"
-                            error_msg = str(worker_errors[0][2])
-                            break
+                            self.refresh_verified_evidence(
+                                round_id=max(1, int(self.daemon.db.max_round_id()))
+                            )
 
-                        # Wake Coordinator while remaining siblings keep running in parallel.
-                        if not draining and len(in_flight) < eff_parallel:
-                            _wake_coordinator(pool)
+                        if not draining:
+                            # Immediately refill freed slots from already-queued allocations
+                            # without waiting for an active Coordinator pass to finish.
+                            submitted = _submit_available_slots(pool)
+
+                            # Fail fast if all attempted workers crashed and nothing remains
+                            # queued (and no Coordinator pass is active).
+                            if (
+                                worker_errors
+                                and not in_flight
+                                and coord_future is None
+                                and not any_completed
+                                and not self._collect_runnable_allocations()
+                            ):
+                                draining = True
+                                pending_stop_reason = "error"
+                                error_msg = str(worker_errors[0][2])
+                                break
+
+                            if not draining and coord_future is None:
+                                periodic_due = (
+                                    effective_wake_every is not None
+                                    and completed_since_coord >= effective_wake_every
+                                )
+                                if coord_done:
+                                    dirty_slot_wake = (
+                                        branch_finished_during_coord
+                                        and submitted == 0
+                                        and len(in_flight) < eff_parallel
+                                    )
+                                    if periodic_due or dirty_slot_wake:
+                                        _start_coordinator_async(coord_pool)
+                                else:
+                                    if periodic_due or len(in_flight) < eff_parallel:
+                                        _start_coordinator_async(coord_pool)
+                except BaseException:
+                    _request_stop_in_flight()
+                    _request_stop_coordinator()
+                    raise
         finally:
             with self._rpc_lock:
                 self._in_flight_branch_ids.clear()
@@ -2417,6 +2538,7 @@ class PortfolioOrchestrator:
         coordinator_adapter: AgentAdapter | None = None,
         branch_adapter_factory: Callable[[str], AgentAdapter] | None = None,
         portfolio_schedule: PortfolioSchedule | str | None = None,
+        coordinator_wake_every: int | None = None,
         **context_overrides: Any,
     ) -> Any:
         """Execute sync or async continuous slot-filling portfolio campaign within ceilings."""
@@ -2437,6 +2559,7 @@ class PortfolioOrchestrator:
             if portfolio_schedule is not None
             else None
         )
+        explicit_wake_every = _parse_coordinator_wake_every(coordinator_wake_every)
 
         t0 = time.monotonic()
         prev_par_override = self.daemon._max_parallel_branches_override
@@ -2452,6 +2575,13 @@ class PortfolioOrchestrator:
                     else _parse_portfolio_schedule(
                         getattr(policy, "portfolio_schedule", None),
                         default=PortfolioSchedule.SYNC,
+                    )
+                )
+                effective_wake_every = (
+                    explicit_wake_every
+                    if explicit_wake_every is not None
+                    else _parse_coordinator_wake_every(
+                        getattr(policy, "coordinator_wake_every", None)
                     )
                 )
                 eff_parallel = int(self.daemon.effective_max_parallel_branches())
@@ -2581,6 +2711,7 @@ class PortfolioOrchestrator:
                             max_episodes_hit=max_episodes_hit,
                             record_result=_record_result,
                             context_overrides=context_overrides,
+                            coordinator_wake_every=effective_wake_every,
                         )
                     else:
                         # Step A: Resume inspection & optional Round 0 Coordinator planning/EDA

@@ -587,6 +587,7 @@ class CampaignPolicy(BaseModel):
     max_parallel_branches: int = Field(default=1, ge=1, le=64)
     portfolio_branch_specs: list[str] = Field(default_factory=list)
     portfolio_schedule: PortfolioSchedule = PortfolioSchedule.SYNC
+    coordinator_wake_every: int | None = Field(default=None, ge=1, le=64)
     shared_eda_enabled: bool = True
     eval_limits: EvalLimits = Field(default_factory=EvalLimits)
 
@@ -641,6 +642,8 @@ class CampaignPolicy(BaseModel):
                 dumped.pop(key, None)
         if self.portfolio_schedule == PortfolioSchedule.SYNC:
             dumped.pop("portfolio_schedule", None)
+        if self.coordinator_wake_every is None:
+            dumped.pop("coordinator_wake_every", None)
         if self.eval_limits.is_empty():
             dumped.pop("eval_limits", None)
         return canonical_json(dumped)

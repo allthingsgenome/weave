@@ -6965,6 +6965,7 @@ class CampaignEngine:
         coordinator_adapter: AgentAdapter | None = None,
         branch_adapter_factory: Callable[[str], AgentAdapter] | None = None,
         portfolio_schedule: PortfolioSchedule | str | None = None,
+        coordinator_wake_every: int | None = None,
         **context_overrides: Any,
     ) -> CampaignSummary:
         """Execute continuous, episodic, or multi-branch portfolio research within hard ceilings."""
@@ -6989,6 +6990,7 @@ class CampaignEngine:
                     coordinator_adapter=coordinator_adapter,
                     branch_adapter_factory=branch_adapter_factory,
                     portfolio_schedule=portfolio_schedule,
+                    coordinator_wake_every=coordinator_wake_every,
                     **context_overrides,
                 ),
             )
