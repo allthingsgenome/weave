@@ -374,6 +374,13 @@ class ExplorationMode(StrEnum):
     PORTFOLIO = "portfolio"
 
 
+class PortfolioSchedule(StrEnum):
+    """Portfolio scheduling strategy (`sync` round barriers vs. `async` continuous slot filling)."""
+
+    SYNC = "sync"
+    ASYNC = "async"
+
+
 class BranchState(StrEnum):
     """Lifecycle states for a branch inside a multi-branch portfolio campaign."""
 
@@ -576,9 +583,10 @@ class CampaignPolicy(BaseModel):
     task_config: dict[str, Any] = Field(default_factory=dict)
     created_at: datetime | None = None
     exploration_mode: ExplorationMode = ExplorationMode.SINGLE
-    portfolio_branches: int = Field(default=1, ge=1, le=16)
-    max_parallel_branches: int = Field(default=1, ge=1, le=16)
+    portfolio_branches: int = Field(default=1, ge=1, le=64)
+    max_parallel_branches: int = Field(default=1, ge=1, le=64)
     portfolio_branch_specs: list[str] = Field(default_factory=list)
+    portfolio_schedule: PortfolioSchedule = PortfolioSchedule.SYNC
     shared_eda_enabled: bool = True
     eval_limits: EvalLimits = Field(default_factory=EvalLimits)
 
@@ -631,6 +639,8 @@ class CampaignPolicy(BaseModel):
                 "shared_eda_enabled",
             ):
                 dumped.pop(key, None)
+        if self.portfolio_schedule == PortfolioSchedule.SYNC:
+            dumped.pop("portfolio_schedule", None)
         if self.eval_limits.is_empty():
             dumped.pop("eval_limits", None)
         return canonical_json(dumped)
@@ -654,6 +664,8 @@ class BranchRecord(BaseModel):
     state: BranchState = BranchState.PENDING
     parent_branch_id: str | None = None
     parent_commit: str | None = None
+    secondary_parent_ids: list[str] = Field(default_factory=list)
+    secondary_parent_commits: dict[str, str] = Field(default_factory=dict)
     base_commit: str | None = None
     head_commit: str | None = None
     best_eval_id: int | None = Field(default=None, ge=1)
@@ -1003,6 +1015,7 @@ __all__ = [
     "LeaseRecord",
     "LeaseState",
     "LedgerEntry",
+    "PortfolioSchedule",
     "ResourceSpec",
     "RoundAllocation",
     "SteeringNoteRecord",

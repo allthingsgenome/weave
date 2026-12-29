@@ -35,6 +35,12 @@ def default_weave_home() -> Path:
     return (Path.home() / ".weave").resolve()
 
 
+def default_catalog_dir(weave_home: Path | None = None) -> Path:
+    """Return the opt-in local prior catalog root (`<weave_home>/catalog`)."""
+    base = weave_home.expanduser().resolve() if weave_home is not None else default_weave_home()
+    return base / "catalog"
+
+
 def _validate_lab_id(lab_id: str) -> str:
     if lab_id in {".", ".."} or not _LAB_ID_RE.fullmatch(lab_id):
         raise ValueError(
@@ -84,10 +90,13 @@ class LabPaths:
     branches_dir: Path
     shared_memory_dir: Path
     coordinator_state_dir: Path
+    ensembles_dir: Path
+    priors_dir: Path
     git_dir: Path
     git_meta_path: Path
     worktree_dir: Path
     global_leases_db: Path
+    catalog_dir: Path
 
     def __init__(
         self,
@@ -117,6 +126,8 @@ class LabPaths:
         resolved_shared_memory = resolved_home / "shared_memory"
         resolved_agent_state = resolved_home / "agent_state"
         resolved_coordinator_state = resolved_agent_state / "coordinator"
+        resolved_ensembles = resolved_home / "ensembles"
+        resolved_priors = resolved_home / "ro_docs" / "priors"
         resolved_db = resolved_home / "lab.db"
         resolved_policy = resolved_home / "policy.json"
         resolved_policy_sha = resolved_home / "policy.sha256"
@@ -135,6 +146,7 @@ class LabPaths:
             if global_leases_db is not None
             else resolved_weave_home / "global_leases.db"
         )
+        resolved_catalog = resolved_weave_home / "catalog"
 
         # Ensure the agent-writable worktree never contains Zone 1 secrets or resides inside sealed.
         zone1_protected = (
@@ -155,6 +167,8 @@ class LabPaths:
             resolved_shared_memory,
             resolved_agent_state,
             resolved_coordinator_state,
+            resolved_ensembles,
+            resolved_priors,
             resolved_git_dir,
             resolved_git_meta,
             resolved_global_leases,
@@ -188,10 +202,13 @@ class LabPaths:
         object.__setattr__(self, "branches_dir", resolved_branches)
         object.__setattr__(self, "shared_memory_dir", resolved_shared_memory)
         object.__setattr__(self, "coordinator_state_dir", resolved_coordinator_state)
+        object.__setattr__(self, "ensembles_dir", resolved_ensembles)
+        object.__setattr__(self, "priors_dir", resolved_priors)
         object.__setattr__(self, "git_dir", resolved_git_dir)
         object.__setattr__(self, "git_meta_path", resolved_git_meta)
         object.__setattr__(self, "worktree_dir", resolved_worktree)
         object.__setattr__(self, "global_leases_db", resolved_global_leases)
+        object.__setattr__(self, "catalog_dir", resolved_catalog)
 
     @classmethod
     def for_lab(
@@ -1097,6 +1114,7 @@ __all__ = [
     "atomic_replace_file_nofollow",
     "atomic_write_text",
     "copy_tree_nofollow",
+    "default_catalog_dir",
     "default_weave_home",
     "hash_directory_tree",
     "open_dir_nofollow",
