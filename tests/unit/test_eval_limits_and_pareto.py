@@ -61,6 +61,7 @@ def test_campaign_policy_canonical_sha256_omits_empty_eval_limits() -> None:
         "portfolio_branches",
         "max_parallel_branches",
         "portfolio_schedule",
+        "coordinator_wake_every",
         "portfolio_branch_specs",
         "shared_eda_enabled",
         "eval_limits",

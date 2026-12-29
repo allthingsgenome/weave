@@ -28,6 +28,7 @@ from weave.lab.distill import (
     DistillError,
     TeacherDistillManifest,
     load_teacher_manifest,
+    materialize_augmented_teacher_targets,
     materialize_teacher_targets,
 )
 from weave.lab.egress import (
@@ -139,6 +140,7 @@ __all__ = [
     "load_ensemble_spec",
     "load_teacher_manifest",
     "load_verified_archive_manifest",
+    "materialize_augmented_teacher_targets",
     "materialize_teacher_targets",
     "publish_lab_to_catalog",
     "redact_eval_receipt",

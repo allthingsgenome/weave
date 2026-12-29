@@ -204,6 +204,7 @@ Open the printed tokenized `http://127.0.0.1:8765/?token=...` URL in your browse
 | `weave decide` | Agent | Record `keep`, `pivot`, `discard`, or `stop` with git checkpoint/rollback |
 | `weave portfolio` | Coordinator | Create/fork/crossover (`--parents`) or prune branches, allocate rounds, write shared findings |
 | `weave ensemble` | Host | Build SHA-256-verified OOF-CV diversity ensembles (`caruana`, `simplex`, `equal`) over archived val preds |
+| `weave distill-label` | Host | Label an unlabeled augmented sequence pool in Zone 3 using verified teachers (mean + epistemic std) |
 | `weave catalog` | Host | Publish, list, inspect, and remove sanitized local prior architectures (`~/.weave/catalog/`) |
 | `weave note` | Host | Send an audited non-blocking human steering note to a live `LabDaemon` |
 | `weave steer` | Host | Send a steering note and/or monotonic budget/eval top-up to a live `LabDaemon` |

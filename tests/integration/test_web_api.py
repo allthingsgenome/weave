@@ -3659,6 +3659,7 @@ def test_web_api_legacy_single_branch_lab_portfolio_disabled_and_backwards_compa
             "current_round": 0,
             "max_parallel_branches": 1,
             "target_branches": 1,
+            "portfolio_schedule": "sync",
             "branch_count": 0,
             "active_branch_count": 0,
             "pruned_branch_count": 0,

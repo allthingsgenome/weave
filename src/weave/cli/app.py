@@ -70,7 +70,10 @@ from weave.lab.catalog import (
     stage_catalog_priors_for_lab,
 )
 from weave.lab.db import GlobalLeaseDB, LabDB
-from weave.lab.distill import materialize_teacher_targets
+from weave.lab.distill import (
+    materialize_augmented_teacher_targets,
+    materialize_teacher_targets,
+)
 from weave.lab.engine import CampaignEngine, LabDaemon, amend_lab_budget
 from weave.lab.ensemble import build_diversity_ensemble, load_ensemble_spec
 from weave.lab.leases import LeaseManager
@@ -943,6 +946,18 @@ def init_cmd(
             help="Portfolio branch scheduling mode (sync|async; default: sync).",
         ),
     ] = "sync",
+    coordinator_wake_every: Annotated[
+        int | None,
+        typer.Option(
+            "--coordinator-wake-every",
+            min=1,
+            max=64,
+            help=(
+                "Optional async-mode cadence: wake Coordinator every N completed branch slots "
+                "even when queued allocations keep all parallel slots full."
+            ),
+        ),
+    ] = None,
     branch_spec: Annotated[
         list[str] | None,
         typer.Option(
@@ -1014,6 +1029,17 @@ def init_cmd(
             help="Per-teacher prediction timeout in seconds (default: 1800).",
         ),
     ] = 1800.0,
+    teacher_extra_inputs: Annotated[
+        Path | None,
+        typer.Option(
+            "--teacher-extra-inputs",
+            help=(
+                "Optional unlabeled augmented sequence pool (Parquet/CSV/TSV/NPZ/init.yaml) "
+                "to label with Stage 2 teachers into read-only teacher_aug_targets.* "
+                "(requires --teachers)."
+            ),
+        ),
+    ] = None,
     catalog_priors: Annotated[
         str | None,
         typer.Option(
@@ -1107,6 +1133,10 @@ def init_cmd(
         raise _fail(f"--idle-reap-min must be > 0, got {idle_reap_min}")
     if not math.isfinite(teacher_timeout_s) or teacher_timeout_s <= 0.0:
         raise _fail(f"--teacher-timeout-s must be a finite number > 0, got {teacher_timeout_s!r}")
+    if teacher_extra_inputs is not None and (teachers is None or not teachers.strip()):
+        raise _fail("--teacher-extra-inputs requires --teachers")
+    if coordinator_wake_every is not None and branches == 1:
+        raise _fail("--coordinator-wake-every requires --branches >= 2")
 
     norm_sandbox_backend = sandbox_backend.strip().lower()
     if norm_sandbox_backend not in {"auto", "bwrap", "apptainer"}:
@@ -1379,6 +1409,7 @@ def init_cmd(
             portfolio_branches=branches,
             max_parallel_branches=resolved_max_parallel,
             portfolio_schedule=resolved_portfolio_schedule,
+            coordinator_wake_every=coordinator_wake_every,
             portfolio_branch_specs=cleaned_branch_specs,
             shared_eda_enabled=shared_eda_enabled,
             eval_limits=eval_limits,
@@ -1390,6 +1421,7 @@ def init_cmd(
         )
 
         teacher_manifest_payload: dict[str, Any] | None = None
+        teacher_aug_manifest_payload: dict[str, Any] | None = None
         if teachers is not None and teachers.strip():
             eff_sif = sandbox_sif.expanduser() if sandbox_sif is not None else None
             if eff_sif is None:
@@ -1397,13 +1429,14 @@ def init_cmd(
                 if env_sif:
                     eff_sif = Path(env_sif)
             distill_sandbox = select_sandbox_backend(norm_sandbox_backend, sif_path=eff_sif)
+            eff_wh = wh if wh is not None else paths.catalog_dir.parent
             distill_manifest = materialize_teacher_targets(
                 source=teachers.strip(),
                 target_paths=paths,
                 target_policy=policy,
                 target_prepared=prepared,
                 sandbox=distill_sandbox,
-                weave_home=wh if wh is not None else paths.catalog_dir.parent,
+                weave_home=eff_wh,
                 max_members=teacher_max_members,
                 eval_ids=parsed_teacher_eval_ids or None,
                 backend=teacher_backend,
@@ -1413,6 +1446,28 @@ def init_cmd(
                 predict_timeout_s=teacher_timeout_s,
             )
             teacher_manifest_payload = distill_manifest.model_dump(mode="json")
+            if teacher_extra_inputs is not None:
+                aug_in_path = _validate_existing_input_path(
+                    teacher_extra_inputs, "Teacher augmented inputs"
+                )
+                aug_manifest = materialize_augmented_teacher_targets(
+                    source=teachers.strip(),
+                    extra_inputs=aug_in_path,
+                    output_dir=prepared.train_path.parent,
+                    target_paths=paths,
+                    target_policy=policy,
+                    target_prepared=prepared,
+                    sandbox=distill_sandbox,
+                    weave_home=eff_wh,
+                    max_members=teacher_max_members,
+                    eval_ids=parsed_teacher_eval_ids or None,
+                    backend=teacher_backend,
+                    gpu=teacher_gpu,
+                    separate_eval_vm=teacher_separate_eval_vm,
+                    sandbox_sif=eff_sif,
+                    predict_timeout_s=teacher_timeout_s,
+                )
+                teacher_aug_manifest_payload = aug_manifest.model_dump(mode="json")
             # Refresh dataset_sha256 so Stage 2 remote dataset cache never collides with Stage 1.
             prepared = prepared.model_copy(
                 update={"dataset_sha256": hash_directory_tree(prepared.train_path.parent)}
@@ -1445,6 +1500,8 @@ def init_cmd(
         db.set_meta("split_audit", audit.model_dump(mode="json"))
         if teacher_manifest_payload is not None:
             db.set_meta("teacher_manifest", teacher_manifest_payload)
+        if teacher_aug_manifest_payload is not None:
+            db.set_meta("teacher_aug_manifest", teacher_aug_manifest_payload)
         if staged_priors_payload:
             db.set_meta("catalog_priors", staged_priors_payload)
 
@@ -1519,6 +1576,8 @@ def init_cmd(
         }
         if teacher_manifest_payload is not None:
             init_json["teacher_manifest"] = teacher_manifest_payload
+        if teacher_aug_manifest_payload is not None:
+            init_json["teacher_aug_manifest"] = teacher_aug_manifest_payload
         if staged_priors_payload:
             init_json["catalog_priors"] = staged_priors_payload
         typer.echo(
@@ -1686,6 +1745,7 @@ def _execute_research_campaign(
     acquire_interval_s: float | None,
     max_parallel_branches: int | None = None,
     portfolio_schedule: str | None = None,
+    coordinator_wake_every: int | None = None,
     coordinator_model: str | None = None,
     sandbox_sif: Path | None = None,
     json_out: bool,
@@ -1763,6 +1823,7 @@ def _execute_research_campaign(
             max_parallel_branches=max_parallel_branches,
             coordinator_model=resolved_coordinator_model,
             portfolio_schedule=resolved_schedule,
+            coordinator_wake_every=coordinator_wake_every,
             **overrides,
         )
     except typer.Exit:
@@ -1879,6 +1940,15 @@ def run_cmd(
             help="Optional runtime override for portfolio schedule (sync|async).",
         ),
     ] = None,
+    coordinator_wake_every: Annotated[
+        int | None,
+        typer.Option(
+            "--coordinator-wake-every",
+            min=1,
+            max=64,
+            help="Optional async-mode runtime override: wake Coordinator every N completed slots.",
+        ),
+    ] = None,
     coordinator_model: Annotated[
         str | None,
         typer.Option(
@@ -1921,6 +1991,7 @@ def run_cmd(
         acquire_interval_s=acquire_interval_s,
         max_parallel_branches=max_parallel_branches,
         portfolio_schedule=portfolio_schedule,
+        coordinator_wake_every=coordinator_wake_every,
         coordinator_model=coordinator_model,
         sandbox_sif=sandbox_sif,
         json_out=json_out,
@@ -2049,6 +2120,15 @@ def resume_cmd(
             help="Optional runtime override for portfolio schedule (sync|async).",
         ),
     ] = None,
+    coordinator_wake_every: Annotated[
+        int | None,
+        typer.Option(
+            "--coordinator-wake-every",
+            min=1,
+            max=64,
+            help="Optional async-mode runtime override: wake Coordinator every N completed slots.",
+        ),
+    ] = None,
     coordinator_model: Annotated[
         str | None,
         typer.Option(
@@ -2160,6 +2240,7 @@ def resume_cmd(
         acquire_interval_s=acquire_interval_s,
         max_parallel_branches=max_parallel_branches,
         portfolio_schedule=portfolio_schedule,
+        coordinator_wake_every=coordinator_wake_every,
         coordinator_model=coordinator_model,
         sandbox_sif=sandbox_sif,
         json_out=json_out,
@@ -3061,6 +3142,240 @@ def ensemble_cmd(
         _console().print(f"Saved ensemble spec to {saved_path}")
         if out is not None:
             _console().print(f"Also wrote ensemble spec to {out.expanduser().resolve()}")
+
+
+# ---------------------------------------------------------------------------
+# Subcommand 6b2: weave distill-label (host-only Zone 3 augmented pool labeling)
+# ---------------------------------------------------------------------------
+
+
+@app.command("distill-label")
+def distill_label_cmd(
+    teachers: Annotated[
+        str,
+        typer.Option(
+            "--teachers",
+            help=(
+                "Teacher source (ensemble spec JSON path, teacher lab home, "
+                "or teacher lab ID under --labs-root)."
+            ),
+        ),
+    ],
+    inputs: Annotated[
+        Path,
+        typer.Option(
+            "--inputs",
+            help="Unlabeled augmented sequence pool (Parquet, CSV, TSV, NPZ, or .init.yaml).",
+        ),
+    ],
+    out: Annotated[
+        Path | None,
+        typer.Option(
+            "--out",
+            help=(
+                "Output directory for read-only teacher targets + manifest "
+                "(mutually exclusive with --lab-id / --lab-home)."
+            ),
+        ),
+    ] = None,
+    lab_id: Annotated[
+        str | None,
+        typer.Option(
+            "--lab-id",
+            help=(
+                "Target student lab ID to stage read-only augmented targets "
+                "into /lab/data/train/."
+            ),
+        ),
+    ] = None,
+    lab_home: Annotated[
+        Path | None,
+        typer.Option("--lab-home", help="Explicit target student lab home directory."),
+    ] = None,
+    labs_root: Annotated[
+        Path | None, typer.Option("--labs-root", help="Root Weave directory.")
+    ] = None,
+    teacher_max_members: Annotated[
+        int | None,
+        typer.Option(
+            "--teacher-max-members",
+            min=1,
+            help="Max teachers when auto-building an ensemble from a source lab.",
+        ),
+    ] = None,
+    teacher_eval_ids: Annotated[
+        list[str] | None,
+        typer.Option(
+            "--teacher-eval-ids",
+            help="Optional CSV/repeatable eval IDs from the source teacher lab.",
+        ),
+    ] = None,
+    teacher_backend: Annotated[
+        str,
+        typer.Option(
+            "--teacher-backend",
+            help="Backend for teacher inference (local|colab|ssh).",
+        ),
+    ] = "local",
+    teacher_gpu: Annotated[
+        str | None,
+        typer.Option("--teacher-gpu", help="Optional GPU shape for remote teacher inference."),
+    ] = None,
+    teacher_separate_eval_vm: Annotated[
+        bool,
+        typer.Option(
+            "--teacher-separate-eval-vm",
+            help="Use a single ephemeral isolated VM for remote teacher inference.",
+        ),
+    ] = False,
+    teacher_timeout_s: Annotated[
+        float,
+        typer.Option(
+            "--teacher-timeout-s",
+            help="Per-teacher prediction timeout in seconds (default: 1800).",
+        ),
+    ] = 1800.0,
+    output_prefix: Annotated[
+        str,
+        typer.Option(
+            "--output-prefix",
+            help="Output filename stem (default: teacher_aug_targets).",
+        ),
+    ] = "teacher_aug_targets",
+    sandbox_backend: Annotated[
+        str, typer.Option("--sandbox-backend", help="Sandbox backend (auto|bwrap|apptainer).")
+    ] = "auto",
+    sandbox_sif: Annotated[
+        Path | None,
+        typer.Option(
+            "--sandbox-sif",
+            help="Optional Apptainer SIF image path (defaults to WEAVE_SANDBOX_SIF).",
+        ),
+    ] = None,
+    json_out: Annotated[bool, typer.Option("--json", help="Emit JSON output.")] = False,
+) -> None:
+    """Host-only Zone 3 labeling of an unlabeled augmented sequence pool with verified teachers."""
+    if not math.isfinite(teacher_timeout_s) or teacher_timeout_s <= 0.0:
+        raise _fail(f"--teacher-timeout-s must be a finite number > 0, got {teacher_timeout_s!r}")
+    norm_sb = sandbox_backend.strip().lower()
+    if norm_sb not in {"auto", "bwrap", "apptainer"}:
+        raise _fail(
+            f"--sandbox-backend must be 'auto', 'bwrap', or 'apptainer', got {sandbox_backend!r}"
+        )
+
+    has_target_lab = lab_id is not None or lab_home is not None
+    if has_target_lab and out is not None:
+        raise _fail("Provide either --out or --lab-id/--lab-home, not both")
+    if not has_target_lab and out is None:
+        raise _fail("Provide either --out <dir> or --lab-id/--lab-home")
+
+    try:
+        extra_in_path = _validate_existing_input_path(inputs, "Augmented inputs")
+        parsed_eval_ids = _parse_positive_int_csv(
+            teacher_eval_ids, flag_name="--teacher-eval-ids"
+        )
+    except Exception as exc:
+        raise _fail(str(exc)) from exc
+
+    target_paths: LabPaths | None = None
+    target_policy: CampaignPolicy | None = None
+    target_prepared: Any | None = None
+    output_dir: Path
+    weave_home = _resolve_weave_home(labs_root)
+
+    if has_target_lab:
+        try:
+            target_paths = _resolve_host_lab_paths(
+                lab_id=lab_id, lab_home=lab_home, labs_root=labs_root
+            )
+            if not target_paths.policy_path.is_file():
+                raise FileNotFoundError(f"Lab policy not found at {target_paths.policy_path}")
+            with _open_regular_nofollow(target_paths.policy_path) as fh:
+                target_policy = CampaignPolicy.model_validate_json(fh.read().decode("utf-8"))
+            from weave.tasks.base import PreparedSplitFiles
+
+            db = LabDB(target_paths.db_path)
+            try:
+                raw_prep = db.get_meta("prepared_splits")
+            finally:
+                db.close()
+            if isinstance(raw_prep, dict):
+                target_prepared = PreparedSplitFiles.model_validate(raw_prep)
+            else:
+                with _open_regular_nofollow(target_paths.sealed_dir / "prepared_splits.json") as fh:
+                    target_prepared = PreparedSplitFiles.model_validate_json(
+                        fh.read().decode("utf-8")
+                    )
+            output_dir = target_prepared.train_path.parent
+            weave_home = target_paths.catalog_dir.parent
+        except Exception as exc:
+            raise _fail(str(exc)) from exc
+    else:
+        assert out is not None
+        output_dir = out.expanduser().resolve()
+
+    eff_sif = sandbox_sif.expanduser() if sandbox_sif is not None else None
+    if eff_sif is None:
+        env_sif = os.environ.get("WEAVE_SANDBOX_SIF", "").strip()
+        if env_sif:
+            eff_sif = Path(env_sif)
+
+    try:
+        sb = select_sandbox_backend(norm_sb, sif_path=eff_sif)
+        manifest = materialize_augmented_teacher_targets(
+            source=teachers.strip(),
+            extra_inputs=extra_in_path,
+            output_dir=output_dir,
+            target_paths=target_paths,
+            target_policy=target_policy,
+            target_prepared=target_prepared,
+            sandbox=sb,
+            weave_home=weave_home,
+            max_members=teacher_max_members,
+            eval_ids=parsed_eval_ids or None,
+            backend=teacher_backend,
+            gpu=teacher_gpu,
+            separate_eval_vm=teacher_separate_eval_vm,
+            sandbox_sif=eff_sif,
+            predict_timeout_s=teacher_timeout_s,
+            output_prefix=output_prefix,
+        )
+        if target_paths is not None and target_prepared is not None:
+            refreshed = target_prepared.model_copy(
+                update={"dataset_sha256": hash_directory_tree(output_dir)}
+            )
+            atomic_write_text(
+                target_paths.sealed_dir / "prepared_splits.json",
+                refreshed.model_dump_json(indent=2) + "\n",
+                mode=0o600,
+            )
+            db = LabDB(target_paths.db_path)
+            try:
+                db.set_meta("prepared_splits", refreshed.model_dump(mode="json"))
+                db.set_meta("teacher_aug_manifest", manifest.model_dump(mode="json"))
+            finally:
+                db.close()
+    except Exception as exc:
+        raise _fail(str(exc)) from exc
+
+    if json_out:
+        typer.echo(manifest.model_dump_json(indent=2))
+        return
+
+    table = Table(title="Teacher Augmented Pool Labeled", show_header=False)
+    table.add_column("Field", style="bold cyan")
+    table.add_column("Value")
+    table.add_row(
+        "Source Lab / Ensemble",
+        f"{manifest.source_lab_id} / {manifest.source_ensemble_id}",
+    )
+    teacher_ids = ", ".join(f"#{e}" for e in manifest.teacher_eval_ids)
+    table.add_row("Teachers", f"{manifest.n_teachers} ({teacher_ids})")
+    table.add_row("Task", manifest.task_name)
+    table.add_row("Output Dir", str(output_dir))
+    table.add_row("Targets File", f"{manifest.targets_file} ({manifest.n_rows} rows)")
+    table.add_row("SHA-256", manifest.targets_sha256[:16] + "...")
+    _console().print(table)
 
 
 # ---------------------------------------------------------------------------

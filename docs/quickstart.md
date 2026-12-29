@@ -191,7 +191,7 @@ pixi run weave run \
   --web
 ```
 
-In portfolio mode, `--portfolio-schedule async` refills freed slots immediately without waiting for slow siblings, and the Coordinator can fork multi-parent crossovers via `weave portfolio create-branch --parents primary,secondary` (mounting secondary parents read-only at `/lab/parents/<id>/`).
+In portfolio mode, `--portfolio-schedule async` refills freed slots immediately without waiting for slow siblings (optionally add `--coordinator-wake-every N` to wake the Coordinator mid-wave without blocking running branches), and the Coordinator can fork multi-parent crossovers via `weave portfolio create-branch --parents primary,secondary` (mounting secondary parents read-only at `/lab/parents/<id>/`).
 
 ---
 
@@ -220,9 +220,16 @@ pixi run weave init \
   --test ./demo_data/test.parquet \
   --target-cols activity \
   --teachers demo-portfolio \
+  --teacher-extra-inputs ./demo_data/aug_unlabeled.parquet \
   --catalog-priors auto \
   --max-infer-s 10 \
   --max-ckpt-mb 64
+
+# 5. Or label additional unlabeled augmented sequence pools anytime with verified teachers:
+pixi run weave distill-label \
+  --teachers demo-portfolio \
+  --inputs ./demo_data/aug_unlabeled.parquet \
+  --lab-id demo-student
 ```
 
 *(For GPU teacher inference during Stage 2 init, pass `--teacher-backend colab --teacher-gpu L4` or `--teacher-backend ssh`.)*
