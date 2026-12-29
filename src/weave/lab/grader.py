@@ -34,6 +34,7 @@ from weave.connectors.base import (
     resolve_connector_gpu_catalog,
 )
 from weave.lab.db import BudgetExceededError, GlobalLeaseDB
+from weave.lab.ensemble import EnsembleSpec, compute_weighted_predictions
 from weave.lab.leases import LeaseManager
 from weave.lab.ledger import LedgerStore, redact_eval_receipt
 from weave.lab.workspace import ENV_LOCKFILE_NAMES, EvalArchiveManifest, WorkspaceManager
@@ -737,6 +738,76 @@ def _validate_optional_timeout(timeout_s: float | None, *, name: str) -> float |
     if not math.isfinite(val) or val <= 0.0:
         raise ValueError(f"{name} must be a finite positive number or None, got {timeout_s!r}")
     return val
+
+
+def load_verified_archive_manifest(paths: LabPaths, eval_id: int) -> EvalArchiveManifest:
+    """Load and SHA-256 verify archived code, checkpoint, and env lockfiles for `eval_id`."""
+    if eval_id < 1:
+        raise ValueError(f"eval_id must be >= 1, got {eval_id}")
+    eval_dir = paths.archive_dir / f"eval_{eval_id:04d}"
+    manifest_path = eval_dir / "manifest.json"
+    if os.path.islink(eval_dir) or os.path.islink(manifest_path):
+        raise SymlinkViolationError(f"Symlink disallowed in archive for eval_id={eval_id}")
+    if not manifest_path.is_file():
+        raise FileNotFoundError(
+            f"Archived evaluation manifest not found for eval_id={eval_id}: {manifest_path}"
+        )
+    manifest = EvalArchiveManifest.model_validate_json(manifest_path.read_text(encoding="utf-8"))
+    if manifest.eval_id != eval_id:
+        raise GraderError(
+            f"Archive manifest eval_id mismatch: expected {eval_id}, got {manifest.eval_id}"
+        )
+
+    assert_no_symlinks(manifest.code_snapshot_dir)
+    actual_code_sha = hash_directory_tree(manifest.code_snapshot_dir)
+    if actual_code_sha != manifest.code_tree_sha256:
+        raise GraderError(
+            f"Archived code_snapshot SHA-256 mismatch for eval_id={eval_id}: "
+            f"{actual_code_sha} != {manifest.code_tree_sha256}"
+        )
+
+    if manifest.checkpoint_dir is not None:
+        assert_no_symlinks(manifest.checkpoint_dir)
+        actual_ckpt_sha = hash_directory_tree(manifest.checkpoint_dir)
+        if manifest.checkpoint_sha256 and actual_ckpt_sha != manifest.checkpoint_sha256:
+            raise GraderError(
+                f"Archived checkpoint SHA-256 mismatch for eval_id={eval_id}: "
+                f"{actual_ckpt_sha} != {manifest.checkpoint_sha256}"
+            )
+
+    if manifest.env_sha256 is not None and manifest.env_dir.exists():
+        assert_no_symlinks(manifest.env_dir)
+        actual_env_sha = hash_directory_tree(manifest.env_dir)
+        if actual_env_sha != manifest.env_sha256:
+            raise GraderError(
+                f"Archived env lockfiles SHA-256 mismatch for eval_id={eval_id}: "
+                f"{actual_env_sha} != {manifest.env_sha256}"
+            )
+    return manifest
+
+
+def _extract_suite_headline_score(
+    suite_result: Any,
+    *,
+    default_higher_is_better: bool,
+) -> tuple[str | None, float | None, bool]:
+    """Extract the headline metric key, finite score, and direction from an OOD suite dict."""
+    if not isinstance(suite_result, Mapping):
+        return None, None, default_higher_is_better
+    if "primary_score" in suite_result:
+        hib = bool(suite_result.get("higher_is_better", default_higher_is_better))
+        metric_name = str(suite_result.get("primary_metric") or "primary_score")
+        return metric_name, safe_finite_float(suite_result.get("primary_score")), hib
+    if "overall_pearson_r" in suite_result:
+        val = safe_finite_float(suite_result.get("overall_pearson_r"))
+        if val is not None:
+            return "overall_pearson_r", val, True
+    total_map = suite_result.get("total")
+    if isinstance(total_map, Mapping) and "geom_mean" in total_map:
+        val = safe_finite_float(total_map.get("geom_mean"))
+        if val is not None:
+            return "total.geom_mean", val, True
+    return None, None, default_higher_is_better
 
 
 class BlindedGrader:
@@ -2712,50 +2783,240 @@ class BlindedGrader:
     # ------------------------------------------------------------------
 
     def _load_verified_archive_manifest(self, eval_id: int) -> EvalArchiveManifest:
-        if eval_id < 1:
-            raise ValueError(f"eval_id must be >= 1, got {eval_id}")
-        eval_dir = self.paths.archive_dir / f"eval_{eval_id:04d}"
-        manifest_path = eval_dir / "manifest.json"
-        if os.path.islink(eval_dir) or os.path.islink(manifest_path):
-            raise SymlinkViolationError(f"Symlink disallowed in archive for eval_id={eval_id}")
-        if not manifest_path.is_file():
-            raise FileNotFoundError(
-                f"Archived evaluation manifest not found for eval_id={eval_id}: {manifest_path}"
+        return load_verified_archive_manifest(self.paths, eval_id)
+
+    def _validate_sealed_test_backend_and_gpu(
+        self,
+        *,
+        backend: str,
+        gpu: str | None,
+        gpu_pool: Sequence[str] | None,
+    ) -> tuple[list[str] | None, str | None]:
+        if backend not in self.policy.allowed_backends:
+            raise GraderError(
+                f"Backend {backend!r} is disallowed by policy "
+                f"(allowed: {self.policy.allowed_backends})"
             )
-        manifest = EvalArchiveManifest.model_validate_json(
-            manifest_path.read_text(encoding="utf-8")
+        target_pool: list[str] | None = None
+        if gpu_pool is not None:
+            target_pool = parse_gpu_pool(gpu_pool)
+            if not target_pool:
+                raise ValueError("gpu_pool must not be empty")
+        elif gpu is not None:
+            parsed_gpu = parse_gpu_pool(gpu)
+            target_pool = parsed_gpu or None
+        self._validate_gpu_candidates(target_pool or [], backend=backend)
+        primary_gpu = target_pool[0] if target_pool else None
+        return target_pool, primary_gpu
+
+    def _resolve_sealed_test_task_config(
+        self,
+        task_config_overrides: Mapping[str, Any] | None,
+    ) -> dict[str, Any]:
+        effective_task_cfg: dict[str, Any] = dict(self.policy.task_config)
+        if task_config_overrides:
+            for key, val in task_config_overrides.items():
+                if isinstance(val, Mapping) and isinstance(
+                    effective_task_cfg.get(key), Mapping
+                ):
+                    effective_task_cfg[key] = {
+                        **dict(effective_task_cfg[key]),
+                        **dict(val),
+                    }
+                else:
+                    effective_task_cfg[key] = val
+        effective_task_cfg.setdefault("primary_metric", self.policy.primary_metric)
+        return effective_task_cfg
+
+    def _prepare_sealed_test_suites(
+        self,
+        suites: Mapping[str, Path],
+        prepared: PreparedSplitFiles,
+        scratch_root: Path,
+        effective_task_cfg: Mapping[str, Any],
+    ) -> tuple[PreparedSplitFiles, list[tuple[str, Path, Path | None]]]:
+        ood_inputs_map = dict(prepared.ood_inputs_paths)
+        ood_labels_map = dict(prepared.ood_labels_paths)
+        ood_mounts_map = dict(prepared.ood_inputs_mount_dirs)
+        suite_inputs: list[tuple[str, Path, Path | None]] = []
+
+        for suite_name, raw_path in sorted(suites.items()):
+            in_path, lbl_path, mount_dir = self._prepare_ood_suite_pair(
+                suite_name,
+                Path(raw_path),
+                prepared,
+                scratch_root,
+                task_config=effective_task_cfg,
+            )
+            ood_inputs_map[suite_name] = in_path
+            ood_labels_map[suite_name] = lbl_path
+            if mount_dir is not None:
+                ood_mounts_map[suite_name] = mount_dir
+            else:
+                ood_mounts_map.pop(suite_name, None)
+            suite_inputs.append((suite_name, in_path, mount_dir))
+
+        effective_prepared = prepared.model_copy(
+            update={
+                "ood_inputs_paths": ood_inputs_map,
+                "ood_labels_paths": ood_labels_map,
+                "ood_inputs_mount_dirs": ood_mounts_map,
+            }
         )
-        if manifest.eval_id != eval_id:
-            raise GraderError(
-                f"Archive manifest eval_id mismatch: expected {eval_id}, got {manifest.eval_id}"
-            )
+        return effective_prepared, suite_inputs
 
-        assert_no_symlinks(manifest.code_snapshot_dir)
-        actual_code_sha = hash_directory_tree(manifest.code_snapshot_dir)
-        if actual_code_sha != manifest.code_tree_sha256:
-            raise GraderError(
-                f"Archived code_snapshot SHA-256 mismatch for eval_id={eval_id}: "
-                f"{actual_code_sha} != {manifest.code_tree_sha256}"
-            )
+    def _replay_manifest_on_suites(
+        self,
+        manifest: EvalArchiveManifest,
+        suite_inputs: Sequence[tuple[str, Path, Path | None]],
+        *,
+        pred_ext: str,
+        replay_scratch: Path,
+        backend: str,
+        primary_gpu: str | None,
+        target_pool: list[str] | None,
+        acquire_timeout_s: float | None,
+        separate_eval_vm: bool,
+        allow_over_budget: bool,
+        stop_event: threading.Event | None,
+        on_wait_event: Callable[[dict[str, Any]], None] | None,
+    ) -> tuple[dict[str, Path], dict[str, float], str | None]:
+        """Replay a verified archive manifest in Zone 3 / remote GPU on prepared sealed suites."""
+        replay_scratch.mkdir(parents=True, exist_ok=True)
+        os.chmod(replay_scratch, 0o700)
 
+        # Copy archived code_snapshot into ephemeral scratch so archive remains pristine :ro
+        replay_code = _copy_tree_or_file_nofollow(
+            manifest.code_snapshot_dir, replay_scratch / "code_snapshot"
+        )
+        replay_ckpt: Path | None = None
         if manifest.checkpoint_dir is not None:
-            assert_no_symlinks(manifest.checkpoint_dir)
-            actual_ckpt_sha = hash_directory_tree(manifest.checkpoint_dir)
-            if manifest.checkpoint_sha256 and actual_ckpt_sha != manifest.checkpoint_sha256:
-                raise GraderError(
-                    f"Archived checkpoint SHA-256 mismatch for eval_id={eval_id}: "
-                    f"{actual_ckpt_sha} != {manifest.checkpoint_sha256}"
-                )
+            replay_ckpt_dir = _copy_tree_or_file_nofollow(
+                manifest.checkpoint_dir, replay_scratch / "checkpoint"
+            )
+            if manifest.checkpoint_file_name is not None:
+                fname = manifest.checkpoint_file_name
+                if "/" in fname or "\\" in fname or fname in {".", ".."}:
+                    raise GraderError(
+                        f"Invalid archived checkpoint_file_name: {fname!r}"
+                    )
+                single_file = replay_ckpt_dir / fname
+                if os.path.islink(single_file) or not single_file.is_file():
+                    raise GraderError(
+                        f"Archived single-file checkpoint missing: {single_file}"
+                    )
+                replay_ckpt = single_file
+            else:
+                replay_ckpt = replay_ckpt_dir
 
-        if manifest.env_sha256 is not None and manifest.env_dir.exists():
-            assert_no_symlinks(manifest.env_dir)
-            actual_env_sha = hash_directory_tree(manifest.env_dir)
-            if actual_env_sha != manifest.env_sha256:
-                raise GraderError(
-                    f"Archived env lockfiles SHA-256 mismatch for eval_id={eval_id}: "
-                    f"{actual_env_sha} != {manifest.env_sha256}"
+        run_specs: list[tuple[str, Path, Path | None, Path]] = []
+        pred_paths_by_suite: dict[str, Path] = {}
+        for suite_name, in_path, mount_dir in suite_inputs:
+            pred_out = replay_scratch / "out" / suite_name / f"{suite_name}_preds{pred_ext}"
+            run_specs.append((suite_name, in_path, mount_dir, pred_out))
+            pred_paths_by_suite[suite_name] = pred_out
+
+        infer_s_by_suite: dict[str, float] = {}
+        resolved_gpu = primary_gpu
+        eval_id = manifest.eval_id
+
+        if backend == "local":
+            for suite_name, in_path, mount_dir, pred_out in run_specs:
+                if stop_event is not None and stop_event.is_set():
+                    raise ConnectorCancelledError("Sealed test replay cancelled")
+                infer_s_by_suite[suite_name] = self._run_local_zone3_predict(
+                    code_dir=replay_code,
+                    checkpoint_src=replay_ckpt,
+                    input_path=in_path,
+                    output_file=pred_out,
+                    scratch_root=replay_scratch,
+                    input_mount_dir=mount_dir,
+                    mount_workspace_envs=False,
                 )
-        return manifest
+        else:
+            connector = self._resolve_connector(backend)
+            resource_spec = ResourceSpec(
+                backend=backend,
+                gpu=primary_gpu,
+                allow_high_burn=self.policy.allow_high_burn,
+            )
+            max_burn_rate_per_hr = (
+                None if self.policy.allow_high_burn else float(HIGH_BURN_RATE_THRESHOLD)
+            )
+            use_separate = bool(
+                separate_eval_vm or self.policy.separate_eval_vm or allow_over_budget
+            )
+            if use_separate:
+                ephemeral = self._provision_ephemeral_eval_worker(
+                    connector,
+                    resource_spec,
+                    eval_tag=f"ood{eval_id}",
+                    allow_over_budget=allow_over_budget,
+                    gpu_pool=target_pool,
+                    acquire_timeout_s=acquire_timeout_s,
+                    stop_event=stop_event,
+                    on_wait_event=on_wait_event,
+                    max_burn_rate_per_hr=max_burn_rate_per_hr,
+                )
+                resolved_gpu = normalize_gpu_shape(ephemeral.gpu_shape) or primary_gpu
+                t_ood_vm = time.monotonic()
+                try:
+                    infer_s_by_suite = self._run_remote_eval_passes(
+                        connector,
+                        ephemeral,
+                        eval_tag=f"ood{eval_id}",
+                        code_snapshot_dir=replay_code,
+                        local_ckpt=replay_ckpt,
+                        remote_ckpt_path=None,
+                        input_specs=run_specs,
+                        env_dir=manifest.env_dir,
+                        env_sha256=manifest.env_sha256,
+                        clean_pgids=False,
+                    )
+                finally:
+                    ood_vm_hr = max(0.0, (time.monotonic() - t_ood_vm) / 3600.0)
+                    self._terminate_ephemeral_eval_worker(
+                        connector,
+                        ephemeral,
+                        estimated_cost=ood_vm_hr * ephemeral.burn_rate_per_hr,
+                    )
+            else:
+                warm = self.lease_manager.acquire_warm_worker(
+                    backend,
+                    resource_spec,
+                    gpu_pool=target_pool,
+                    acquire_timeout_s=acquire_timeout_s,
+                    stop_event=stop_event,
+                    on_wait_event=on_wait_event,
+                    max_burn_rate_per_hr=max_burn_rate_per_hr,
+                    reuse_any_gpu=(target_pool is None),
+                )
+                resolved_gpu = normalize_gpu_shape(warm.gpu_shape) or primary_gpu
+                job_id = f"ood-{eval_id:04d}-{uuid.uuid4().hex[:6]}"
+                self.lease_manager.begin_job(warm.lease_id, job_id)
+                t_ood_warm = time.monotonic()
+                try:
+                    infer_s_by_suite = self._run_remote_eval_passes(
+                        connector,
+                        warm,
+                        eval_tag=f"ood{eval_id}",
+                        code_snapshot_dir=replay_code,
+                        local_ckpt=replay_ckpt,
+                        remote_ckpt_path=None,
+                        input_specs=run_specs,
+                        env_dir=manifest.env_dir,
+                        env_sha256=manifest.env_sha256,
+                        clean_pgids=True,
+                    )
+                finally:
+                    ood_warm_hr = max(0.0, (time.monotonic() - t_ood_warm) / 3600.0)
+                    self.lease_manager.end_job(
+                        warm.lease_id,
+                        job_id,
+                        estimated_cost=ood_warm_hr * warm.burn_rate_per_hr,
+                    )
+
+        return pred_paths_by_suite, infer_s_by_suite, resolved_gpu
 
     def _prepare_ood_suite_pair(
         self,
@@ -2891,22 +3152,9 @@ class BlindedGrader:
             raise ValueError("suites mapping must be non-empty")
         for suite_name in suites:
             _validate_suite_name(suite_name)
-        if backend not in self.policy.allowed_backends:
-            raise GraderError(
-                f"Backend {backend!r} is disallowed by policy "
-                f"(allowed: {self.policy.allowed_backends})"
-            )
-        target_pool: list[str] | None = None
-        if gpu_pool is not None:
-            target_pool = parse_gpu_pool(gpu_pool)
-            if not target_pool:
-                raise ValueError("gpu_pool must not be empty")
-        elif gpu is not None:
-            parsed_gpu = parse_gpu_pool(gpu)
-            target_pool = parsed_gpu or None
-        self._validate_gpu_candidates(target_pool or [], backend=backend)
-        primary_gpu = target_pool[0] if target_pool else None
-        gpu = primary_gpu
+        target_pool, primary_gpu = self._validate_sealed_test_backend_and_gpu(
+            backend=backend, gpu=gpu, gpu_pool=gpu_pool
+        )
 
         self._verify_policy_integrity()
         manifest = self._load_verified_archive_manifest(eval_id)
@@ -2917,179 +3165,30 @@ class BlindedGrader:
         os.chmod(test_scratch, 0o700)
 
         try:
-            # Copy archived code_snapshot into ephemeral scratch so archive remains pristine :ro
-            replay_code = _copy_tree_or_file_nofollow(
-                manifest.code_snapshot_dir, test_scratch / "code_snapshot"
+            effective_task_cfg = self._resolve_sealed_test_task_config(task_config_overrides)
+            effective_prepared, suite_inputs = self._prepare_sealed_test_suites(
+                suites, prepared, test_scratch, effective_task_cfg
             )
-            replay_ckpt: Path | None = None
-            if manifest.checkpoint_dir is not None:
-                replay_ckpt_dir = _copy_tree_or_file_nofollow(
-                    manifest.checkpoint_dir, test_scratch / "checkpoint"
-                )
-                if manifest.checkpoint_file_name is not None:
-                    fname = manifest.checkpoint_file_name
-                    if "/" in fname or "\\" in fname or fname in {".", ".."}:
-                        raise GraderError(
-                            f"Invalid archived checkpoint_file_name: {fname!r}"
-                        )
-                    single_file = replay_ckpt_dir / fname
-                    if os.path.islink(single_file) or not single_file.is_file():
-                        raise GraderError(
-                            f"Archived single-file checkpoint missing: {single_file}"
-                        )
-                    replay_ckpt = single_file
-                else:
-                    replay_ckpt = replay_ckpt_dir
-
-            effective_task_cfg: dict[str, Any] = dict(self.policy.task_config)
-            if task_config_overrides:
-                for key, val in task_config_overrides.items():
-                    if isinstance(val, Mapping) and isinstance(
-                        effective_task_cfg.get(key), Mapping
-                    ):
-                        effective_task_cfg[key] = {
-                            **dict(effective_task_cfg[key]),
-                            **dict(val),
-                        }
-                    else:
-                        effective_task_cfg[key] = val
-            effective_task_cfg.setdefault("primary_metric", self.policy.primary_metric)
-
-            pred_ext = prepared.prediction_file_ext
-            ood_inputs_map = dict(prepared.ood_inputs_paths)
-            ood_labels_map = dict(prepared.ood_labels_paths)
-            ood_mounts_map = dict(prepared.ood_inputs_mount_dirs)
-            run_specs: list[tuple[str, Path, Path | None, Path]] = []
-            ood_pred_paths: dict[str, str] = {}
-
-            for suite_name, raw_path in sorted(suites.items()):
-                in_path, lbl_path, mount_dir = self._prepare_ood_suite_pair(
-                    suite_name,
-                    Path(raw_path),
-                    prepared,
-                    test_scratch,
-                    task_config=effective_task_cfg,
-                )
-                ood_inputs_map[suite_name] = in_path
-                ood_labels_map[suite_name] = lbl_path
-                if mount_dir is not None:
-                    ood_mounts_map[suite_name] = mount_dir
-                else:
-                    ood_mounts_map.pop(suite_name, None)
-                pred_out = test_scratch / "out" / suite_name / f"{suite_name}_preds{pred_ext}"
-                run_specs.append((suite_name, in_path, mount_dir, pred_out))
-                ood_pred_paths[suite_name] = str(pred_out)
-
-            effective_prepared = prepared.model_copy(
-                update={
-                    "ood_inputs_paths": ood_inputs_map,
-                    "ood_labels_paths": ood_labels_map,
-                    "ood_inputs_mount_dirs": ood_mounts_map,
-                }
+            pred_paths_by_suite, infer_s_by_suite, resolved_gpu = self._replay_manifest_on_suites(
+                manifest,
+                suite_inputs,
+                pred_ext=prepared.prediction_file_ext,
+                replay_scratch=test_scratch,
+                backend=backend,
+                primary_gpu=primary_gpu,
+                target_pool=target_pool,
+                acquire_timeout_s=acquire_timeout_s,
+                separate_eval_vm=separate_eval_vm,
+                allow_over_budget=allow_over_budget,
+                stop_event=stop_event,
+                on_wait_event=on_wait_event,
             )
-
-            infer_s_by_suite: dict[str, float] = {}
-            resolved_gpu = gpu
-            if backend == "local":
-                for suite_name, in_path, mount_dir, pred_out in run_specs:
-                    infer_s_by_suite[suite_name] = self._run_local_zone3_predict(
-                        code_dir=replay_code,
-                        checkpoint_src=replay_ckpt,
-                        input_path=in_path,
-                        output_file=pred_out,
-                        scratch_root=test_scratch,
-                        input_mount_dir=mount_dir,
-                        mount_workspace_envs=False,
-                    )
-            else:
-                connector = self._resolve_connector(backend)
-                resource_spec = ResourceSpec(
-                    backend=backend,
-                    gpu=primary_gpu,
-                    allow_high_burn=self.policy.allow_high_burn,
-                )
-                max_burn_rate_per_hr = (
-                    None if self.policy.allow_high_burn else float(HIGH_BURN_RATE_THRESHOLD)
-                )
-                use_separate = bool(
-                    separate_eval_vm or self.policy.separate_eval_vm or allow_over_budget
-                )
-                if use_separate:
-                    ephemeral = self._provision_ephemeral_eval_worker(
-                        connector,
-                        resource_spec,
-                        eval_tag=f"ood{eval_id}",
-                        allow_over_budget=allow_over_budget,
-                        gpu_pool=target_pool,
-                        acquire_timeout_s=acquire_timeout_s,
-                        stop_event=stop_event,
-                        on_wait_event=on_wait_event,
-                        max_burn_rate_per_hr=max_burn_rate_per_hr,
-                    )
-                    resolved_gpu = normalize_gpu_shape(ephemeral.gpu_shape) or primary_gpu
-                    t_ood_vm = time.monotonic()
-                    try:
-                        infer_s_by_suite = self._run_remote_eval_passes(
-                            connector,
-                            ephemeral,
-                            eval_tag=f"ood{eval_id}",
-                            code_snapshot_dir=replay_code,
-                            local_ckpt=replay_ckpt,
-                            remote_ckpt_path=None,
-                            input_specs=run_specs,
-                            env_dir=manifest.env_dir,
-                            env_sha256=manifest.env_sha256,
-                            clean_pgids=False,
-                        )
-                    finally:
-                        ood_vm_hr = max(0.0, (time.monotonic() - t_ood_vm) / 3600.0)
-                        self._terminate_ephemeral_eval_worker(
-                            connector,
-                            ephemeral,
-                            estimated_cost=ood_vm_hr * ephemeral.burn_rate_per_hr,
-                        )
-                else:
-                    warm = self.lease_manager.acquire_warm_worker(
-                        backend,
-                        resource_spec,
-                        gpu_pool=target_pool,
-                        acquire_timeout_s=acquire_timeout_s,
-                        stop_event=stop_event,
-                        on_wait_event=on_wait_event,
-                        max_burn_rate_per_hr=max_burn_rate_per_hr,
-                        reuse_any_gpu=(target_pool is None),
-                    )
-                    resolved_gpu = normalize_gpu_shape(warm.gpu_shape) or primary_gpu
-                    job_id = f"ood-{eval_id:04d}-{uuid.uuid4().hex[:6]}"
-                    self.lease_manager.begin_job(warm.lease_id, job_id)
-                    t_ood_warm = time.monotonic()
-                    try:
-                        infer_s_by_suite = self._run_remote_eval_passes(
-                            connector,
-                            warm,
-                            eval_tag=f"ood{eval_id}",
-                            code_snapshot_dir=replay_code,
-                            local_ckpt=replay_ckpt,
-                            remote_ckpt_path=None,
-                            input_specs=run_specs,
-                            env_dir=manifest.env_dir,
-                            env_sha256=manifest.env_sha256,
-                            clean_pgids=True,
-                        )
-                    finally:
-                        ood_warm_hr = max(0.0, (time.monotonic() - t_ood_warm) / 3600.0)
-                        self.lease_manager.end_job(
-                            warm.lease_id,
-                            job_id,
-                            estimated_cost=ood_warm_hr * warm.burn_rate_per_hr,
-                        )
-
             worker_resp = self._invoke_grade_worker(
                 {
                     "mode": "ood",
                     "task_name": self.task.name,
                     "prepared_splits": effective_prepared.model_dump(mode="json"),
-                    "ood_predictions": ood_pred_paths,
+                    "ood_predictions": {s: str(p) for s, p in pred_paths_by_suite.items()},
                     "task_config": effective_task_cfg,
                 },
                 test_scratch,
@@ -3115,6 +3214,253 @@ class BlindedGrader:
         finally:
             shutil.rmtree(test_scratch, ignore_errors=True)
 
+    def run_sealed_ensemble_test(
+        self,
+        ensemble: EnsembleSpec,
+        suites: Mapping[str, Path],
+        *,
+        backend: str = "local",
+        gpu: str | None = None,
+        gpu_pool: Sequence[str] | None = None,
+        acquire_timeout_s: float | None = None,
+        separate_eval_vm: bool = False,
+        allow_over_budget: bool = False,
+        task_config_overrides: Mapping[str, Any] | None = None,
+        stop_event: threading.Event | None = None,
+        on_wait_event: Callable[[dict[str, Any]], None] | None = None,
+    ) -> dict[str, Any]:
+        """Replay all archived members of `ensemble` in Zone 3 and score blended sealed suites."""
+        if not suites:
+            raise ValueError("suites mapping must be non-empty")
+        for suite_name in suites:
+            _validate_suite_name(suite_name)
+        if not ensemble.members:
+            raise ValueError("ensemble.members must be non-empty")
+
+        actual_spec_sha = ensemble.compute_spec_sha256()
+        if actual_spec_sha != ensemble.spec_sha256:
+            raise GraderError(
+                f"EnsembleSpec SHA-256 mismatch for {ensemble.ensemble_id!r}: "
+                f"{actual_spec_sha} != {ensemble.spec_sha256}"
+            )
+        if ensemble.lab_id != self.policy.lab_id:
+            raise GraderError(
+                f"Ensemble lab_id {ensemble.lab_id!r} does not match grader policy lab_id "
+                f"{self.policy.lab_id!r}"
+            )
+        if ensemble.task_name != self.task.name:
+            raise GraderError(
+                f"Ensemble task_name {ensemble.task_name!r} does not match grader task "
+                f"{self.task.name!r}"
+            )
+
+        target_pool, primary_gpu = self._validate_sealed_test_backend_and_gpu(
+            backend=backend, gpu=gpu, gpu_pool=gpu_pool
+        )
+        self._verify_policy_integrity()
+        prepared = self._resolve_prepared_splits()
+
+        # Verify every member's archive manifest upfront before executing any Zone 3 replay.
+        manifests: dict[int, EvalArchiveManifest] = {}
+        for member in ensemble.members:
+            manifest = self._load_verified_archive_manifest(member.eval_id)
+            if (
+                member.code_tree_sha256 is not None
+                and manifest.code_tree_sha256 != member.code_tree_sha256
+            ):
+                raise GraderError(
+                    f"Ensemble member eval_id={member.eval_id} code_tree_sha256 mismatch: "
+                    f"archive={manifest.code_tree_sha256} != spec={member.code_tree_sha256}"
+                )
+            if (
+                member.checkpoint_sha256 is not None
+                and manifest.checkpoint_sha256 is not None
+                and manifest.checkpoint_sha256 != member.checkpoint_sha256
+            ):
+                raise GraderError(
+                    f"Ensemble member eval_id={member.eval_id} checkpoint_sha256 mismatch: "
+                    f"archive={manifest.checkpoint_sha256} != spec={member.checkpoint_sha256}"
+                )
+            manifests[member.eval_id] = manifest
+
+        ens_tag = ensemble.ensemble_id[:32]
+        test_scratch = self.paths.scratch_dir / f"sealed_ens_{ens_tag}_{uuid.uuid4().hex[:8]}"
+        test_scratch.mkdir(parents=True, exist_ok=True)
+        os.chmod(test_scratch, 0o700)
+
+        try:
+            effective_task_cfg = self._resolve_sealed_test_task_config(task_config_overrides)
+            effective_prepared, suite_inputs = self._prepare_sealed_test_suites(
+                suites, prepared, test_scratch, effective_task_cfg
+            )
+            pred_ext = prepared.prediction_file_ext
+
+            member_pred_paths: dict[int, dict[str, Path]] = {}
+            member_infer_s: dict[int, dict[str, float]] = {}
+            resolved_gpu = primary_gpu
+
+            for member in ensemble.members:
+                if stop_event is not None and stop_event.is_set():
+                    raise ConnectorCancelledError("Sealed ensemble test cancelled")
+                m_scratch = test_scratch / f"member_{member.eval_id:04d}"
+                m_preds, m_infer, m_gpu = self._replay_manifest_on_suites(
+                    manifests[member.eval_id],
+                    suite_inputs,
+                    pred_ext=pred_ext,
+                    replay_scratch=m_scratch,
+                    backend=backend,
+                    primary_gpu=primary_gpu,
+                    target_pool=target_pool,
+                    acquire_timeout_s=acquire_timeout_s,
+                    separate_eval_vm=separate_eval_vm,
+                    allow_over_budget=allow_over_budget,
+                    stop_event=stop_event,
+                    on_wait_event=on_wait_event,
+                )
+                member_pred_paths[member.eval_id] = m_preds
+                member_infer_s[member.eval_id] = m_infer
+                if m_gpu is not None:
+                    resolved_gpu = m_gpu
+
+            clip_unit = bool(
+                effective_task_cfg.get("preset") == "epic"
+                or effective_task_cfg.get("require_unit_interval")
+                or self.policy.primary_metric.startswith("epic.")
+            )
+
+            ensemble_pred_paths: dict[str, str] = {}
+            for suite_name in sorted(suites):
+                weighted_inputs = [
+                    (member_pred_paths[m.eval_id][suite_name], m.weight)
+                    for m in ensemble.members
+                ]
+                ens_out = (
+                    test_scratch / "ensemble_out" / suite_name / f"{suite_name}_preds{pred_ext}"
+                )
+                compute_weighted_predictions(
+                    weighted_inputs,
+                    ens_out,
+                    target_kind=prepared.target_kind,
+                    clip_unit_interval=clip_unit,
+                )
+                ensemble_pred_paths[suite_name] = str(ens_out)
+
+            # Score combined ensemble predictions inside isolated `python -I` worker
+            ens_resp = self._invoke_grade_worker(
+                {
+                    "mode": "ood",
+                    "task_name": self.task.name,
+                    "prepared_splits": effective_prepared.model_dump(mode="json"),
+                    "ood_predictions": ensemble_pred_paths,
+                    "task_config": effective_task_cfg,
+                },
+                test_scratch,
+            )
+            ensemble_suites = ens_resp.get("ood_results", {})
+
+            # Score each member individually inside isolated `python -I` worker
+            member_suites: dict[str, Any] = {}
+            for member in ensemble.members:
+                m_resp = self._invoke_grade_worker(
+                    {
+                        "mode": "ood",
+                        "task_name": self.task.name,
+                        "prepared_splits": effective_prepared.model_dump(mode="json"),
+                        "ood_predictions": {
+                            s: str(p) for s, p in member_pred_paths[member.eval_id].items()
+                        },
+                        "task_config": effective_task_cfg,
+                    },
+                    test_scratch,
+                )
+                member_suites[str(member.eval_id)] = m_resp.get("ood_results", {})
+
+            # Determine reference best single member for delta_vs_best_single
+            best_single_key = str(ensemble.best_single_eval_id)
+            if best_single_key not in member_suites:
+                best_member = max(
+                    ensemble.members,
+                    key=lambda m: (
+                        (
+                            m.val_primary_score
+                            if ensemble.higher_is_better
+                            else -m.val_primary_score
+                        )
+                        if m.val_primary_score is not None
+                        else float("-inf"),
+                        m.weight,
+                    ),
+                )
+                best_single_key = str(best_member.eval_id)
+            best_single_suites = member_suites.get(best_single_key, {})
+
+            delta_vs_best_single: dict[str, Any] = {}
+            for suite_name in sorted(suites):
+                ens_metric, ens_score, hib = _extract_suite_headline_score(
+                    ensemble_suites.get(suite_name),
+                    default_higher_is_better=ensemble.higher_is_better,
+                )
+                _, base_score, _ = _extract_suite_headline_score(
+                    best_single_suites.get(suite_name)
+                    if isinstance(best_single_suites, Mapping)
+                    else None,
+                    default_higher_is_better=hib,
+                )
+                delta: float | None = None
+                if ens_score is not None and base_score is not None:
+                    delta = (
+                        float(ens_score - base_score) if hib else float(base_score - ens_score)
+                    )
+                delta_vs_best_single[suite_name] = {
+                    "metric": ens_metric,
+                    "higher_is_better": hib,
+                    "ensemble_score": ens_score,
+                    "best_single_eval_id": int(best_single_key),
+                    "best_single_score": base_score,
+                    "delta": delta,
+                }
+
+            total_infer_by_suite = {
+                suite_name: float(
+                    sum(member_infer_s[m.eval_id].get(suite_name, 0.0) for m in ensemble.members)
+                )
+                for suite_name in sorted(suites)
+            }
+            return cast(
+                dict[str, Any],
+                sanitize_json_numbers(
+                    {
+                        "ensemble_id": ensemble.ensemble_id,
+                        "spec_sha256": ensemble.spec_sha256,
+                        "lab_id": self.policy.lab_id,
+                        "task_name": self.task.name,
+                        "method": ensemble.method,
+                        "backend": backend,
+                        "gpu_shape": resolved_gpu,
+                        "best_single_eval_id": int(best_single_key),
+                        "members": [
+                            {
+                                "eval_id": m.eval_id,
+                                "branch_id": m.branch_id,
+                                "weight": m.weight,
+                                "code_tree_sha256": manifests[m.eval_id].code_tree_sha256,
+                                "checkpoint_sha256": manifests[m.eval_id].checkpoint_sha256,
+                                "env_sha256": manifests[m.eval_id].env_sha256,
+                                "git_commit": manifests[m.eval_id].git_commit,
+                                "infer_s": member_infer_s[m.eval_id],
+                            }
+                            for m in ensemble.members
+                        ],
+                        "suites": ensemble_suites,
+                        "member_suites": member_suites,
+                        "delta_vs_best_single": delta_vs_best_single,
+                        "infer_s": total_infer_by_suite,
+                    }
+                ),
+            )
+        finally:
+            shutil.rmtree(test_scratch, ignore_errors=True)
+
 
 __all__ = [
     "BlindedGrader",
@@ -3125,4 +3471,5 @@ __all__ = [
     "PredictionExecutionError",
     "PredictionValidationError",
     "RemoteEvalConnector",
+    "load_verified_archive_manifest",
 ]
