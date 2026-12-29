@@ -131,7 +131,7 @@ def _resolve_source_lab_and_ensemble(
     *,
     target_paths: LabPaths,
     weave_home: Path | None,
-    max_members: int,
+    max_members: int | None,
     eval_ids: Sequence[int] | None,
 ) -> tuple[LabPaths, EnsembleSpec]:
     """Resolve `source` (EnsembleSpec JSON, lab dir, or lab_id) without modifying source lab."""
@@ -147,6 +147,8 @@ def _resolve_source_lab_and_ensemble(
     if inferred_weave_home is None:
         candidate_home = target_paths.global_leases_db.parent
         inferred_weave_home = candidate_home if candidate_home.is_dir() else default_weave_home()
+
+    eff_max_members = max_members if max_members is not None else 5
 
     # Case 1: Path to an EnsembleSpec JSON file
     if cand.is_file():
@@ -173,9 +175,14 @@ def _resolve_source_lab_and_ensemble(
         if eval_ids is not None:
             spec = build_diversity_ensemble(
                 source_paths,
-                max_members=max_members,
+                max_members=eff_max_members,
                 eval_ids=eval_ids,
                 persist=False,
+            )
+        elif max_members is not None and len(spec.members) > max_members:
+            raise DistillError(
+                f"Explicit ensemble spec {cand} has {len(spec.members)} members, "
+                f"which conflicts with --teacher-max-members={max_members}"
             )
         return source_paths, spec
 
@@ -197,15 +204,15 @@ def _resolve_source_lab_and_ensemble(
             )
 
     latest_json = source_paths.ensembles_dir / "latest.json"
-    if eval_ids is None and os.path.islink(latest_json):
+    if eval_ids is None and max_members is None and os.path.islink(latest_json):
         raise SymlinkViolationError(f"Symlink disallowed at source ensemble latest: {latest_json}")
-    if eval_ids is None and latest_json.is_file():
+    if eval_ids is None and max_members is None and latest_json.is_file():
         return source_paths, load_ensemble_spec(latest_json)
 
     # Build diversity ensemble strictly in-memory without writing to the source lab!
     spec = build_diversity_ensemble(
         source_paths,
-        max_members=max_members,
+        max_members=eff_max_members,
         eval_ids=eval_ids,
         persist=False,
     )
@@ -346,6 +353,7 @@ def _run_teacher_in_zone3(
     output_file: Path,
     scratch_dir: Path,
     predict_timeout_s: float,
+    env_worktree_dir: Path | None = None,
 ) -> Path:
     """Execute one verified archived teacher strictly inside networkless Zone 3 `sandbox`."""
     scratch_dir.mkdir(parents=True, exist_ok=True)
@@ -359,6 +367,32 @@ def _run_teacher_in_zone3(
             f"Teacher eval_id={manifest.eval_id} archive missing predict.py: {code_dir}"
         )
 
+    env_mounts: list[MountSpec] = []
+    mount_pixi = False
+    mount_venv = False
+    if env_worktree_dir is not None and env_worktree_dir.is_dir():
+        for env_name in (".pixi", ".venv"):
+            host_env = env_worktree_dir / env_name
+            if os.path.islink(host_env):
+                raise SymlinkViolationError(
+                    f"Symlink disallowed at teacher workspace env dir: {host_env}"
+                )
+            if host_env.is_dir():
+                mp = code_dir / env_name
+                mp.mkdir(parents=True, exist_ok=True)
+                env_mounts.append(
+                    MountSpec(
+                        host_path=host_env,
+                        container_path=f"/workspace/{env_name}",
+                        read_only=True,
+                        forbid_symlinks=False,
+                    )
+                )
+                if env_name == ".pixi":
+                    mount_pixi = True
+                elif env_name == ".venv":
+                    mount_venv = True
+
     mounts: list[MountSpec] = [
         MountSpec(
             host_path=code_dir,
@@ -366,6 +400,7 @@ def _run_teacher_in_zone3(
             read_only=True,
             forbid_symlinks=True,
         ),
+        *env_mounts,
     ]
 
     if manifest.checkpoint_dir is not None:
@@ -430,9 +465,22 @@ def _run_teacher_in_zone3(
         ]
     )
 
-    python_bin = (
-        "python3" if getattr(sandbox, "name", None) == "apptainer" else sys.executable
-    )
+    if (
+        mount_pixi
+        and env_worktree_dir is not None
+        and (env_worktree_dir / ".pixi" / "envs" / "default" / "bin" / "python").is_file()
+    ):
+        python_bin = "/workspace/.pixi/envs/default/bin/python"
+    elif (
+        mount_venv
+        and env_worktree_dir is not None
+        and (env_worktree_dir / ".venv" / "bin" / "python").is_file()
+    ):
+        python_bin = "/workspace/.venv/bin/python"
+    else:
+        python_bin = (
+            "python3" if getattr(sandbox, "name", None) == "apptainer" else sys.executable
+        )
     spec = SandboxSpec(
         cmd=[
             python_bin,
@@ -534,11 +582,16 @@ def materialize_teacher_targets(
     target_prepared: PreparedSplitFiles,
     sandbox: SandboxBackend,
     weave_home: Path | None = None,
-    max_members: int = 5,
+    max_members: int | None = None,
     eval_ids: Sequence[int] | None = None,
+    backend: str = "local",
+    gpu: str | None = None,
+    separate_eval_vm: bool = False,
+    allow_over_budget: bool = True,
+    sandbox_sif: Path | None = None,
     predict_timeout_s: float = 1800.0,
 ) -> TeacherDistillManifest:
-    """Run archived source teachers in Zone 3 on label-stripped public train and save targets."""
+    """Run archived source teachers in Zone 3 / remote GPU on label-stripped public train."""
     source_paths, ensemble = _resolve_source_lab_and_ensemble(
         source,
         target_paths=target_paths,
@@ -605,21 +658,71 @@ def materialize_teacher_targets(
 
         pred_ext = target_prepared.prediction_file_ext
         teacher_pred_paths: list[Path] = []
-        for idx, (member, manifest) in enumerate(
-            zip(ensemble.members, manifests, strict=True)
-        ):
-            t_scratch = distill_scratch / f"teacher_{idx:02d}_eval_{member.eval_id:04d}"
-            out_file = t_scratch / "out" / f"train_preds{pred_ext}"
-            _run_teacher_in_zone3(
+        norm_backend = backend.strip().lower() or "local"
+        if norm_backend == "local":
+            for idx, (member, manifest) in enumerate(
+                zip(ensemble.members, manifests, strict=True)
+            ):
+                t_scratch = distill_scratch / f"teacher_{idx:02d}_eval_{member.eval_id:04d}"
+                out_file = t_scratch / "out" / f"train_preds{pred_ext}"
+                cand_env_wt: Path | None = None
+                if member.branch_id is not None:
+                    b_wt = source_paths.branch_worktree_dir(member.branch_id)
+                    if b_wt.is_dir() and not os.path.islink(b_wt):
+                        cand_env_wt = b_wt
+                if (
+                    cand_env_wt is None
+                    and source_paths.worktree_dir.is_dir()
+                    and not os.path.islink(source_paths.worktree_dir)
+                ):
+                    cand_env_wt = source_paths.worktree_dir
+                _run_teacher_in_zone3(
+                    sandbox=sandbox,
+                    manifest=manifest,
+                    in_dir=in_dir,
+                    in_entrypoint=in_entrypoint,
+                    output_file=out_file,
+                    scratch_dir=t_scratch,
+                    predict_timeout_s=predict_timeout_s,
+                    env_worktree_dir=cand_env_wt,
+                )
+                teacher_pred_paths.append(out_file)
+        else:
+            from weave.lab.engine import LabDaemon
+
+            source_daemon = LabDaemon(
+                source_paths,
                 sandbox=sandbox,
-                manifest=manifest,
-                in_dir=in_dir,
-                in_entrypoint=in_entrypoint,
-                output_file=out_file,
-                scratch_dir=t_scratch,
-                predict_timeout_s=predict_timeout_s,
+                sandbox_sif=sandbox_sif,
             )
-            teacher_pred_paths.append(out_file)
+            with source_daemon:
+                source_daemon.verify_integrity()
+                target_pool, primary_gpu = (
+                    source_daemon.grader._validate_sealed_test_backend_and_gpu(
+                        backend=norm_backend,
+                        gpu=gpu,
+                        gpu_pool=None,
+                    )
+                )
+                for idx, (member, manifest) in enumerate(
+                    zip(ensemble.members, manifests, strict=True)
+                ):
+                    t_scratch = distill_scratch / f"teacher_{idx:02d}_eval_{member.eval_id:04d}"
+                    preds_map, _, _ = source_daemon.grader._replay_manifest_on_suites(
+                        manifest=manifest,
+                        suite_inputs=[("distill_train", in_entrypoint, in_dir)],
+                        pred_ext=pred_ext,
+                        replay_scratch=t_scratch,
+                        backend=norm_backend,
+                        primary_gpu=primary_gpu,
+                        target_pool=target_pool,
+                        acquire_timeout_s=predict_timeout_s,
+                        separate_eval_vm=separate_eval_vm,
+                        allow_over_budget=allow_over_budget,
+                        stop_event=None,
+                        on_wait_event=None,
+                    )
+                    teacher_pred_paths.append(preds_map["distill_train"])
 
         # Clip unit interval for EPIC / unit-interval presets
         merged_cfg: dict[str, Any] = {}
@@ -697,9 +800,15 @@ def materialize_teacher_targets(
             )
             canon_profile_set = set(canon_profile_ids) if canon_profile_ids is not None else None
             expected_shape: tuple[int, ...] | None = None
-            teacher_arrays = []
+            # Stream teachers via weighted Welford's algorithm (O(1) memory in K)
+            w_sum = 0.0
+            mean_arr: np.ndarray | None = None
+            m2_arr: np.ndarray | None = None
 
-            for member, pred_path in zip(ensemble.members, teacher_pred_paths, strict=True):
+            for member, pred_path, w_raw in zip(
+                ensemble.members, teacher_pred_paths, norm_weights.tolist(), strict=True
+            ):
+                w = float(w_raw)
                 arr, rid_arr, _ = _load_profile_pred_array(pred_path)
                 if canon_profile_ids is not None:
                     assert canon_profile_set is not None
@@ -724,14 +833,31 @@ def materialize_teacher_targets(
                         arr = arr[order]
                 if expected_shape is None:
                     expected_shape = arr.shape
+                    mean_arr = np.zeros(expected_shape, dtype=np.float64)
+                    m2_arr = np.zeros(expected_shape, dtype=np.float64)
                 elif arr.shape != expected_shape:
                     raise DistillError(
                         f"Teacher eval_id={member.eval_id} output shape {arr.shape} != "
                         f"expected {expected_shape}"
                     )
-                teacher_arrays.append(arr.astype(np.float64, copy=False))
+                assert mean_arr is not None and m2_arr is not None
+                arr64 = arr.astype(np.float64, copy=False)
+                w_sum_new = w_sum + w
+                delta = arr64 - mean_arr
+                mean_arr += (w / w_sum_new) * delta
+                delta2 = arr64 - mean_arr
+                m2_arr += w * delta * delta2
+                w_sum = w_sum_new
 
-            mean_arr, std_arr = _weighted_mean_and_epistemic_std(teacher_arrays, norm_weights)
+            assert mean_arr is not None and m2_arr is not None
+            if len(ensemble.members) < 2:
+                std_arr = np.zeros_like(mean_arr, dtype=np.float64)
+            else:
+                denom = 1.0 - float(np.sum(norm_weights * norm_weights))
+                var_est = (
+                    (m2_arr / denom) if (math.isfinite(denom) and denom > 1e-12) else m2_arr
+                )
+                std_arr = np.sqrt(np.maximum(var_est, 0.0))
             if clip_unit:
                 mean_arr = np.clip(mean_arr, 0.0, 1.0)
 

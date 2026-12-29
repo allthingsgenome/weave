@@ -1333,6 +1333,32 @@ class LabDB(_BaseSqliteStore):
             self._write_branch_row(conn, updated)
             return updated
 
+    def update_branch_head_commit(
+        self,
+        branch_id: str,
+        head_commit: str,
+        *,
+        best_eval_id: int | _UnsetType | None = _UNSET,
+    ) -> BranchRecord | None:
+        """Atomically update `head_commit` (and optional `best_eval_id`) preserving `state`."""
+        with self._write_tx() as conn:
+            row = conn.execute(
+                "SELECT record_json FROM branches WHERE branch_id = ?",
+                (branch_id,),
+            ).fetchone()
+            if row is None:
+                return None
+            current = BranchRecord.model_validate_json(str(row["record_json"]))
+            updates: dict[str, Any] = {
+                "head_commit": head_commit,
+                "updated_at": _utc_now(),
+            }
+            if not isinstance(best_eval_id, _UnsetType):
+                updates["best_eval_id"] = best_eval_id
+            updated = BranchRecord.model_validate(current.model_dump() | updates)
+            self._write_branch_row(conn, updated)
+            return updated
+
     def increment_branch_usage(
         self,
         branch_id: str,

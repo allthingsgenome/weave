@@ -84,6 +84,7 @@ from weave.paths import (
     atomic_write_text,
     default_catalog_dir,
     default_weave_home,
+    hash_directory_tree,
 )
 from weave.sandbox import (
     ApptainerSandbox,
@@ -968,13 +969,16 @@ def init_cmd(
         ),
     ] = None,
     teacher_max_members: Annotated[
-        int,
+        int | None,
         typer.Option(
             "--teacher-max-members",
             min=1,
-            help="Max teacher models when auto-building an ensemble from a source lab.",
+            help=(
+                "Max teacher models when auto-building an ensemble from a source lab "
+                "(default: reuse latest.json if present, else 5)."
+            ),
         ),
-    ] = 5,
+    ] = None,
     teacher_eval_ids: Annotated[
         list[str] | None,
         typer.Option(
@@ -982,6 +986,34 @@ def init_cmd(
             help="Optional CSV/repeatable eval IDs from the source teacher lab.",
         ),
     ] = None,
+    teacher_backend: Annotated[
+        str,
+        typer.Option(
+            "--teacher-backend",
+            help="Backend for Stage 2 teacher inference (local|colab|ssh).",
+        ),
+    ] = "local",
+    teacher_gpu: Annotated[
+        str | None,
+        typer.Option(
+            "--teacher-gpu",
+            help="Optional GPU shape for remote Stage 2 teacher inference.",
+        ),
+    ] = None,
+    teacher_separate_eval_vm: Annotated[
+        bool,
+        typer.Option(
+            "--teacher-separate-eval-vm",
+            help="Use ephemeral isolated VM(s) for remote Stage 2 teacher inference.",
+        ),
+    ] = False,
+    teacher_timeout_s: Annotated[
+        float,
+        typer.Option(
+            "--teacher-timeout-s",
+            help="Per-teacher prediction timeout in seconds (default: 1800).",
+        ),
+    ] = 1800.0,
     catalog_priors: Annotated[
         str | None,
         typer.Option(
@@ -1073,6 +1105,8 @@ def init_cmd(
         raise _fail(f"--checkpoint-sync-min must be > 0, got {checkpoint_sync_min}")
     if idle_reap_min <= 0.0:
         raise _fail(f"--idle-reap-min must be > 0, got {idle_reap_min}")
+    if not math.isfinite(teacher_timeout_s) or teacher_timeout_s <= 0.0:
+        raise _fail(f"--teacher-timeout-s must be a finite number > 0, got {teacher_timeout_s!r}")
 
     norm_sandbox_backend = sandbox_backend.strip().lower()
     if norm_sandbox_backend not in {"auto", "bwrap", "apptainer"}:
@@ -1372,8 +1406,22 @@ def init_cmd(
                 weave_home=wh if wh is not None else paths.catalog_dir.parent,
                 max_members=teacher_max_members,
                 eval_ids=parsed_teacher_eval_ids or None,
+                backend=teacher_backend,
+                gpu=teacher_gpu,
+                separate_eval_vm=teacher_separate_eval_vm,
+                sandbox_sif=eff_sif,
+                predict_timeout_s=teacher_timeout_s,
             )
             teacher_manifest_payload = distill_manifest.model_dump(mode="json")
+            # Refresh dataset_sha256 so Stage 2 remote dataset cache never collides with Stage 1.
+            prepared = prepared.model_copy(
+                update={"dataset_sha256": hash_directory_tree(prepared.train_path.parent)}
+            )
+            atomic_write_text(
+                paths.sealed_dir / "prepared_splits.json",
+                prepared.model_dump_json(indent=2) + "\n",
+                mode=0o600,
+            )
 
         staged_priors_payload: list[dict[str, Any]] = []
         if catalog_priors is not None and catalog_priors.strip():
@@ -2953,6 +3001,13 @@ def ensemble_cmd(
         str | None,
         typer.Option("--ensemble-id", help="Optional custom ensemble identifier."),
     ] = None,
+    update_latest: Annotated[
+        bool,
+        typer.Option(
+            "--update-latest/--no-update-latest",
+            help="Update ensembles/latest.json pointer (default: true).",
+        ),
+    ] = True,
     seed: Annotated[int, typer.Option("--seed", help="Deterministic CV fold seed.")] = 42,
     out: Annotated[
         Path | None,
@@ -2984,6 +3039,7 @@ def ensemble_cmd(
             ensemble_id=ensemble_id,
             seed=seed,
             persist=True,
+            update_latest=update_latest,
         )
     except Exception as exc:
         raise _fail(str(exc)) from exc

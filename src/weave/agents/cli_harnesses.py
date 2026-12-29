@@ -333,6 +333,10 @@ def _collect_tier_b_policy_paths(
         if _is_disjoint_from_worktree(ro_docs_dir, worktree_resolved):
             _add_path(write_deny, ro_docs_dir)
 
+        parent_snapshots_dir = lab_home / "parent_snapshots"
+        if _is_disjoint_from_worktree(parent_snapshots_dir, worktree_resolved):
+            _add_path(write_deny, parent_snapshots_dir)
+
     # Deny writes to read-only lab paths exposed via `--add-dir`.
     ro_candidates: list[Path | None] = [
         ctx.train_data_dir,

@@ -1312,3 +1312,93 @@ def test_distill_single_teacher_zero_std_and_tampered_archive_rejected(
     finally:
         src_db.close()
         src_gdb.close()
+
+
+def test_oof_cv_subset_cache_no_interior_fold_collision_asymmetric_signals(
+    tmp_path: Path,
+) -> None:
+    """Blocker #1 regression: interior CV folds sharing (size, 0, N-1) MUST NOT collide."""
+    # Non-fast scalar metric `feature_all.pearson_r` hits `_get_subset_prepared`.
+    paths, policy, _prep, val_df = _make_synthetic_seq2func_lab(
+        tmp_path,
+        lab_id="no-cache-collision",
+        primary_metric="feature_all.pearson_r",
+        n_rows=100,
+        n_groups=25,
+        seed=505,
+    )
+    # Give each group a distinct asymmetric pattern so mismatched fold labels collapse score!
+    rng = np.random.default_rng(505)
+    y_true = val_df["y"].to_numpy(dtype=np.float64)
+    # Model 1 is near-exact everywhere; Model 2 is pure noise.
+    # If interior folds collide, Model 1's predictions get scored against wrong fold's labels!
+    p1 = y_true + 0.01 * rng.normal(size=len(y_true))
+    p2 = rng.normal(size=len(y_true))
+    _archive_synthetic_eval(
+        paths,
+        eval_id=1,
+        lab_id=policy.lab_id,
+        val_df=val_df,
+        y_pred=p1,
+        primary_metric="feature_all.pearson_r",
+    )
+    _archive_synthetic_eval(
+        paths,
+        eval_id=2,
+        lab_id=policy.lab_id,
+        val_df=val_df,
+        y_pred=p2,
+        primary_metric="feature_all.pearson_r",
+    )
+
+    spec = build_diversity_ensemble(
+        paths, method="caruana", max_members=2, n_cv_folds=5, ensemble_id="no-collide"
+    )
+    assert spec.val_cv_score is not None and spec.val_cv_score > 0.99
+    assert spec.members[0].eval_id == 1 and spec.members[0].weight > 0.95
+
+
+def test_ensemble_verifies_policy_sha256_and_respects_update_latest_false(
+    tmp_path: Path,
+) -> None:
+    """Medium #5 & #6 regression: policy.sha256 verified fail-closed + update_latest=False."""
+    paths, policy, _prep, val_df = _make_synthetic_seq2func_lab(
+        tmp_path, lab_id="pol-sha-ens", seed=606
+    )
+    y_true = val_df["y"].to_numpy(dtype=np.float64)
+    rng = np.random.default_rng(606)
+    _archive_synthetic_eval(
+        paths,
+        eval_id=1,
+        lab_id=policy.lab_id,
+        val_df=val_df,
+        y_pred=y_true + 0.3 * rng.normal(size=len(y_true)),
+    )
+    _archive_synthetic_eval(
+        paths,
+        eval_id=2,
+        lab_id=policy.lab_id,
+        val_df=val_df,
+        y_pred=y_true + 0.3 * rng.normal(size=len(y_true)),
+    )
+
+    spec1 = build_diversity_ensemble(
+        paths, method="caruana", max_members=2, n_cv_folds=4, ensemble_id="ens-first"
+    )
+    assert load_ensemble_spec("latest", paths=paths).ensemble_id == spec1.ensemble_id
+
+    spec2 = build_diversity_ensemble(
+        paths,
+        method="equal",
+        max_members=2,
+        n_cv_folds=4,
+        ensemble_id="ens-second",
+        update_latest=False,
+    )
+    assert spec2.ensemble_id == "ens-second"
+    assert load_ensemble_spec("latest", paths=paths).ensemble_id == "ens-first"
+
+    # Tamper with policy.sha256 -> build_diversity_ensemble MUST fail closed
+    paths.policy_sha256_path.write_text("0" * 64 + "  policy.json\n", encoding="utf-8")
+    with pytest.raises(EnsembleError, match="SHA-256"):
+        build_diversity_ensemble(paths, method="equal", max_members=2, n_cv_folds=4)

@@ -622,3 +622,43 @@ def test_sandbox_container_def_creates_parents_and_priors_mountpoints() -> None:
     assert "/lab/priors" in text
     assert "/lab/branches" in text
     assert "/lab/shared_memory" in text
+
+
+def test_tier_b_harnesses_allow_reading_parent_snapshots_while_denying_writes(
+    tmp_path: Path,
+) -> None:
+    """Blocker #3 regression: parent_snapshots dir is readable (not rw_deny) & write-denied."""
+    ctx, paths = _make_breadth_lab(tmp_path / "tier_b_parent_snap")
+    snap_parent = paths["lab_home"] / "parent_snapshots" / "parent_code_deadbeef" / "b2_unet"
+    snap_parent.mkdir(parents=True, exist_ok=True)
+    (snap_parent / "model.py").write_text("class UNet: pass\n", encoding="utf-8")
+    ctx.parent_code_dirs = {"b2_unet": snap_parent}
+
+    resolved_snap = str(snap_parent.resolve())
+    resolved_base = str((paths["lab_home"] / "parent_snapshots").resolve())
+
+    # Claude Code: Read allowed (not denied), Write/Edit denied
+    claude_settings = json.loads(_build_claude_settings_json(ctx))
+    claude_deny = claude_settings["permissions"]["deny"]
+    assert not any(
+        rule.startswith("Read(") and ("parent_snapshots" in rule or resolved_snap in rule)
+        for rule in claude_deny
+    )
+    assert any(
+        rule.startswith(("Write(", "Edit("))
+        and (resolved_base in rule or resolved_snap in rule)
+        for rule in claude_deny
+    )
+
+    # Agy: read_file NOT denied on parent_snapshots, write_file/edit_file denied
+    agy_settings = json.loads(_build_agy_settings_json(ctx))
+    agy_deny = agy_settings["permissions"]["deny"]
+    assert not any(
+        rule.startswith("read_file(") and ("parent_snapshots" in rule or resolved_snap in rule)
+        for rule in agy_deny
+    )
+    assert any(
+        rule.startswith(("write_file(", "edit_file("))
+        and (resolved_base in rule or resolved_snap in rule)
+        for rule in agy_deny
+    )

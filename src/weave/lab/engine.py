@@ -66,9 +66,9 @@ from weave.lab.broker import (
 )
 from weave.lab.catalog import (
     CATALOG_EXCLUDED_DIRS,
-    CATALOG_EXCLUDED_EXTENSIONS,
     MAX_CATALOG_FILE_BYTES,
     MAX_CATALOG_TOTAL_BYTES,
+    _is_excluded_filename,
 )
 from weave.lab.db import BudgetExceededError, EgressAuditRecord, GlobalLeaseDB, LabDB
 from weave.lab.egress import HostEgressProxy, HostLlmRelay
@@ -3653,10 +3653,18 @@ class LabDaemon(PortfolioBrokerHandler):
             )
         work_tree = self.paths.worktree_dir
         created_root = staging_root is None
+        parent_snapshots_base = self.paths.lab_home / "parent_snapshots"
+        if created_root:
+            if os.path.islink(parent_snapshots_base):
+                raise SymlinkViolationError(
+                    f"Symlink disallowed at parent_snapshots dir: {parent_snapshots_base}"
+                )
+            parent_snapshots_base.mkdir(parents=True, exist_ok=True)
+            os.chmod(parent_snapshots_base, 0o700)
         root = (
             staging_root
             if staging_root is not None
-            else self.paths.scratch_dir / f"parent_code_{uuid.uuid4().hex[:8]}"
+            else parent_snapshots_base / f"parent_code_{uuid.uuid4().hex[:8]}"
         )
         staged: dict[str, Path] = {}
         root_initialized = False
@@ -3717,12 +3725,7 @@ class LabDaemon(PortfolioBrokerHandler):
                             if any(part in CATALOG_EXCLUDED_DIRS for part in parts[:-1]):
                                 continue
                             fname = parts[-1]
-                            lower_name = fname.lower()
-                            if (
-                                lower_name == ".env"
-                                or lower_name.startswith(".env.")
-                                or Path(fname).suffix.lower() in CATALOG_EXCLUDED_EXTENSIONS
-                            ):
+                            if _is_excluded_filename(fname):
                                 continue
                             if member.size < 0 or member.size > MAX_CATALOG_FILE_BYTES:
                                 continue
@@ -5897,13 +5900,7 @@ class LabDaemon(PortfolioBrokerHandler):
             )
             entry = self.ledger.append_decision(record)
             if effective_branch_id is not None and record.git_commit:
-                cur_br = self.db.get_branch(effective_branch_id)
-                if cur_br is not None:
-                    self.db.update_branch_state(
-                        effective_branch_id,
-                        cur_br.state,
-                        head_commit=record.git_commit,
-                    )
+                self.db.update_branch_head_commit(effective_branch_id, record.git_commit)
 
         self._publish_event(
             "decision",

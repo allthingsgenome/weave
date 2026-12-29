@@ -420,6 +420,11 @@ def compute_weighted_predictions(
                 raise ValueError(
                     f"Prediction {id_col!r} mismatch in {pred_path} vs {paths_list[0]}"
                 )
+            for col in target_cols:
+                if pd.api.types.is_bool_dtype(df[col]):
+                    raise ValueError(
+                        f"Boolean target column {col!r} disallowed in prediction file {pred_path}"
+                    )
             if ids == canon_ids:
                 arr = df[target_cols].to_numpy(dtype=np.float64)
             else:
@@ -1171,10 +1176,12 @@ def _build_scalar_scorer(
         return _score_subset_fast, _eval_full_exact
 
     # General scalar metric path (e.g., fragment_sense.*, feature_all.*, allelic_delta.*)
-    subset_cache: dict[tuple[int, int, int], tuple[PreparedSplitFiles, list[str]]] = {}
+    subset_cache: dict[str, tuple[PreparedSplitFiles, list[str]]] = {}
 
     def _get_subset_prepared(idx: np.ndarray) -> tuple[PreparedSplitFiles, list[str]]:
-        key = (int(idx.size), int(idx[0]) if idx.size else -1, int(idx[-1]) if idx.size else -1)
+        key = hashlib.blake2b(
+            np.ascontiguousarray(idx, dtype=np.int64).tobytes(), digest_size=16
+        ).hexdigest()
         cached = subset_cache.get(key)
         if cached is not None:
             return cached
@@ -1253,14 +1260,16 @@ def _build_profile_scorer(
             pred_path.unlink(missing_ok=True)
 
     subset_cache: dict[
-        tuple[int, int, int],
+        str,
         tuple[PreparedSplitFiles, np.ndarray | None, dict[str, Any]],
     ] = {}
 
     def _get_subset_context(
         idx: np.ndarray,
     ) -> tuple[PreparedSplitFiles, np.ndarray | None, dict[str, Any]]:
-        key = (int(idx.size), int(idx[0]) if idx.size else -1, int(idx[-1]) if idx.size else -1)
+        key = hashlib.blake2b(
+            np.ascontiguousarray(idx, dtype=np.int64).tobytes(), digest_size=16
+        ).hexdigest()
         cached = subset_cache.get(key)
         if cached is not None:
             return cached
@@ -1396,6 +1405,7 @@ def build_diversity_ensemble(
     ensemble_id: str | None = None,
     seed: int = 42,
     persist: bool = True,
+    update_latest: bool = True,
 ) -> EnsembleSpec:
     """Build a Zone 1 host-only diversity ensemble via out-of-fold K-fold CV blending."""
     if method not in {"caruana", "simplex", "equal"}:
@@ -1413,6 +1423,18 @@ def build_diversity_ensemble(
 
     with open_regular_nofollow(paths.policy_path) as handle:
         policy = CampaignPolicy.model_validate_json(handle.read().decode("utf-8"))
+    if os.path.islink(paths.policy_sha256_path):
+        raise SymlinkViolationError(f"Symlink disallowed at {paths.policy_sha256_path}")
+    if not paths.policy_sha256_path.is_file():
+        raise EnsembleError(f"Missing Zone 1 policy.sha256 at {paths.policy_sha256_path}")
+    with open_regular_nofollow(paths.policy_sha256_path) as sha_handle:
+        expected_policy_sha = sha_handle.read().decode("utf-8").strip().split()[0]
+    actual_policy_sha = policy.canonical_sha256()
+    if actual_policy_sha != expected_policy_sha:
+        raise EnsembleError(
+            f"Policy SHA-256 verification failed for {paths.policy_path}: "
+            f"{actual_policy_sha} != {expected_policy_sha}"
+        )
 
     db = LabDB(paths.db_path)
     try:
@@ -1764,7 +1786,7 @@ def build_diversity_ensemble(
     spec = draft.model_copy(update={"spec_sha256": draft.compute_spec_sha256()})
 
     if persist:
-        save_ensemble_spec(spec, paths, update_latest=True)
+        save_ensemble_spec(spec, paths, update_latest=update_latest)
     return spec
 
 

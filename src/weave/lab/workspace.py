@@ -1352,22 +1352,14 @@ class WorkspaceManager:
             return
         own_db = db is not self._db
         try:
-            existing = db.get_branch(branch_id)
-            if existing is None:
-                return
             if best_eval_id is not None:
-                db.update_branch_state(
+                db.update_branch_head_commit(
                     branch_id,
-                    existing.state,
-                    head_commit=head_commit,
+                    head_commit,
                     best_eval_id=best_eval_id,
                 )
             else:
-                db.update_branch_state(
-                    branch_id,
-                    existing.state,
-                    head_commit=head_commit,
-                )
+                db.update_branch_head_commit(branch_id, head_commit)
         finally:
             if own_db:
                 db.close()

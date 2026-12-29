@@ -1955,6 +1955,8 @@ class PortfolioOrchestrator:
                                 }
                             )
                         )
+            with self._rpc_lock:
+                self._in_flight_branch_ids.discard(branch_id)
 
     def _finalize_portfolio_completion(
         self,
@@ -2239,7 +2241,8 @@ class PortfolioOrchestrator:
                 if pending_stop_reason is None:
                     pending_stop_reason = pre_blocked
                 return
-            if effective_max_episodes is not None and not has_episode_budget():
+            coord_ep = try_alloc_branch_ep()
+            if coord_ep is None:
                 max_episodes_hit.set()
                 draining = True
                 if pending_stop_reason is None:
@@ -2248,7 +2251,6 @@ class PortfolioOrchestrator:
 
             next_coord_round = max(1, int(self.daemon.db.max_round_id()))
             sorted_in_flight = sorted({bid for bid, _ in in_flight.values()})
-            coord_ep = alloc_ep()
             coord_res = self._run_coordinator_pass(
                 round_id=next_coord_round,
                 coord_adapter=resolved_coord,

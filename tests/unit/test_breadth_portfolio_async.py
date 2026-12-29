@@ -1558,3 +1558,68 @@ def test_async_collect_runnable_ordering_and_resume_with_completed_branches(
         assert resumed_coord_seen[0] is True
         assert summary.stop_reason == "agent_stop"
 
+
+def test_update_branch_head_commit_never_unprunes_and_in_flight_cleared_in_finally(
+    tmp_path: Path,
+) -> None:
+    """Blocker #4 & Medium #7 regressions: atomic head_commit update + immediate in-flight clear."""
+    paths = LabPaths.for_lab("atomic-head", weave_home=tmp_path / ".weave")
+    policy = CampaignPolicy(
+        lab_id="atomic-head",
+        primary_metric="y.pearson_r",
+        exploration_mode=ExplorationMode.PORTFOLIO,
+        portfolio_branches=2,
+        max_parallel_branches=2,
+        portfolio_schedule=PortfolioSchedule.ASYNC,
+    )
+    _init_portfolio_lab(paths, policy)
+
+    with LabDaemon(paths, sandbox=BwrapSandbox(use_cgroups=False)) as daemon:
+        orch = PortfolioOrchestrator(daemon)
+        orch._handle_create_branch(
+            {
+                "branch_id": "b_pruned",
+                "architecture_family": "cnn",
+                "budget_cap": 1.0,
+                "eval_cap": 1,
+                "round_id": 1,
+            }
+        )
+        # Prune branch, then invoke atomic head_commit update (simulating async decide race)
+        daemon.db.update_branch_state("b_pruned", BranchState.PRUNED, prune_rationale="slow")
+        daemon.db.update_branch_head_commit("b_pruned", "a" * 40)
+        after = daemon.db.get_branch("b_pruned")
+        assert after is not None
+        assert after.state == BranchState.PRUNED
+        assert after.head_commit == "a" * 40
+
+        # Simulate _run_branch_round finally clearing _in_flight_branch_ids immediately
+        orch._in_flight_branch_ids.add("b_done")
+        orch._handle_create_branch(
+            {
+                "branch_id": "b_done",
+                "architecture_family": "mlp",
+                "budget_cap": 1.0,
+                "eval_cap": 1,
+                "round_id": 1,
+            }
+        )
+        br = daemon.db.get_branch("b_done")
+        al = daemon.db.get_round_allocation(1, "b_done")
+        assert br is not None and al is not None
+        engine = CampaignEngine(daemon)
+        orch.engine = engine
+        orch._run_branch_round(
+            round_id=1,
+            branch=br,
+            alloc=al,
+            adapter_name="mock",
+            session_mode="episodic",
+            adapter=_CallbackAgent("b_done", lambda ctx, _n, _i: _ok_result(ctx, "b_done")),
+            branch_adapter_factory=None,
+            alloc_episode_id=lambda: 1,
+            record_result=lambda _r: None,
+            context_overrides={},
+        )
+        assert "b_done" not in orch._in_flight_branch_ids
+

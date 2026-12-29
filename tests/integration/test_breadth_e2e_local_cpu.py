@@ -745,7 +745,7 @@ def test_breadth_all_five_additions_full_local_cpu_pipeline(sandbox_tmp_dir: Pat
     assert ens_spec["val_cv_score"] > ens_spec["best_single_val_score"] + 0.05
     assert (stage1_paths.ensembles_dir / "latest.json").is_file()
 
-    # Also smoke-check simplex & equal methods
+    # Also smoke-check simplex & equal methods with --no-update-latest so latest stays Caruana
     for alt_method in ("simplex", "equal"):
         alt_res = RUNNER.invoke(
             app,
@@ -759,6 +759,7 @@ def test_breadth_all_five_additions_full_local_cpu_pipeline(sandbox_tmp_dir: Pat
                 alt_method,
                 "--max-members",
                 "4",
+                "--no-update-latest",
                 "--json",
             ],
         )
@@ -766,6 +767,12 @@ def test_breadth_all_five_additions_full_local_cpu_pipeline(sandbox_tmp_dir: Pat
         alt_spec = json.loads(alt_res.output)
         assert alt_spec["method"] == alt_method
         assert alt_spec["val_cv_score"] > alt_spec["best_single_val_score"] + 0.03
+
+    latest_payload = json.loads(
+        (stage1_paths.ensembles_dir / "latest.json").read_text(encoding="utf-8")
+    )
+    assert latest_payload["ensemble_id"] == ens_spec["ensemble_id"]
+    assert latest_payload["method"] == "caruana"
 
     # Replay latest ensemble on sealed held-out test suite inside Zone 3 `bwrap`
     sealed_ens_res = RUNNER.invoke(
