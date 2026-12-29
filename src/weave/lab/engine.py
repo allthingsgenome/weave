@@ -5896,6 +5896,14 @@ class LabDaemon(PortfolioBrokerHandler):
                 round_id=active_round_id,
             )
             entry = self.ledger.append_decision(record)
+            if effective_branch_id is not None and record.git_commit:
+                cur_br = self.db.get_branch(effective_branch_id)
+                if cur_br is not None:
+                    self.db.update_branch_state(
+                        effective_branch_id,
+                        cur_br.state,
+                        head_commit=record.git_commit,
+                    )
 
         self._publish_event(
             "decision",
