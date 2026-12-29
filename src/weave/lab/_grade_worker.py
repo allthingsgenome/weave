@@ -7,6 +7,7 @@ import contextlib
 import gzip
 import io
 import json
+import math
 import os
 import stat
 import sys
@@ -24,11 +25,12 @@ from weave.lab.diversity import (
     load_error_signature,
     select_representative_priors,
 )
+from weave.lab.ensemble import compute_weighted_predictions
 from weave.paths import SymlinkViolationError, atomic_write_text
 from weave.tasks.base import PreparedSplitFiles, sanitize_json_numbers
 from weave.tasks.registry import get_task
 from weave.tasks.stats import safe_finite_float
-from weave.types import canonical_json
+from weave.types import TargetKind, canonical_json
 
 _MAX_UNTRUSTED_TABULAR_BYTES = 512 * 1024 * 1024
 _MAX_UNTRUSTED_TABULAR_DECOMPRESSED_BYTES = 1024 * 1024 * 1024
@@ -238,6 +240,78 @@ def _execute_request(req: dict[str, Any]) -> dict[str, Any]:
         raise RuntimeError("_grade_worker must be executed with Python isolated mode (-I)")
 
     mode = str(req.get("mode", "")).strip()
+
+    if mode == "blend":
+        raw_pred_paths = req.get("pred_paths")
+        raw_weights = req.get("weights")
+        raw_target_kind = req.get("target_kind")
+        raw_output_path = req.get("output_path")
+        raw_clip = req.get("clip_unit_interval", False)
+
+        if not isinstance(raw_pred_paths, list) or not raw_pred_paths:
+            raise ValueError("Missing or empty 'pred_paths' list in blend request")
+        if not isinstance(raw_weights, list) or len(raw_weights) != len(raw_pred_paths):
+            raise ValueError(
+                "Blend 'weights' must be a list with the same length as 'pred_paths'"
+            )
+        if not isinstance(raw_target_kind, str) or not raw_target_kind.strip():
+            raise ValueError("Missing required 'target_kind' in blend request")
+        try:
+            target_kind = TargetKind(raw_target_kind.strip())
+        except ValueError as exc:
+            raise ValueError(
+                f"Unsupported 'target_kind' in blend request: {raw_target_kind!r}"
+            ) from exc
+        if not isinstance(raw_output_path, str) or not raw_output_path.strip():
+            raise ValueError("Missing required 'output_path' in blend request")
+        if not isinstance(raw_clip, bool):
+            raise ValueError(
+                "'clip_unit_interval' must be a bool in blend request, "
+                f"got {type(raw_clip).__name__}"
+            )
+
+        weighted_inputs: list[tuple[Path, float]] = []
+        for idx, (raw_p, raw_w) in enumerate(zip(raw_pred_paths, raw_weights, strict=True)):
+            if not isinstance(raw_p, str) or not raw_p.strip():
+                raise ValueError(f"pred_paths[{idx}] must be a non-empty path string")
+            pred_path = _assert_regular_no_symlink(Path(raw_p), label=f"pred_paths[{idx}]")
+            if isinstance(raw_w, bool) or not isinstance(raw_w, (int, float)):
+                raise ValueError(
+                    f"weights[{idx}] must be a finite positive number, got {raw_w!r}"
+                )
+            w_val = float(raw_w)
+            if not math.isfinite(w_val) or w_val <= 0.0:
+                raise ValueError(f"weights[{idx}] must be finite and > 0, got {raw_w!r}")
+            weighted_inputs.append((pred_path, w_val))
+
+        output_target = Path(raw_output_path)
+        if os.path.islink(output_target) or os.path.islink(output_target.parent):
+            raise SymlinkViolationError(
+                f"Symlink disallowed for output_path: {output_target}"
+            )
+        cur_parent = output_target.parent
+        while cur_parent != cur_parent.parent:
+            if os.path.islink(cur_parent):
+                raise SymlinkViolationError(
+                    f"Symlink disallowed in output_path parent: {cur_parent}"
+                )
+            if cur_parent.exists():
+                break
+            cur_parent = cur_parent.parent
+
+        out_path = compute_weighted_predictions(
+            weighted_inputs,
+            output_target,
+            target_kind=target_kind,
+            clip_unit_interval=raw_clip,
+        )
+        _assert_regular_no_symlink(out_path, label="output_path")
+        return {
+            "ok": True,
+            "isolated": True,
+            "output_path": str(out_path),
+        }
+
     task_name = str(req.get("task_name", "")).strip()
     if not task_name:
         raise ValueError("Missing required 'task_name' in grade worker request")
