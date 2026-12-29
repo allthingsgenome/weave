@@ -3,11 +3,12 @@
 from __future__ import annotations
 
 import math
+import os
 from collections.abc import Mapping, Sequence
 from pathlib import Path
 
 from weave.agents.base import AgentContext, MeterSnapshot
-from weave.types import BranchRecord, RoundAllocation, SteeringNoteRecord
+from weave.types import BranchRecord, PortfolioSchedule, RoundAllocation, SteeringNoteRecord
 
 _CONTINUOUS_CLOSING = "Reply without calling a tool when done to end the campaign."
 _EPISODIC_CLOSING = (
@@ -23,6 +24,36 @@ def _resolve_host_compute_doc_path(path: Path) -> Path:
         if readme.is_file():
             return readme
     return resolved
+
+
+def _resolve_priors_prompt_path(priors_dir: Path | None, *, use_host_paths: bool) -> str | None:
+    if priors_dir is None:
+        return None
+    expanded = priors_dir.expanduser()
+    if os.path.islink(expanded) or not expanded.is_dir():
+        return None
+    resolved = expanded.resolve()
+    index_file = resolved / "INDEX.md"
+    has_index = not os.path.islink(index_file) and index_file.is_file()
+    if use_host_paths:
+        return str(index_file if has_index else resolved)
+    return "/lab/priors/INDEX.md" if has_index else "/lab/priors"
+
+
+def _resolve_teacher_manifest_prompt_path(
+    train_data_dir: Path | None, *, use_host_paths: bool
+) -> str | None:
+    if train_data_dir is None:
+        return None
+    expanded_train = train_data_dir.expanduser()
+    if os.path.islink(expanded_train) or not expanded_train.is_dir():
+        return None
+    manifest = expanded_train / "teacher_manifest.json"
+    if os.path.islink(manifest) or not manifest.is_file():
+        return None
+    if use_host_paths:
+        return str(manifest.resolve())
+    return "/lab/data/train/teacher_manifest.json"
 
 
 def build_runtime_prompt(ctx: AgentContext, *, use_host_paths: bool = False) -> str:
@@ -91,6 +122,21 @@ def build_runtime_prompt(ctx: AgentContext, *, use_host_paths: bool = False) -> 
             paths_lines.append("- `/lab/data/val_inputs`: read-only unlabeled validation inputs.")
         predict_ref = "/workspace/predict.py"
         transcript_ref = "/workspace/.weave_agent/transcript.json"
+
+    priors_ref = _resolve_priors_prompt_path(ctx.priors_dir, use_host_paths=use_host_paths)
+    if priors_ref is not None:
+        paths_lines.append(
+            f"- `{priors_ref}`: optional read-only prior architectures from past labs "
+            "for reference/inspiration."
+        )
+    teacher_ref = _resolve_teacher_manifest_prompt_path(
+        ctx.train_data_dir, use_host_paths=use_host_paths
+    )
+    if teacher_ref is not None:
+        paths_lines.append(
+            f"- `{teacher_ref}` (and `teacher_targets.*`): optional training-split teacher "
+            "ensemble mean & std predictions for distillation."
+        )
 
     command_lines = [
         "Commands:",
@@ -241,6 +287,8 @@ def _format_branch_summary(branch: BranchRecord) -> str:
         details.append(f"best_eval=#{branch.best_eval_id}")
     if branch.parent_branch_id:
         details.append(f"parent={branch.parent_branch_id}")
+    if branch.secondary_parent_ids:
+        details.append(f"secondary_parents={','.join(branch.secondary_parent_ids)}")
     if branch.pruned_round is not None:
         details.append(f"pruned_round={branch.pruned_round}")
     line = f"  - `{branch.branch_id}` ({branch.display_name}; {', '.join(details)})"
@@ -265,6 +313,8 @@ def build_coordinator_prompt(
     remaining_budget: float | None = None,
     remaining_evals: int | None = None,
     shared_eda_enabled: bool = True,
+    portfolio_schedule: PortfolioSchedule | str = "sync",
+    in_flight_branches: Sequence[str] = (),
     steering_notes: Sequence[SteeringNoteRecord] = (),
     include_user_prompt: bool = True,
     use_host_paths: bool = False,
@@ -278,6 +328,15 @@ def build_coordinator_prompt(
         raise ValueError(f"max_parallel_branches must be >= 1, got {max_parallel_branches}")
     if remaining_budget is not None and not math.isfinite(remaining_budget):
         raise ValueError(f"remaining_budget must be finite, got {remaining_budget!r}")
+    schedule_mode = (
+        portfolio_schedule.value
+        if isinstance(portfolio_schedule, PortfolioSchedule)
+        else str(portfolio_schedule)
+    ).strip().lower()
+    if schedule_mode not in {"sync", "async"}:
+        raise ValueError(
+            f"portfolio_schedule must be 'sync' or 'async', got {portfolio_schedule!r}"
+        )
 
     if round_id == 0:
         if shared_eda_enabled:
@@ -292,6 +351,14 @@ def build_coordinator_prompt(
                 f"(round 0 planning-only; local `exec` disabled: create {target_branches} "
                 f"orthogonal architecture branches; max {max_parallel_branches} in parallel)."
             )
+    elif schedule_mode == "async":
+        header = (
+            f"Weave portfolio coordinator for lab `{ctx.lab_id}` "
+            f"(round {round_id} async review: review sealed results, prune underperformers, "
+            "synthesize shared findings, optionally fork or hybridize, and allocate "
+            f"freed slots or stop; target {target_branches} branches, "
+            f"max {max_parallel_branches} in parallel)."
+        )
     else:
         header = (
             f"Weave portfolio coordinator for lab `{ctx.lab_id}` "
@@ -345,6 +412,20 @@ def build_coordinator_prompt(
         if ctx.val_inputs_dir is not None:
             paths_lines.append("- `/lab/data/val_inputs`: read-only unlabeled validation inputs.")
 
+    priors_ref = _resolve_priors_prompt_path(ctx.priors_dir, use_host_paths=use_host_paths)
+    if priors_ref is not None:
+        paths_lines.append(
+            f"- `{priors_ref}`: optional read-only prior architectures from past labs "
+            "for reference/inspiration."
+        )
+    teacher_ref = _resolve_teacher_manifest_prompt_path(
+        ctx.train_data_dir, use_host_paths=use_host_paths
+    )
+    if teacher_ref is not None:
+        paths_lines.append(
+            f"- `{teacher_ref}` (and `teacher_targets.*`): optional training-split teacher "
+            "ensemble mean & std predictions for distillation."
+        )
     if shared_findings_path is not None:
         findings_ref = _format_shared_findings_path(
             shared_findings_path, use_host_paths=use_host_paths
@@ -374,8 +455,9 @@ def build_coordinator_prompt(
         [
             "- `weave portfolio create-branch --id ID --name NAME --family FAMILY "
             "--hypothesis TEXT --budget-cap CAP --eval-cap N "
-            "[--parent-branch ID] [--parent-commit SHA] [--directives TEXT]`: "
-            "create or fork a branch worktree.",
+            "[--parent-branch ID] [--parent-commit SHA] [--secondary-parents ID1,ID2] "
+            "[--directives TEXT]`: "
+            "create, fork, or multi-parent crossover a branch worktree.",
             "- `weave portfolio allocate-round --round R --branch ID "
             "--budget-cap CAP --eval-cap N [--directives TEXT]`: "
             "set branch caps for the next round.",
@@ -401,6 +483,19 @@ def build_coordinator_prompt(
         budget_parts.append(f"val_evals={remaining_evals}")
     if budget_parts:
         portfolio_lines.append(f"- Remaining global limits: {', '.join(budget_parts)}.")
+    if schedule_mode == "async":
+        cleaned_in_flight = [b.strip() for b in in_flight_branches if b and b.strip()]
+        in_flight_suffix = (
+            f" In-flight branches: {', '.join(f'`{b}`' for b in cleaned_in_flight)}."
+            if cleaned_in_flight
+            else ""
+        )
+        portfolio_lines.append(
+            "- Schedule: asynchronous slot-filling mode (in-flight sibling branches keep "
+            "running while you fill freed slots: allocate a next slice, fork a new lineage, "
+            "spawn a multi-parent crossover, prune stalled branches, or stop)."
+            f"{in_flight_suffix}"
+        )
 
     if round_id == 0:
         portfolio_lines.append(
@@ -481,6 +576,35 @@ def build_branch_prompt(
         if branch.parent_commit:
             parent_ref += f" @ `{branch.parent_commit[:12]}`"
         scope_lines.append(f"- Forked from: {parent_ref}.")
+
+    ordered_secondary: list[str] = []
+    for pid in branch.secondary_parent_ids:
+        cleaned_pid = pid.strip()
+        if cleaned_pid and cleaned_pid not in ordered_secondary:
+            ordered_secondary.append(cleaned_pid)
+    for pid in sorted(ctx.parent_code_dirs):
+        cleaned_pid = pid.strip()
+        if cleaned_pid and cleaned_pid not in ordered_secondary:
+            ordered_secondary.append(cleaned_pid)
+    if ordered_secondary:
+        parent_entries: list[str] = []
+        for pid in ordered_secondary:
+            sec_commit = branch.secondary_parent_commits.get(pid)
+            label = f"`{pid}`"
+            if sec_commit:
+                label += f" @ `{sec_commit[:12]}`"
+            pdir = ctx.parent_code_dirs.get(pid)
+            if use_host_paths:
+                if pdir is not None and not os.path.islink(pdir.expanduser()):
+                    parent_entries.append(f"{label} at `{pdir.expanduser().resolve()}`")
+                else:
+                    parent_entries.append(label)
+            else:
+                parent_entries.append(f"{label} at `/lab/parents/{pid}/`")
+        scope_lines.append(
+            f"- Secondary crossover parent(s): {', '.join(parent_entries)} "
+            "(mounted read-only for side-by-side comparison and architectural crossover)."
+        )
 
     unit_suffix = _budget_unit_suffix(ctx)
     scope_lines.append(

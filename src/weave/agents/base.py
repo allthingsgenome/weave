@@ -12,7 +12,7 @@ from typing import Any, Literal, Protocol, runtime_checkable
 
 from pydantic import BaseModel, ConfigDict, Field
 
-from weave.paths import PathContainmentError, validate_branch_id
+from weave.paths import PathContainmentError, SymlinkViolationError, validate_branch_id
 from weave.sandbox.base import MountSpec, ResourceLimits, SandboxBackend, SandboxSpec
 from weave.types import IsolationTier, TurnEvent
 
@@ -189,6 +189,8 @@ class AgentContext:
     branch_id: str | None = None
     shared_memory_dir: Path | None = None
     branch_memory_dirs: dict[str, Path] = field(default_factory=dict)
+    parent_code_dirs: dict[str, Path] = field(default_factory=dict)
+    priors_dir: Path | None = None
     provider: str = "openai"
     model: str | None = None
     api_base: str | None = None
@@ -367,6 +369,35 @@ def build_zone2_mounts(
                 MountSpec(
                     host_path=expanded_mem.resolve(),
                     container_path=f"/lab/branches/{safe_bid}/memory",
+                    read_only=True,
+                )
+            )
+    for parent_id, pdir in sorted(ctx.parent_code_dirs.items()):
+        safe_pid = validate_branch_id(parent_id)
+        expanded_parent = pdir.expanduser()
+        if os.path.islink(expanded_parent):
+            raise SymlinkViolationError(
+                f"Symlink disallowed for parent_code_dirs[{safe_pid!r}]: {expanded_parent}"
+            )
+        if expanded_parent.is_dir():
+            mounts.append(
+                MountSpec(
+                    host_path=expanded_parent.resolve(),
+                    container_path=f"/lab/parents/{safe_pid}",
+                    read_only=True,
+                )
+            )
+    if ctx.priors_dir is not None:
+        expanded_priors = ctx.priors_dir.expanduser()
+        if os.path.islink(expanded_priors):
+            raise SymlinkViolationError(
+                f"Symlink disallowed for priors_dir: {expanded_priors}"
+            )
+        if expanded_priors.is_dir():
+            mounts.append(
+                MountSpec(
+                    host_path=expanded_priors.resolve(),
+                    container_path="/lab/priors",
                     read_only=True,
                 )
             )

@@ -32,7 +32,7 @@ from weave.agents.base import (
     emit_turn_event,
 )
 from weave.agents.prompt import build_runtime_prompt, format_meter_line
-from weave.paths import PathContainmentError
+from weave.paths import PathContainmentError, SymlinkViolationError, validate_branch_id
 from weave.sandbox.base import _terminate_process_group
 from weave.types import IsolationTier, TurnEvent
 
@@ -79,6 +79,23 @@ def _collect_readable_lab_dirs(ctx: AgentContext) -> list[Path]:
             expanded_mem = mem_dir.expanduser()
             if not os.path.islink(expanded_mem) and expanded_mem.is_dir():
                 candidates.append((expanded_mem, False))
+    for parent_id, pdir in sorted(ctx.parent_code_dirs.items()):
+        safe_pid = validate_branch_id(parent_id)
+        expanded_parent = pdir.expanduser()
+        if os.path.islink(expanded_parent):
+            raise SymlinkViolationError(
+                f"Symlink disallowed for parent_code_dirs[{safe_pid!r}]: {expanded_parent}"
+            )
+        if expanded_parent.is_dir():
+            candidates.append((expanded_parent, False))
+    if ctx.priors_dir is not None:
+        expanded_priors = ctx.priors_dir.expanduser()
+        if os.path.islink(expanded_priors):
+            raise SymlinkViolationError(
+                f"Symlink disallowed for priors_dir: {expanded_priors}"
+            )
+        if expanded_priors.is_dir():
+            candidates.append((expanded_priors, False))
     weave_pkg_dir = Path(_weave_pkg.__file__).resolve().parent
     seen: set[Path] = set()
     dirs: list[Path] = []
@@ -142,6 +159,14 @@ def _infer_zone1_lab_home(ctx: AgentContext) -> Path | None:
         candidates.append(ctx.train_data_dir.expanduser().resolve().parent)
     if ctx.shared_memory_dir is not None:
         candidates.append(ctx.shared_memory_dir.expanduser().resolve().parent)
+    if ctx.priors_dir is not None:
+        expanded_priors = ctx.priors_dir.expanduser()
+        if not os.path.islink(expanded_priors):
+            priors_res = expanded_priors.resolve()
+            if priors_res.parent.name == "ro_docs":
+                candidates.append(priors_res.parent.parent)
+            else:
+                candidates.append(priors_res.parent)
     wt = ctx.worktree_dir.expanduser().resolve()
     is_portfolio_wt = wt.parent.parent.name == "branches"
     if is_portfolio_wt:
@@ -278,6 +303,7 @@ def _collect_tier_b_policy_paths(
             "ledger.jsonl",
             "anchors.json",
             "archive",
+            "ensembles",
             "agent_state",
             "agent_state/branches",
             "agent_state/coordinator",
@@ -344,6 +370,39 @@ def _collect_tier_b_policy_paths(
             _add_path(allow_read, resolved_shared)
             readable_shared_memory = resolved_shared
 
+    readable_priors_dir: Path | None = None
+    if ctx.priors_dir is not None:
+        expanded_priors = ctx.priors_dir.expanduser()
+        if os.path.islink(expanded_priors):
+            raise SymlinkViolationError(
+                f"Symlink disallowed for priors_dir: {expanded_priors}"
+            )
+        resolved_priors = expanded_priors.resolve()
+        if _is_disjoint_from_worktree(resolved_priors, worktree_resolved):
+            _add_path(write_deny, resolved_priors)
+        if expanded_priors.is_dir() and not _directory_exposes_protected_zone1(
+            resolved_priors, host_state
+        ):
+            _add_path(allow_read, resolved_priors)
+            readable_priors_dir = resolved_priors
+
+    readable_parent_code_dirs: list[Path] = []
+    for parent_id, pdir in sorted(ctx.parent_code_dirs.items()):
+        safe_pid = validate_branch_id(parent_id)
+        expanded_parent = pdir.expanduser()
+        if os.path.islink(expanded_parent):
+            raise SymlinkViolationError(
+                f"Symlink disallowed for parent_code_dirs[{safe_pid!r}]: {expanded_parent}"
+            )
+        resolved_parent = expanded_parent.resolve()
+        if _is_disjoint_from_worktree(resolved_parent, worktree_resolved):
+            _add_path(write_deny, resolved_parent)
+        if expanded_parent.is_dir() and not _directory_exposes_protected_zone1(
+            resolved_parent, host_state
+        ):
+            _add_path(allow_read, resolved_parent)
+            readable_parent_code_dirs.append(resolved_parent)
+
     readable_branch_memories: list[Path] = []
     if ctx.branch_id is not None:
         # Branch worker in Tier B host mode: deny canonical base worktree and all sibling branches.
@@ -390,6 +449,9 @@ def _collect_tier_b_policy_paths(
         protected_allow_roots.append(readable_records)
     if readable_shared_memory is not None:
         protected_allow_roots.append(readable_shared_memory)
+    if readable_priors_dir is not None:
+        protected_allow_roots.append(readable_priors_dir)
+    protected_allow_roots.extend(readable_parent_code_dirs)
     protected_allow_roots.extend(readable_branch_memories)
     home_dir = Path.home().expanduser().resolve()
     for custom_target in _collect_user_customization_deny_paths(

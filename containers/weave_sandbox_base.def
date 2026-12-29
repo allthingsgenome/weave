@@ -68,6 +68,8 @@ From: python:3.12-slim-bookworm
         /lab/compute \
         /lab/shared_memory \
         /lab/branches \
+        /lab/parents \
+        /lab/priors \
         /run/weave \
         /in \
         /ckpt \
