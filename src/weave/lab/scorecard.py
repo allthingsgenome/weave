@@ -194,8 +194,17 @@ def build_portfolio_scorecard(
     for alloc in allocations:
         allocs_by_branch.setdefault(alloc.branch_id, []).append(alloc)
 
+    non_research_eval_ids = {
+        ev.eval_id for ev in evals if ev.phase != "research" and ev.eval_id is not None
+    }
+    research_decisions = [
+        dec
+        for dec in decisions
+        if not (dec.eval_id is not None and dec.eval_id in non_research_eval_ids)
+    ]
+
     decisions_by_branch: dict[str, list[DecisionRecord]] = {}
-    for dec in decisions:
+    for dec in research_decisions:
         if dec.branch_id is not None:
             decisions_by_branch.setdefault(dec.branch_id, []).append(dec)
 
@@ -324,9 +333,9 @@ def build_portfolio_scorecard(
     total_evals = len(research_evals)
     limit_violation_evals = sum(1 for ev in research_evals if limit_fn(ev.audit_flags))
 
-    total_keep = sum(1 for d in decisions if d.action == DecisionAction.KEEP)
-    total_pivot = sum(1 for d in decisions if d.action == DecisionAction.PIVOT)
-    total_discard = sum(1 for d in decisions if d.action == DecisionAction.DISCARD)
+    total_keep = sum(1 for d in research_decisions if d.action == DecisionAction.KEEP)
+    total_pivot = sum(1 for d in research_decisions if d.action == DecisionAction.PIVOT)
+    total_discard = sum(1 for d in research_decisions if d.action == DecisionAction.DISCARD)
     total_decided = total_keep + total_pivot + total_discard
 
     total_rounds = max(

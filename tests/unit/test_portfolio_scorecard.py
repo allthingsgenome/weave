@@ -751,3 +751,53 @@ def test_portfolio_round_cost_persistence_preserves_existing_usage(
         gdb.close()
 
 
+def test_scorecard_excludes_baseline_decisions_from_research_counts() -> None:
+    br = _branch("b1", evals_used=2, cumulative_cost=1.0, best_eval_id=2)
+    baseline_ev = EvalReceipt(
+        eval_id=1,
+        lab_id="sc-lab",
+        branch_id=None,
+        round_id=None,
+        phase="baseline",
+        primary_metric="fragment_all.pearson_r",
+        higher_is_better=True,
+        primary_score=0.80,
+        compute_cost=0.0,
+    )
+    research_evs = [
+        _eval(2, "b1", 0.95, round_id=1, compute_cost=0.5),
+        _eval(3, "b1", 0.90, round_id=1, compute_cost=0.5),
+    ]
+    baseline_dec = DecisionRecord(
+        decision_id=1,
+        lab_id="sc-lab",
+        branch_id=None,
+        round_id=None,
+        action=DecisionAction.KEEP,
+        eval_id=1,
+        rationale="baseline keep",
+    )
+    research_decs = [
+        _decision(2, "b1", DecisionAction.KEEP, eval_id=2),
+        _decision(3, "b1", DecisionAction.DISCARD, eval_id=3),
+    ]
+
+    sc = build_portfolio_scorecard(
+        policy=_policy(),
+        branches=[br],
+        allocations=[],
+        evals=[baseline_ev, *research_evs],
+        decisions=[baseline_dec, *research_decs],
+        anchors={"auto_baseline": {"primary_score": 0.80}},
+    )
+    assert sc["summary"]["total_evals"] == 2
+    assert sc["summary"]["keep_count"] == 1
+    assert sc["summary"]["pivot_count"] == 0
+    assert sc["summary"]["discard_count"] == 1
+    assert sc["summary"]["keep_rate"] == pytest.approx(0.5)
+    assert sc["branches"][0]["keep_count"] == 1
+    assert sc["branches"][0]["discard_count"] == 1
+    assert sc["branches"][0]["keep_rate"] == pytest.approx(0.5)
+
+
+
