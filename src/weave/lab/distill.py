@@ -6,6 +6,7 @@ import hashlib
 import json
 import math
 import os
+import re
 import shutil
 import stat
 import sys
@@ -21,6 +22,7 @@ import pandas as pd
 import yaml
 from pydantic import BaseModel, ConfigDict, Field
 
+from weave.lab.db import LabDB
 from weave.lab.ensemble import (
     EnsembleSpec,
     _atomic_write_parquet,
@@ -42,9 +44,11 @@ from weave.paths import (
     atomic_write_text,
     copy_tree_nofollow,
     default_weave_home,
+    open_dir_nofollow,
 )
 from weave.sandbox import MountSpec, SandboxBackend, SandboxSpec
 from weave.tasks.base import PreparedSplitFiles, open_regular_nofollow
+from weave.tasks.registry import get_task
 from weave.types import CampaignPolicy, TargetKind
 
 _STRIPPED_PROFILE_NPZ_KEYS: frozenset[str] = frozenset(
@@ -53,6 +57,8 @@ _STRIPPED_PROFILE_NPZ_KEYS: frozenset[str] = frozenset(
 _STRIPPED_PROFILE_YAML_KEYS: frozenset[str] = frozenset(
     {"targets", "mask1", "mask2", "srna_control", "rep1", "rep2"}
 )
+_DEFAULT_SCALAR_LABEL_COLUMNS: frozenset[str] = frozenset({"target", "label", "y"})
+_OUTPUT_PREFIX_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
 
 
 class DistillError(RuntimeError):
@@ -126,10 +132,55 @@ def _atomic_write_npz_readonly(
     return output_path
 
 
+def _validate_output_prefix(output_prefix: str) -> str:
+    if not isinstance(output_prefix, str) or not _OUTPUT_PREFIX_RE.fullmatch(output_prefix):
+        raise ValueError(
+            f"Invalid output_prefix {output_prefix!r}: must match {_OUTPUT_PREFIX_RE.pattern}"
+        )
+    return output_prefix
+
+
+def _assert_output_dir_no_symlinks(output_dir: Path) -> None:
+    """Reject symlinks and `..` on `output_dir` (existing or not yet created)."""
+    raw = str(output_dir)
+    if "\x00" in raw:
+        raise DistillError(f"Invalid output_dir with NUL byte: {output_dir!r}")
+    expanded = Path(os.path.expanduser(raw))
+    if ".." in expanded.parts:
+        raise DistillError(f"Parent traversal '..' disallowed in output_dir: {output_dir}")
+    if os.path.islink(expanded):
+        raise SymlinkViolationError(f"Symlink disallowed at output_dir: {output_dir}")
+    if os.path.lexists(expanded):
+        if not expanded.is_dir():
+            raise NotADirectoryError(f"Expected directory at output_dir: {output_dir}")
+        assert_no_symlinks(expanded)
+        return
+
+    cur = Path(os.path.abspath(str(expanded)))
+    chain: list[Path] = [cur]
+    while cur != cur.parent:
+        cur = cur.parent
+        chain.append(cur)
+
+    deepest_existing: Path | None = None
+    for ancestor in reversed(chain):
+        if os.path.islink(ancestor):
+            raise SymlinkViolationError(f"Symlink disallowed in output_dir path: {ancestor}")
+        if os.path.lexists(ancestor):
+            if not ancestor.is_dir():
+                raise NotADirectoryError(f"Expected directory at ancestor: {ancestor}")
+            deepest_existing = ancestor
+        else:
+            break
+    if deepest_existing is not None:
+        fd = open_dir_nofollow(deepest_existing, create=False)
+        os.close(fd)
+
+
 def _resolve_source_lab_and_ensemble(
     source: Path | str,
     *,
-    target_paths: LabPaths,
+    target_paths: LabPaths | None,
     weave_home: Path | None,
     max_members: int | None,
     eval_ids: Sequence[int] | None,
@@ -143,10 +194,11 @@ def _resolve_source_lab_and_ensemble(
     if os.path.islink(cand):
         raise SymlinkViolationError(f"Symlink disallowed at distillation source: {cand}")
 
-    inferred_weave_home = weave_home
-    if inferred_weave_home is None:
+    explicit_weave_home: Path | None = weave_home
+    if explicit_weave_home is None and target_paths is not None:
         candidate_home = target_paths.global_leases_db.parent
-        inferred_weave_home = candidate_home if candidate_home.is_dir() else default_weave_home()
+        if candidate_home.is_dir():
+            explicit_weave_home = candidate_home
 
     eff_max_members = max_members if max_members is not None else 5
 
@@ -159,7 +211,7 @@ def _resolve_source_lab_and_ensemble(
             resolved_cand.parent.name == "ensembles"
             and (resolved_cand.parent.parent / "policy.json").is_file()
         ):
-            source_paths = LabPaths(resolved_cand.parent.parent, weave_home=inferred_weave_home)
+            source_paths = LabPaths(resolved_cand.parent.parent, weave_home=explicit_weave_home)
         else:
             # Infer source lab root from member archive_dir (<lab_home>/archive/eval_NNNN)
             first_arch = Path(spec.members[0].archive_dir).expanduser()
@@ -168,10 +220,13 @@ def _resolve_source_lab_and_ensemble(
                 and (first_arch.parent.parent / "policy.json").is_file()
             ):
                 source_paths = LabPaths(
-                    first_arch.parent.parent, weave_home=inferred_weave_home
+                    first_arch.parent.parent, weave_home=explicit_weave_home
                 )
         if source_paths is None:
-            source_paths = LabPaths.for_lab(spec.lab_id, weave_home=inferred_weave_home)
+            source_paths = LabPaths.for_lab(
+                spec.lab_id,
+                weave_home=explicit_weave_home or default_weave_home(),
+            )
         if eval_ids is not None:
             spec = build_diversity_ensemble(
                 source_paths,
@@ -188,12 +243,15 @@ def _resolve_source_lab_and_ensemble(
 
     # Case 2: Path to a source lab directory
     if cand.is_dir():
-        source_paths = LabPaths(cand, weave_home=inferred_weave_home)
+        source_paths = LabPaths(cand, weave_home=explicit_weave_home)
     else:
         # Case 3: Lab ID string under weave_home/labs/<lab_id>
         if "/" in raw_str or "\\" in raw_str:
             raise FileNotFoundError(f"Distillation source path not found: {cand}")
-        source_paths = LabPaths.for_lab(raw_str, weave_home=inferred_weave_home)
+        source_paths = LabPaths.for_lab(
+            raw_str,
+            weave_home=explicit_weave_home or default_weave_home(),
+        )
         if os.path.islink(source_paths.lab_home):
             raise SymlinkViolationError(
                 f"Symlink disallowed at source lab_home: {source_paths.lab_home}"
@@ -217,6 +275,325 @@ def _resolve_source_lab_and_ensemble(
         persist=False,
     )
     return source_paths, spec
+
+
+def _load_optional_lab_metadata(
+    paths: LabPaths,
+    *,
+    verify_policy: bool = True,
+) -> tuple[CampaignPolicy | None, PreparedSplitFiles | None]:
+    """Best-effort read-only load of a lab's `policy.json` and `prepared_splits`."""
+    policy: CampaignPolicy | None = None
+    if os.path.islink(paths.policy_path):
+        raise SymlinkViolationError(f"Symlink disallowed at policy.json: {paths.policy_path}")
+    if paths.policy_path.is_file():
+        with open_regular_nofollow(paths.policy_path) as handle:
+            policy = CampaignPolicy.model_validate_json(handle.read().decode("utf-8"))
+        if verify_policy:
+            if os.path.islink(paths.policy_sha256_path):
+                raise SymlinkViolationError(
+                    f"Symlink disallowed at policy.sha256: {paths.policy_sha256_path}"
+                )
+            if paths.policy_sha256_path.is_file():
+                with open_regular_nofollow(paths.policy_sha256_path) as sha_handle:
+                    expected_sha = sha_handle.read().decode("utf-8").strip().split()[0]
+                actual_sha = policy.canonical_sha256()
+                if actual_sha != expected_sha:
+                    raise DistillError(
+                        f"Policy SHA-256 verification failed for {paths.policy_path}: "
+                        f"{actual_sha} != {expected_sha}"
+                    )
+
+    prepared: PreparedSplitFiles | None = None
+    sealed_json = paths.sealed_dir / "prepared_splits.json"
+    if os.path.islink(sealed_json):
+        raise SymlinkViolationError(f"Symlink disallowed at prepared_splits.json: {sealed_json}")
+    if sealed_json.is_file():
+        with open_regular_nofollow(sealed_json) as handle:
+            prepared = PreparedSplitFiles.model_validate_json(handle.read().decode("utf-8"))
+    elif os.path.islink(paths.db_path):
+        raise SymlinkViolationError(f"Symlink disallowed at lab.db: {paths.db_path}")
+    elif paths.db_path.is_file():
+        db = LabDB(paths.db_path)
+        try:
+            meta_prepared = db.get_meta("prepared_splits")
+        finally:
+            db.close()
+        if isinstance(meta_prepared, dict):
+            prepared = PreparedSplitFiles.model_validate(meta_prepared)
+
+    return policy, prepared
+
+
+def _verify_ensemble_and_load_manifests(
+    source_paths: LabPaths,
+    ensemble: EnsembleSpec,
+) -> list[EvalArchiveManifest]:
+    """Verify ensemble `spec_sha256` and every teacher archive manifest upfront."""
+    if ensemble.compute_spec_sha256() != ensemble.spec_sha256:
+        raise DistillError(
+            f"Source ensemble {ensemble.ensemble_id!r} failed spec_sha256 verification"
+        )
+
+    manifests: list[EvalArchiveManifest] = []
+    for member in ensemble.members:
+        manifest = load_verified_archive_manifest(source_paths, member.eval_id)
+        if (
+            member.code_tree_sha256 is not None
+            and manifest.code_tree_sha256 != member.code_tree_sha256
+        ):
+            raise DistillError(
+                f"Teacher eval_id={member.eval_id} code_tree_sha256 mismatch: "
+                f"archive={manifest.code_tree_sha256} != spec={member.code_tree_sha256}"
+            )
+        if (
+            member.checkpoint_sha256 is not None
+            and manifest.checkpoint_sha256 is not None
+            and manifest.checkpoint_sha256 != member.checkpoint_sha256
+        ):
+            raise DistillError(
+                f"Teacher eval_id={member.eval_id} checkpoint_sha256 mismatch: "
+                f"archive={manifest.checkpoint_sha256} != spec={member.checkpoint_sha256}"
+            )
+        manifests.append(manifest)
+    return manifests
+
+
+def _assert_not_forbidden_input_path(
+    candidate: Path,
+    *,
+    sealed_dirs: Sequence[Path],
+    prepared_list: Sequence[PreparedSplitFiles],
+    context_label: str = "extra_inputs",
+) -> None:
+    """Fail closed if `candidate` resides in any sealed dir or matches any val/OOD path."""
+    resolved_cand = candidate.expanduser().resolve()
+    for sealed_dir in sealed_dirs:
+        resolved_sealed = sealed_dir.expanduser().resolve()
+        if resolved_cand == resolved_sealed or resolved_cand.is_relative_to(resolved_sealed):
+            raise DistillError(
+                f"Anti-leakage violation: {context_label} {resolved_cand} resides inside "
+                f"sealed_dir {resolved_sealed}"
+            )
+
+    for prep in prepared_list:
+        forbidden_files: list[tuple[str, Path]] = [
+            ("val_inputs_path", prep.val_inputs_path),
+            ("val_labels_path", prep.val_labels_path),
+        ]
+        if prep.val_permutation_path is not None:
+            forbidden_files.append(("val_permutation_path", prep.val_permutation_path))
+        if prep.rc_val_inputs_path is not None:
+            forbidden_files.append(("rc_val_inputs_path", prep.rc_val_inputs_path))
+        for suite_name, ood_in in prep.ood_inputs_paths.items():
+            forbidden_files.append((f"ood_inputs_paths[{suite_name!r}]", ood_in))
+        for suite_name, ood_lbl in prep.ood_labels_paths.items():
+            forbidden_files.append((f"ood_labels_paths[{suite_name!r}]", ood_lbl))
+
+        for label, fpath in forbidden_files:
+            resolved_forb = fpath.expanduser().resolve()
+            if resolved_cand == resolved_forb:
+                raise DistillError(
+                    f"Anti-leakage violation: {context_label} matches {label} ({resolved_forb})"
+                )
+            if resolved_cand.exists() and resolved_forb.exists():
+                try:
+                    if os.path.samefile(resolved_cand, resolved_forb):
+                        raise DistillError(
+                            f"Anti-leakage violation: {context_label} refers to the same file as "
+                            f"{label} ({resolved_forb})"
+                        )
+                except OSError:
+                    pass
+
+        forbidden_dirs: list[tuple[str, Path]] = []
+        if prep.val_inputs_mount_dir is not None:
+            forbidden_dirs.append(("val_inputs_mount_dir", prep.val_inputs_mount_dir))
+        if prep.rc_val_inputs_mount_dir is not None:
+            forbidden_dirs.append(("rc_val_inputs_mount_dir", prep.rc_val_inputs_mount_dir))
+        for suite_name, mdir in prep.ood_inputs_mount_dirs.items():
+            forbidden_dirs.append((f"ood_inputs_mount_dirs[{suite_name!r}]", mdir))
+        for label, fdir in forbidden_dirs:
+            resolved_fdir = fdir.expanduser().resolve()
+            if resolved_cand == resolved_fdir or resolved_cand.is_relative_to(resolved_fdir):
+                raise DistillError(
+                    f"Anti-leakage violation: {context_label} {resolved_cand} resides inside "
+                    f"{label} ({resolved_fdir})"
+                )
+
+
+def _prepare_unlabeled_augmented_inputs(
+    *,
+    extra_inputs: Path,
+    target_kind: TargetKind,
+    id_column: str,
+    strip_target_columns: Sequence[str],
+    protected_feature_columns: Sequence[str],
+    sealed_dirs: Sequence[Path],
+    prepared_list: Sequence[PreparedSplitFiles],
+    in_dir: Path,
+) -> tuple[Path, list[str] | None, np.ndarray | None, bool]:
+    """Validate and strip ALL target/label columns/keys from `extra_inputs` into `in_dir`."""
+    if os.path.islink(extra_inputs):
+        raise SymlinkViolationError(f"Symlink disallowed at extra_inputs: {extra_inputs}")
+    assert_no_symlinks(extra_inputs)
+    if not extra_inputs.is_file():
+        raise DistillError(f"Augmented input path must be a regular file: {extra_inputs}")
+
+    _assert_not_forbidden_input_path(
+        extra_inputs,
+        sealed_dirs=sealed_dirs,
+        prepared_list=prepared_list,
+        context_label="extra_inputs",
+    )
+
+    in_dir.mkdir(parents=True, exist_ok=True)
+    os.chmod(in_dir, 0o700)
+
+    if target_kind == TargetKind.SCALAR:
+        raw_df = _read_tabular_nofollow(extra_inputs)
+        target_col_set = {str(c) for c in strip_target_columns if str(c)}
+        protected_features = {str(c) for c in protected_feature_columns if str(c)} - target_col_set
+        drop_set = (
+            (_DEFAULT_SCALAR_LABEL_COLUMNS | target_col_set)
+            - protected_features
+            - {id_column}
+        ) | target_col_set
+
+        drop_cols = [c for c in raw_df.columns if str(c) in drop_set]
+        unlabeled_df = raw_df.drop(columns=drop_cols)
+        if not {str(c) for c in unlabeled_df.columns}.isdisjoint(drop_set):
+            raise DistillError(
+                "Target column leakage detected preparing unlabeled augmented inputs"
+            )
+
+        if id_column in unlabeled_df.columns:
+            if unlabeled_df[id_column].isna().any():
+                raise DistillError(
+                    f"Null {id_column!r} values found in augmented input table {extra_inputs}"
+                )
+            canon_row_ids = [str(v).strip() for v in unlabeled_df[id_column].tolist()]
+            if any(not rid for rid in canon_row_ids) or len(set(canon_row_ids)) != len(
+                canon_row_ids
+            ):
+                raise DistillError(
+                    f"Duplicate or empty {id_column!r} entries in augmented input {extra_inputs}"
+                )
+        else:
+            if len(unlabeled_df.columns) == 0:
+                raise DistillError(
+                    f"No feature columns remain in {extra_inputs} after stripping target columns"
+                )
+            canon_row_ids = [f"aug_{i:06d}" for i in range(len(unlabeled_df))]
+            unlabeled_df = unlabeled_df.copy()
+            unlabeled_df.insert(0, id_column, canon_row_ids)
+
+        if len(unlabeled_df.columns) == 0:
+            raise DistillError(
+                f"No columns remain in {extra_inputs} after stripping target columns"
+            )
+
+        out_input = in_dir / "aug_inputs_unlabeled.parquet"
+        _atomic_write_parquet(unlabeled_df, out_input, mode=0o600)
+        return out_input, canon_row_ids, None, False
+
+    # TargetKind.PROFILE_1D: windowed .npz OR native .init.yaml
+    suffix = extra_inputs.suffix.lower()
+    if suffix == ".npz":
+        with open_regular_nofollow(extra_inputs) as handle, np.load(
+            handle, allow_pickle=False
+        ) as zf:
+            stripped: dict[str, np.ndarray] = {
+                k: np.asarray(zf[k])
+                for k in zf.files
+                if k not in _STRIPPED_PROFILE_NPZ_KEYS
+            }
+        if not stripped:
+            raise DistillError(
+                f"No input arrays remain in {extra_inputs} after stripping profile target keys"
+            )
+        if not set(stripped.keys()).isdisjoint(_STRIPPED_PROFILE_NPZ_KEYS):
+            raise DistillError("Target array leakage detected in stripped augmented profile .npz")
+
+        row_id_arr = stripped.get("row_id")
+        if row_id_arr is not None:
+            decoded_ids = _decode_str_list(row_id_arr)
+            if any(not rid for rid in decoded_ids) or len(set(decoded_ids)) != len(decoded_ids):
+                raise DistillError(
+                    f"Duplicate or empty 'row_id' entries in augmented profile {extra_inputs}"
+                )
+            if "sequences" in stripped and len(decoded_ids) != int(
+                np.asarray(stripped["sequences"]).shape[0]
+            ):
+                raise DistillError(
+                    f"Length mismatch between 'row_id' ({len(decoded_ids)}) and "
+                    f"'sequences' ({np.asarray(stripped['sequences']).shape[0]}) in {extra_inputs}"
+                )
+        elif "sequences" in stripped:
+            n_seq = int(np.asarray(stripped["sequences"]).shape[0])
+            row_id_arr = np.asarray([f"aug_{i:06d}" for i in range(n_seq)])
+            stripped["row_id"] = row_id_arr
+
+        out_npz = in_dir / "aug_inputs_unlabeled.npz"
+        _atomic_write_npz_readonly(out_npz, stripped, mode=0o600)
+        return out_npz, None, row_id_arr, True
+
+    if suffix in {".yaml", ".yml"}:
+        with open_regular_nofollow(extra_inputs) as handle:
+            doc = yaml.safe_load(handle)
+        if not isinstance(doc, Mapping):
+            raise DistillError(
+                f"Expected YAML mapping in native augmented manifest {extra_inputs}"
+            )
+
+        extra_root = extra_inputs.parent.expanduser().resolve()
+        stripped_doc = {
+            str(k): v for k, v in doc.items() if str(k) not in _STRIPPED_PROFILE_YAML_KEYS
+        }
+
+        def _copy_referenced_rel(rel_val: Any) -> None:
+            if not isinstance(rel_val, str) or not rel_val.strip():
+                return
+            src_cand = assert_contained_within(extra_root / rel_val, extra_root)
+            assert_no_symlinks(src_cand)
+            if not src_cand.is_file():
+                raise FileNotFoundError(
+                    f"Referenced native augmented input file missing: {src_cand}"
+                )
+            _assert_not_forbidden_input_path(
+                src_cand,
+                sealed_dirs=sealed_dirs,
+                prepared_list=prepared_list,
+                context_label="extra_inputs referenced file",
+            )
+            rel_posix = src_cand.relative_to(extra_root)
+            dst_file = in_dir / rel_posix
+            dst_file.parent.mkdir(parents=True, exist_ok=True)
+            atomic_replace_file_nofollow(src_cand, dst_file)
+            fai_cand = Path(str(src_cand) + ".fai")
+            if fai_cand.is_file() and not os.path.islink(fai_cand):
+                assert_contained_within(fai_cand, extra_root)
+                atomic_replace_file_nofollow(fai_cand, Path(str(dst_file) + ".fai"))
+
+        _copy_referenced_rel(stripped_doc.get("genome_fasta"))
+        _copy_referenced_rel(stripped_doc.get("template_bed"))
+        species_list = stripped_doc.get("species")
+        if isinstance(species_list, list):
+            for entry in species_list:
+                if isinstance(entry, Mapping):
+                    _copy_referenced_rel(entry.get("genome_fasta"))
+                    _copy_referenced_rel(entry.get("template_bed"))
+
+        out_yaml = in_dir / "aug_unlabeled.init.yaml"
+        atomic_write_text(
+            out_yaml,
+            yaml.safe_dump(stripped_doc, sort_keys=False),
+            mode=0o600,
+            anchor_root=in_dir,
+        )
+        return out_yaml, None, None, False
+
+    raise DistillError(f"Unsupported extra_inputs format for profile distillation: {extra_inputs}")
 
 
 def _prepare_unlabeled_train_inputs(
@@ -552,6 +929,8 @@ def _update_dataset_meta_if_present(
     *,
     targets_file: str,
     manifest_file: str,
+    targets_key: str = "teacher_targets_file",
+    manifest_key: str = "teacher_manifest_file",
 ) -> None:
     meta_path = public_train_dir / "dataset_meta.json"
     if os.path.islink(meta_path):
@@ -564,14 +943,305 @@ def _update_dataset_meta_if_present(
         meta_obj = json.loads(handle.read().decode("utf-8"))
     if not isinstance(meta_obj, dict):
         return
-    meta_obj["teacher_targets_file"] = targets_file
-    meta_obj["teacher_manifest_file"] = manifest_file
+    meta_obj[targets_key] = targets_file
+    meta_obj[manifest_key] = manifest_file
     atomic_write_text(
         meta_path,
         json.dumps(meta_obj, indent=2, sort_keys=True) + "\n",
         mode=existing_mode,
         anchor_root=public_train_dir,
     )
+
+
+def _run_teachers_local(
+    *,
+    source_paths: LabPaths,
+    ensemble: EnsembleSpec,
+    manifests: Sequence[EvalArchiveManifest],
+    in_dir: Path,
+    in_entrypoint: Path,
+    pred_filename: str,
+    distill_scratch: Path,
+    sandbox: SandboxBackend,
+    predict_timeout_s: float,
+) -> list[Path]:
+    teacher_pred_paths: list[Path] = []
+    for idx, (member, manifest) in enumerate(zip(ensemble.members, manifests, strict=True)):
+        t_scratch = distill_scratch / f"teacher_{idx:02d}_eval_{member.eval_id:04d}"
+        out_file = t_scratch / "out" / pred_filename
+        cand_env_wt: Path | None = None
+        if member.branch_id is not None:
+            b_wt = source_paths.branch_worktree_dir(member.branch_id)
+            if b_wt.is_dir() and not os.path.islink(b_wt):
+                cand_env_wt = b_wt
+        if (
+            cand_env_wt is None
+            and source_paths.worktree_dir.is_dir()
+            and not os.path.islink(source_paths.worktree_dir)
+        ):
+            cand_env_wt = source_paths.worktree_dir
+        _run_teacher_in_zone3(
+            sandbox=sandbox,
+            manifest=manifest,
+            in_dir=in_dir,
+            in_entrypoint=in_entrypoint,
+            output_file=out_file,
+            scratch_dir=t_scratch,
+            predict_timeout_s=predict_timeout_s,
+            env_worktree_dir=cand_env_wt,
+        )
+        teacher_pred_paths.append(out_file)
+    return teacher_pred_paths
+
+
+def _run_teachers_remote(
+    *,
+    source_paths: LabPaths,
+    ensemble: EnsembleSpec,
+    manifests: Sequence[EvalArchiveManifest],
+    suite_name: str,
+    in_entrypoint: Path,
+    in_dir: Path,
+    pred_ext: str,
+    distill_scratch: Path,
+    backend: str,
+    gpu: str | None,
+    separate_eval_vm: bool,
+    allow_over_budget: bool,
+    sandbox: SandboxBackend,
+    sandbox_sif: Path | None,
+    predict_timeout_s: float,
+) -> list[Path]:
+    from weave.lab.engine import LabDaemon
+
+    source_daemon = LabDaemon(
+        source_paths,
+        sandbox=sandbox,
+        sandbox_sif=sandbox_sif,
+    )
+    with source_daemon:
+        source_daemon.verify_integrity()
+        target_pool, primary_gpu = source_daemon.grader._validate_sealed_test_backend_and_gpu(
+            backend=backend,
+            gpu=gpu,
+            gpu_pool=None,
+        )
+        batch_replay = getattr(source_daemon.grader, "_replay_manifests_on_suites", None)
+        if callable(batch_replay):
+            preds_by_eval, _, _ = batch_replay(
+                manifests=list(manifests),
+                suite_inputs=[(suite_name, in_entrypoint, in_dir)],
+                pred_ext=pred_ext,
+                replay_scratch=distill_scratch / "remote_batch",
+                backend=backend,
+                primary_gpu=primary_gpu,
+                target_pool=target_pool,
+                acquire_timeout_s=predict_timeout_s,
+                separate_eval_vm=separate_eval_vm,
+                allow_over_budget=allow_over_budget,
+                stop_event=None,
+                on_wait_event=None,
+            )
+            teacher_pred_paths: list[Path] = []
+            for member in ensemble.members:
+                member_preds = preds_by_eval.get(member.eval_id)
+                if not isinstance(member_preds, Mapping) or suite_name not in member_preds:
+                    raise DistillError(
+                        f"Remote batch replay missing predictions for teacher "
+                        f"eval_id={member.eval_id} suite={suite_name!r}"
+                    )
+                teacher_pred_paths.append(Path(member_preds[suite_name]))
+            return teacher_pred_paths
+
+        teacher_pred_paths = []
+        for idx, (member, manifest) in enumerate(zip(ensemble.members, manifests, strict=True)):
+            t_scratch = distill_scratch / f"teacher_{idx:02d}_eval_{member.eval_id:04d}"
+            preds_map, _, _ = source_daemon.grader._replay_manifest_on_suites(
+                manifest=manifest,
+                suite_inputs=[(suite_name, in_entrypoint, in_dir)],
+                pred_ext=pred_ext,
+                replay_scratch=t_scratch,
+                backend=backend,
+                primary_gpu=primary_gpu,
+                target_pool=target_pool,
+                acquire_timeout_s=predict_timeout_s,
+                separate_eval_vm=separate_eval_vm,
+                allow_over_budget=allow_over_budget,
+                stop_event=None,
+                on_wait_event=None,
+            )
+            teacher_pred_paths.append(preds_map[suite_name])
+        return teacher_pred_paths
+
+
+def _aggregate_and_write_teacher_targets(
+    *,
+    ensemble: EnsembleSpec,
+    teacher_pred_paths: Sequence[Path],
+    norm_weights: np.ndarray,
+    target_kind: TargetKind,
+    id_col: str,
+    target_cols: Sequence[str] | None,
+    scalar_row_ids: list[str] | None,
+    profile_row_id_arr: np.ndarray | None,
+    is_windowed: bool,
+    clip_unit: bool,
+    output_dir: Path,
+    output_prefix: str,
+    split_label: str,
+) -> tuple[Path, list[str], int]:
+    """Aggregate teacher predictions into weighted mean + epistemic std and write `0o444`."""
+    if target_kind == TargetKind.SCALAR:
+        assert scalar_row_ids is not None
+        canon_set = set(scalar_row_ids)
+        resolved_target_cols: list[str] | None = (
+            list(target_cols) if target_cols is not None and len(target_cols) > 0 else None
+        )
+        teacher_arrays: list[np.ndarray] = []
+
+        for member, pred_path in zip(ensemble.members, teacher_pred_paths, strict=True):
+            pdf = _read_tabular_nofollow(pred_path)
+            if id_col not in pdf.columns:
+                raise DistillError(
+                    f"Teacher eval_id={member.eval_id} output missing ID column {id_col!r}"
+                )
+            if resolved_target_cols is None:
+                inferred_cols = [str(c) for c in pdf.columns if str(c) != id_col]
+                if not inferred_cols:
+                    raise DistillError(
+                        f"Teacher eval_id={member.eval_id} output has no target columns"
+                    )
+                resolved_target_cols = inferred_cols
+            missing_cols = [c for c in resolved_target_cols if c not in pdf.columns]
+            if missing_cols:
+                raise DistillError(
+                    f"Teacher eval_id={member.eval_id} output missing target column(s) "
+                    f"{missing_cols}"
+                )
+            for col in resolved_target_cols:
+                if pd.api.types.is_bool_dtype(pdf[col]):
+                    raise DistillError(
+                        f"Teacher eval_id={member.eval_id} output contains boolean column {col!r}"
+                    )
+            if pdf[id_col].isna().any():
+                raise DistillError(
+                    f"Teacher eval_id={member.eval_id} output contains null {id_col!r}"
+                )
+            p_ids = [str(v).strip() for v in pdf[id_col].tolist()]
+            if (
+                len(p_ids) != len(scalar_row_ids)
+                or len(set(p_ids)) != len(p_ids)
+                or set(p_ids) != canon_set
+            ):
+                raise DistillError(
+                    f"Teacher eval_id={member.eval_id} output {id_col!r} does not match "
+                    f"{split_label}"
+                )
+            if p_ids == scalar_row_ids:
+                arr = pdf[resolved_target_cols].to_numpy(dtype=np.float64)
+            else:
+                indexed = pdf.assign(_weave_id=p_ids).set_index("_weave_id")
+                arr = indexed.loc[scalar_row_ids, resolved_target_cols].to_numpy(dtype=np.float64)
+            if not bool(np.all(np.isfinite(arr))):
+                raise DistillError(
+                    f"Teacher eval_id={member.eval_id} produced non-finite predictions"
+                )
+            teacher_arrays.append(arr)
+
+        assert resolved_target_cols is not None
+        mean_2d, std_2d = _weighted_mean_and_epistemic_std(teacher_arrays, norm_weights)
+        if clip_unit:
+            mean_2d = np.clip(mean_2d, 0.0, 1.0)
+
+        out_data: dict[str, Any] = {id_col: scalar_row_ids}
+        for j, col in enumerate(resolved_target_cols):
+            out_data[f"{col}__teacher_mean"] = mean_2d[:, j]
+            out_data[f"{col}__teacher_std"] = std_2d[:, j]
+
+        targets_path = output_dir / f"{output_prefix}.parquet"
+        _atomic_write_parquet(pd.DataFrame(out_data), targets_path, mode=0o444)
+        return targets_path, resolved_target_cols, len(scalar_row_ids)
+
+    canon_profile_ids = (
+        _decode_str_list(profile_row_id_arr)
+        if (is_windowed and profile_row_id_arr is not None)
+        else None
+    )
+    canon_profile_set = set(canon_profile_ids) if canon_profile_ids is not None else None
+    expected_shape: tuple[int, ...] | None = None
+    # Stream teachers via weighted Welford's algorithm (O(1) memory in K)
+    w_sum = 0.0
+    mean_arr: np.ndarray | None = None
+    m2_arr: np.ndarray | None = None
+
+    for member, pred_path, w_raw in zip(
+        ensemble.members, teacher_pred_paths, norm_weights.tolist(), strict=True
+    ):
+        w = float(w_raw)
+        arr, rid_arr, _ = _load_profile_pred_array(pred_path)
+        if canon_profile_ids is not None:
+            assert canon_profile_set is not None
+            if rid_arr is None:
+                raise DistillError(
+                    f"Windowed teacher eval_id={member.eval_id} output missing 'row_id'"
+                )
+            p_ids = _decode_str_list(rid_arr)
+            if (
+                len(p_ids) != len(canon_profile_ids)
+                or len(set(p_ids)) != len(p_ids)
+                or set(p_ids) != canon_profile_set
+            ):
+                raise DistillError(
+                    f"Windowed teacher eval_id={member.eval_id} output 'row_id' mismatch"
+                )
+            if p_ids != canon_profile_ids:
+                idx_by_id = {rid: i for i, rid in enumerate(p_ids)}
+                order = np.asarray(
+                    [idx_by_id[rid] for rid in canon_profile_ids], dtype=np.int64
+                )
+                arr = arr[order]
+        if expected_shape is None:
+            expected_shape = arr.shape
+            mean_arr = np.zeros(expected_shape, dtype=np.float64)
+            m2_arr = np.zeros(expected_shape, dtype=np.float64)
+        elif arr.shape != expected_shape:
+            raise DistillError(
+                f"Teacher eval_id={member.eval_id} output shape {arr.shape} != "
+                f"expected {expected_shape}"
+            )
+        assert mean_arr is not None and m2_arr is not None
+        arr64 = arr.astype(np.float64, copy=False)
+        w_sum_new = w_sum + w
+        delta = arr64 - mean_arr
+        mean_arr += (w / w_sum_new) * delta
+        delta2 = arr64 - mean_arr
+        m2_arr += w * delta * delta2
+        w_sum = w_sum_new
+
+    assert mean_arr is not None and m2_arr is not None
+    if len(ensemble.members) < 2:
+        std_arr = np.zeros_like(mean_arr, dtype=np.float64)
+    else:
+        denom = 1.0 - float(np.sum(norm_weights * norm_weights))
+        var_est = (m2_arr / denom) if (math.isfinite(denom) and denom > 1e-12) else m2_arr
+        std_arr = np.sqrt(np.maximum(var_est, 0.0))
+    if clip_unit:
+        mean_arr = np.clip(mean_arr, 0.0, 1.0)
+
+    npz_payload: dict[str, np.ndarray] = {
+        "teacher_mean": np.ascontiguousarray(mean_arr, dtype=np.float32),
+        "teacher_std": np.ascontiguousarray(std_arr, dtype=np.float32),
+    }
+    if is_windowed and profile_row_id_arr is not None:
+        npz_payload["row_id"] = profile_row_id_arr
+
+    targets_path = output_dir / f"{output_prefix}.npz"
+    _atomic_write_npz_readonly(targets_path, npz_payload, mode=0o444)
+    n_rows = int(mean_arr.shape[0]) if is_windowed else int(mean_arr.shape[-1])
+    profile_target_cols = (
+        list(target_cols) if (target_cols is not None and len(target_cols) > 0) else ["profile"]
+    )
+    return targets_path, profile_target_cols, n_rows
 
 
 def materialize_teacher_targets(
@@ -600,10 +1270,6 @@ def materialize_teacher_targets(
         eval_ids=eval_ids,
     )
 
-    if ensemble.compute_spec_sha256() != ensemble.spec_sha256:
-        raise DistillError(
-            f"Source ensemble {ensemble.ensemble_id!r} failed spec_sha256 verification"
-        )
     if ensemble.task_name != target_policy.task_name or (
         ensemble.task_name != target_prepared.task_name
     ):
@@ -613,28 +1279,7 @@ def materialize_teacher_targets(
             f"prepared task={target_prepared.task_name!r}"
         )
 
-    # Verify every teacher archive manifest upfront before running Zone 3 inference
-    manifests: list[EvalArchiveManifest] = []
-    for member in ensemble.members:
-        manifest = load_verified_archive_manifest(source_paths, member.eval_id)
-        if (
-            member.code_tree_sha256 is not None
-            and manifest.code_tree_sha256 != member.code_tree_sha256
-        ):
-            raise DistillError(
-                f"Teacher eval_id={member.eval_id} code_tree_sha256 mismatch: "
-                f"archive={manifest.code_tree_sha256} != spec={member.code_tree_sha256}"
-            )
-        if (
-            member.checkpoint_sha256 is not None
-            and manifest.checkpoint_sha256 is not None
-            and manifest.checkpoint_sha256 != member.checkpoint_sha256
-        ):
-            raise DistillError(
-                f"Teacher eval_id={member.eval_id} checkpoint_sha256 mismatch: "
-                f"archive={manifest.checkpoint_sha256} != spec={member.checkpoint_sha256}"
-            )
-        manifests.append(manifest)
+    manifests = _verify_ensemble_and_load_manifests(source_paths, ensemble)
 
     norm_weights = _normalize_weights([m.weight for m in ensemble.members])
     target_paths.scratch_dir.mkdir(parents=True, exist_ok=True)
@@ -657,72 +1302,37 @@ def materialize_teacher_targets(
         )
 
         pred_ext = target_prepared.prediction_file_ext
-        teacher_pred_paths: list[Path] = []
         norm_backend = backend.strip().lower() or "local"
         if norm_backend == "local":
-            for idx, (member, manifest) in enumerate(
-                zip(ensemble.members, manifests, strict=True)
-            ):
-                t_scratch = distill_scratch / f"teacher_{idx:02d}_eval_{member.eval_id:04d}"
-                out_file = t_scratch / "out" / f"train_preds{pred_ext}"
-                cand_env_wt: Path | None = None
-                if member.branch_id is not None:
-                    b_wt = source_paths.branch_worktree_dir(member.branch_id)
-                    if b_wt.is_dir() and not os.path.islink(b_wt):
-                        cand_env_wt = b_wt
-                if (
-                    cand_env_wt is None
-                    and source_paths.worktree_dir.is_dir()
-                    and not os.path.islink(source_paths.worktree_dir)
-                ):
-                    cand_env_wt = source_paths.worktree_dir
-                _run_teacher_in_zone3(
-                    sandbox=sandbox,
-                    manifest=manifest,
-                    in_dir=in_dir,
-                    in_entrypoint=in_entrypoint,
-                    output_file=out_file,
-                    scratch_dir=t_scratch,
-                    predict_timeout_s=predict_timeout_s,
-                    env_worktree_dir=cand_env_wt,
-                )
-                teacher_pred_paths.append(out_file)
+            teacher_pred_paths = _run_teachers_local(
+                source_paths=source_paths,
+                ensemble=ensemble,
+                manifests=manifests,
+                in_dir=in_dir,
+                in_entrypoint=in_entrypoint,
+                pred_filename=f"train_preds{pred_ext}",
+                distill_scratch=distill_scratch,
+                sandbox=sandbox,
+                predict_timeout_s=predict_timeout_s,
+            )
         else:
-            from weave.lab.engine import LabDaemon
-
-            source_daemon = LabDaemon(
-                source_paths,
+            teacher_pred_paths = _run_teachers_remote(
+                source_paths=source_paths,
+                ensemble=ensemble,
+                manifests=manifests,
+                suite_name="distill_train",
+                in_entrypoint=in_entrypoint,
+                in_dir=in_dir,
+                pred_ext=pred_ext,
+                distill_scratch=distill_scratch,
+                backend=norm_backend,
+                gpu=gpu,
+                separate_eval_vm=separate_eval_vm,
+                allow_over_budget=allow_over_budget,
                 sandbox=sandbox,
                 sandbox_sif=sandbox_sif,
+                predict_timeout_s=predict_timeout_s,
             )
-            with source_daemon:
-                source_daemon.verify_integrity()
-                target_pool, primary_gpu = (
-                    source_daemon.grader._validate_sealed_test_backend_and_gpu(
-                        backend=norm_backend,
-                        gpu=gpu,
-                        gpu_pool=None,
-                    )
-                )
-                for idx, (member, manifest) in enumerate(
-                    zip(ensemble.members, manifests, strict=True)
-                ):
-                    t_scratch = distill_scratch / f"teacher_{idx:02d}_eval_{member.eval_id:04d}"
-                    preds_map, _, _ = source_daemon.grader._replay_manifest_on_suites(
-                        manifest=manifest,
-                        suite_inputs=[("distill_train", in_entrypoint, in_dir)],
-                        pred_ext=pred_ext,
-                        replay_scratch=t_scratch,
-                        backend=norm_backend,
-                        primary_gpu=primary_gpu,
-                        target_pool=target_pool,
-                        acquire_timeout_s=predict_timeout_s,
-                        separate_eval_vm=separate_eval_vm,
-                        allow_over_budget=allow_over_budget,
-                        stop_event=None,
-                        on_wait_event=None,
-                    )
-                    teacher_pred_paths.append(preds_map["distill_train"])
 
         # Clip unit interval for EPIC / unit-interval presets
         merged_cfg: dict[str, Any] = {}
@@ -736,141 +1346,21 @@ def materialize_teacher_targets(
             or target_policy.primary_metric.startswith("epic.")
         )
 
-        target_cols = list(target_prepared.target_columns)
-        if target_prepared.target_kind == TargetKind.SCALAR:
-            assert scalar_row_ids is not None
-            id_col = target_prepared.id_column
-            canon_set = set(scalar_row_ids)
-            teacher_arrays: list[np.ndarray] = []
-
-            for member, pred_path in zip(ensemble.members, teacher_pred_paths, strict=True):
-                pdf = _read_tabular_nofollow(pred_path)
-                if id_col not in pdf.columns:
-                    raise DistillError(
-                        f"Teacher eval_id={member.eval_id} output missing ID column {id_col!r}"
-                    )
-                missing_cols = [c for c in target_cols if c not in pdf.columns]
-                if missing_cols:
-                    raise DistillError(
-                        f"Teacher eval_id={member.eval_id} output missing target column(s) "
-                        f"{missing_cols}"
-                    )
-                if pdf[id_col].isna().any():
-                    raise DistillError(
-                        f"Teacher eval_id={member.eval_id} output contains null {id_col!r}"
-                    )
-                p_ids = [str(v).strip() for v in pdf[id_col].tolist()]
-                if (
-                    len(p_ids) != len(scalar_row_ids)
-                    or len(set(p_ids)) != len(p_ids)
-                    or set(p_ids) != canon_set
-                ):
-                    raise DistillError(
-                        f"Teacher eval_id={member.eval_id} output {id_col!r} does not match "
-                        "public train split"
-                    )
-                if p_ids == scalar_row_ids:
-                    arr = pdf[target_cols].to_numpy(dtype=np.float64)
-                else:
-                    indexed = pdf.assign(_weave_id=p_ids).set_index("_weave_id")
-                    arr = indexed.loc[scalar_row_ids, target_cols].to_numpy(dtype=np.float64)
-                if not bool(np.all(np.isfinite(arr))):
-                    raise DistillError(
-                        f"Teacher eval_id={member.eval_id} produced non-finite predictions"
-                    )
-                teacher_arrays.append(arr)
-
-            mean_2d, std_2d = _weighted_mean_and_epistemic_std(teacher_arrays, norm_weights)
-            if clip_unit:
-                mean_2d = np.clip(mean_2d, 0.0, 1.0)
-
-            out_data: dict[str, Any] = {id_col: scalar_row_ids}
-            for j, col in enumerate(target_cols):
-                out_data[f"{col}__teacher_mean"] = mean_2d[:, j]
-                out_data[f"{col}__teacher_std"] = std_2d[:, j]
-
-            targets_path = public_train_dir / "teacher_targets.parquet"
-            _atomic_write_parquet(pd.DataFrame(out_data), targets_path, mode=0o444)
-            n_rows = len(scalar_row_ids)
-        else:
-            canon_profile_ids = (
-                _decode_str_list(profile_row_id_arr)
-                if (is_windowed and profile_row_id_arr is not None)
-                else None
-            )
-            canon_profile_set = set(canon_profile_ids) if canon_profile_ids is not None else None
-            expected_shape: tuple[int, ...] | None = None
-            # Stream teachers via weighted Welford's algorithm (O(1) memory in K)
-            w_sum = 0.0
-            mean_arr: np.ndarray | None = None
-            m2_arr: np.ndarray | None = None
-
-            for member, pred_path, w_raw in zip(
-                ensemble.members, teacher_pred_paths, norm_weights.tolist(), strict=True
-            ):
-                w = float(w_raw)
-                arr, rid_arr, _ = _load_profile_pred_array(pred_path)
-                if canon_profile_ids is not None:
-                    assert canon_profile_set is not None
-                    if rid_arr is None:
-                        raise DistillError(
-                            f"Windowed teacher eval_id={member.eval_id} output missing 'row_id'"
-                        )
-                    p_ids = _decode_str_list(rid_arr)
-                    if (
-                        len(p_ids) != len(canon_profile_ids)
-                        or len(set(p_ids)) != len(p_ids)
-                        or set(p_ids) != canon_profile_set
-                    ):
-                        raise DistillError(
-                            f"Windowed teacher eval_id={member.eval_id} output 'row_id' mismatch"
-                        )
-                    if p_ids != canon_profile_ids:
-                        idx_by_id = {rid: i for i, rid in enumerate(p_ids)}
-                        order = np.asarray(
-                            [idx_by_id[rid] for rid in canon_profile_ids], dtype=np.int64
-                        )
-                        arr = arr[order]
-                if expected_shape is None:
-                    expected_shape = arr.shape
-                    mean_arr = np.zeros(expected_shape, dtype=np.float64)
-                    m2_arr = np.zeros(expected_shape, dtype=np.float64)
-                elif arr.shape != expected_shape:
-                    raise DistillError(
-                        f"Teacher eval_id={member.eval_id} output shape {arr.shape} != "
-                        f"expected {expected_shape}"
-                    )
-                assert mean_arr is not None and m2_arr is not None
-                arr64 = arr.astype(np.float64, copy=False)
-                w_sum_new = w_sum + w
-                delta = arr64 - mean_arr
-                mean_arr += (w / w_sum_new) * delta
-                delta2 = arr64 - mean_arr
-                m2_arr += w * delta * delta2
-                w_sum = w_sum_new
-
-            assert mean_arr is not None and m2_arr is not None
-            if len(ensemble.members) < 2:
-                std_arr = np.zeros_like(mean_arr, dtype=np.float64)
-            else:
-                denom = 1.0 - float(np.sum(norm_weights * norm_weights))
-                var_est = (
-                    (m2_arr / denom) if (math.isfinite(denom) and denom > 1e-12) else m2_arr
-                )
-                std_arr = np.sqrt(np.maximum(var_est, 0.0))
-            if clip_unit:
-                mean_arr = np.clip(mean_arr, 0.0, 1.0)
-
-            npz_payload: dict[str, np.ndarray] = {
-                "teacher_mean": np.ascontiguousarray(mean_arr, dtype=np.float32),
-                "teacher_std": np.ascontiguousarray(std_arr, dtype=np.float32),
-            }
-            if is_windowed and profile_row_id_arr is not None:
-                npz_payload["row_id"] = profile_row_id_arr
-
-            targets_path = public_train_dir / "teacher_targets.npz"
-            _atomic_write_npz_readonly(targets_path, npz_payload, mode=0o444)
-            n_rows = int(mean_arr.shape[0]) if is_windowed else int(mean_arr.shape[-1])
+        targets_path, resolved_target_cols, n_rows = _aggregate_and_write_teacher_targets(
+            ensemble=ensemble,
+            teacher_pred_paths=teacher_pred_paths,
+            norm_weights=norm_weights,
+            target_kind=target_prepared.target_kind,
+            id_col=target_prepared.id_column,
+            target_cols=target_prepared.target_columns,
+            scalar_row_ids=scalar_row_ids,
+            profile_row_id_arr=profile_row_id_arr,
+            is_windowed=is_windowed,
+            clip_unit=clip_unit,
+            output_dir=public_train_dir,
+            output_prefix="teacher_targets",
+            split_label="public train split",
+        )
 
         targets_sha256 = _sha256_file_nofollow(targets_path)
         distill_manifest = TeacherDistillManifest(
@@ -882,7 +1372,7 @@ def materialize_teacher_targets(
             n_teachers=len(ensemble.members),
             teacher_eval_ids=[m.eval_id for m in ensemble.members],
             teacher_weights=[float(w) for w in norm_weights.tolist()],
-            target_columns=target_cols,
+            target_columns=resolved_target_cols,
             targets_file=targets_path.name,
             targets_sha256=targets_sha256,
             n_rows=n_rows,
@@ -906,9 +1396,299 @@ def materialize_teacher_targets(
         shutil.rmtree(distill_scratch, ignore_errors=True)
 
 
+def materialize_augmented_teacher_targets(
+    *,
+    source: Path | str,
+    extra_inputs: Path | str,
+    output_dir: Path,
+    target_paths: LabPaths | None = None,
+    target_policy: CampaignPolicy | None = None,
+    target_prepared: PreparedSplitFiles | None = None,
+    sandbox: SandboxBackend,
+    weave_home: Path | None = None,
+    max_members: int | None = None,
+    eval_ids: Sequence[int] | None = None,
+    backend: str = "local",
+    gpu: str | None = None,
+    separate_eval_vm: bool = False,
+    allow_over_budget: bool = True,
+    sandbox_sif: Path | None = None,
+    predict_timeout_s: float = 1800.0,
+    output_prefix: str = "teacher_aug_targets",
+) -> TeacherDistillManifest:
+    """Run verified source teachers in Zone 3 / remote GPU on an augmented unlabeled sequence pool.
+
+    Strict anti-leakage guarantees:
+    - Rejects symlinks on `extra_inputs` and `output_dir`.
+    - Rejects any `extra_inputs` inside `sealed_dir` or matching val/OOD paths.
+    - Strips ALL target/label columns (scalar) or profile target keys (`.npz`/`.yaml`) into an
+      isolated `0o700` scratch directory before mounting `:ro` into Zone 3.
+    - Writes read-only `0o444` `<output_prefix>.parquet` (or `.npz`) and
+      `<output_prefix>_manifest.json` inside `output_dir`, updating `dataset_meta.json` if present
+      without clobbering `teacher_targets_file`.
+    """
+    safe_prefix = _validate_output_prefix(output_prefix)
+    if isinstance(extra_inputs, str) and not extra_inputs.strip():
+        raise ValueError("extra_inputs must be a non-empty path")
+    extra_path = Path(extra_inputs).expanduser()
+    out_dir = Path(output_dir).expanduser()
+
+    # Fail closed on symlinks in output_dir / extra_inputs before any heavy work
+    _assert_output_dir_no_symlinks(out_dir)
+    if os.path.islink(extra_path):
+        raise SymlinkViolationError(f"Symlink disallowed at extra_inputs: {extra_path}")
+
+    source_paths, ensemble = _resolve_source_lab_and_ensemble(
+        source,
+        target_paths=target_paths,
+        weave_home=weave_home,
+        max_members=max_members,
+        eval_ids=eval_ids,
+    )
+
+    if target_policy is not None and ensemble.task_name != target_policy.task_name:
+        raise DistillError(
+            f"Task mismatch for augmented distillation: source ensemble task="
+            f"{ensemble.task_name!r}, target policy task={target_policy.task_name!r}"
+        )
+    if target_prepared is not None and ensemble.task_name != target_prepared.task_name:
+        raise DistillError(
+            f"Task mismatch for augmented distillation: source ensemble task="
+            f"{ensemble.task_name!r}, target prepared task={target_prepared.task_name!r}"
+        )
+
+    manifests = _verify_ensemble_and_load_manifests(source_paths, ensemble)
+
+    source_policy, source_prepared = _load_optional_lab_metadata(source_paths, verify_policy=True)
+    target_prepared_disk: PreparedSplitFiles | None = None
+    if target_prepared is None and target_paths is not None:
+        _, target_prepared_disk = _load_optional_lab_metadata(target_paths, verify_policy=False)
+
+    # Reject writing outputs inside any sealed_dir
+    sealed_dirs: list[Path] = [source_paths.sealed_dir]
+    if target_paths is not None:
+        sealed_dirs.append(target_paths.sealed_dir)
+    resolved_out_dir = out_dir.resolve()
+    for sdir in sealed_dirs:
+        resolved_sdir = sdir.expanduser().resolve()
+        if resolved_out_dir == resolved_sdir or resolved_out_dir.is_relative_to(resolved_sdir):
+            raise DistillError(
+                f"Anti-leakage violation: output_dir {resolved_out_dir} resides inside "
+                f"sealed_dir {resolved_sdir}"
+            )
+
+    anti_leakage_prepared: list[PreparedSplitFiles] = []
+    for prep in (target_prepared, target_prepared_disk, source_prepared):
+        if prep is not None:
+            anti_leakage_prepared.append(prep)
+
+    # Validate extra_inputs symlinks, regular-file type, and anti-leakage before allocating scratch
+    assert_no_symlinks(extra_path)
+    if not extra_path.is_file():
+        raise DistillError(f"Augmented input path must be a regular file: {extra_path}")
+    _assert_not_forbidden_input_path(
+        extra_path,
+        sealed_dirs=sealed_dirs,
+        prepared_list=anti_leakage_prepared,
+        context_label="extra_inputs",
+    )
+
+    schema_prepared: PreparedSplitFiles | None = target_prepared
+    if (
+        schema_prepared is None
+        and target_prepared_disk is not None
+        and target_prepared_disk.task_name == ensemble.task_name
+    ):
+        schema_prepared = target_prepared_disk
+    if (
+        schema_prepared is None
+        and source_prepared is not None
+        and source_prepared.task_name == ensemble.task_name
+    ):
+        schema_prepared = source_prepared
+
+    if schema_prepared is not None:
+        target_kind = schema_prepared.target_kind
+        id_col = schema_prepared.id_column
+        pred_ext = schema_prepared.prediction_file_ext
+        known_target_cols: list[str] | None = list(schema_prepared.target_columns)
+    else:
+        task_spec = get_task(ensemble.task_name)
+        target_kind = task_spec.target_kind
+        id_col = "row_id"
+        pred_ext = ".parquet" if target_kind == TargetKind.SCALAR else ".npz"
+        known_target_cols = None
+
+    strip_target_cols: list[str] = []
+    for prep in anti_leakage_prepared:
+        if prep.task_name == ensemble.task_name:
+            strip_target_cols.extend(prep.target_columns)
+    protected_feature_cols = (
+        list(target_prepared.feature_columns) if target_prepared is not None else []
+    )
+
+    norm_weights = _normalize_weights([m.weight for m in ensemble.members])
+
+    # Choose an isolated 0o700 scratch directory strictly outside /tmp when possible (bwrap safe)
+    if target_paths is not None:
+        scratch_parent = target_paths.scratch_dir
+        scratch_prefix = "distill_aug_"
+    else:
+        cand_home = (
+            weave_home.expanduser().resolve()
+            if weave_home is not None
+            else source_paths.global_leases_db.parent
+        )
+        home_in_tmp = cand_home.is_relative_to(Path("/tmp")) or cand_home.is_relative_to(
+            Path("/var/tmp")
+        )
+        if not home_in_tmp:
+            scratch_parent = cand_home / "scratch"
+            scratch_prefix = "distill_aug_"
+        else:
+            scratch_parent = resolved_out_dir
+            scratch_prefix = ".distill_aug_"
+
+    if scratch_parent == resolved_out_dir:
+        fd_out = open_dir_nofollow(out_dir, create=True)
+        os.close(fd_out)
+    else:
+        scratch_parent.mkdir(parents=True, exist_ok=True)
+    distill_scratch = scratch_parent / f"{scratch_prefix}{uuid.uuid4().hex[:8]}"
+    distill_scratch.mkdir(parents=True, exist_ok=True)
+    os.chmod(distill_scratch, 0o700)
+
+    try:
+        in_dir = distill_scratch / "in"
+        in_entrypoint, scalar_row_ids, profile_row_id_arr, is_windowed = (
+            _prepare_unlabeled_augmented_inputs(
+                extra_inputs=extra_path,
+                target_kind=target_kind,
+                id_column=id_col,
+                strip_target_columns=strip_target_cols,
+                protected_feature_columns=protected_feature_cols,
+                sealed_dirs=sealed_dirs,
+                prepared_list=anti_leakage_prepared,
+                in_dir=in_dir,
+            )
+        )
+
+        norm_backend = backend.strip().lower() or "local"
+        if norm_backend == "local":
+            teacher_pred_paths = _run_teachers_local(
+                source_paths=source_paths,
+                ensemble=ensemble,
+                manifests=manifests,
+                in_dir=in_dir,
+                in_entrypoint=in_entrypoint,
+                pred_filename=f"aug_preds{pred_ext}",
+                distill_scratch=distill_scratch,
+                sandbox=sandbox,
+                predict_timeout_s=predict_timeout_s,
+            )
+        else:
+            teacher_pred_paths = _run_teachers_remote(
+                source_paths=source_paths,
+                ensemble=ensemble,
+                manifests=manifests,
+                suite_name="distill_aug",
+                in_entrypoint=in_entrypoint,
+                in_dir=in_dir,
+                pred_ext=pred_ext,
+                distill_scratch=distill_scratch,
+                backend=norm_backend,
+                gpu=gpu,
+                separate_eval_vm=separate_eval_vm,
+                allow_over_budget=allow_over_budget,
+                sandbox=sandbox,
+                sandbox_sif=sandbox_sif,
+                predict_timeout_s=predict_timeout_s,
+            )
+
+        merged_cfg: dict[str, Any] = {}
+        if source_prepared is not None and isinstance(
+            source_prepared.metadata.get("config"), Mapping
+        ):
+            merged_cfg.update(dict(source_prepared.metadata["config"]))
+        if source_policy is not None and source_policy.task_config:
+            merged_cfg.update(dict(source_policy.task_config))
+        if target_prepared is not None and isinstance(
+            target_prepared.metadata.get("config"), Mapping
+        ):
+            merged_cfg.update(dict(target_prepared.metadata["config"]))
+        if target_policy is not None and target_policy.task_config:
+            merged_cfg.update(dict(target_policy.task_config))
+        eff_primary_metric = (
+            target_policy.primary_metric
+            if target_policy is not None
+            else ensemble.primary_metric
+        )
+        clip_unit = bool(
+            merged_cfg.get("preset") == "epic"
+            or merged_cfg.get("require_unit_interval")
+            or eff_primary_metric.startswith("epic.")
+        )
+
+        # Ensure output_dir exists safely via O_NOFOLLOW right before atomic writes
+        fd_out = open_dir_nofollow(out_dir, create=True)
+        os.close(fd_out)
+
+        targets_path, resolved_target_cols, n_rows = _aggregate_and_write_teacher_targets(
+            ensemble=ensemble,
+            teacher_pred_paths=teacher_pred_paths,
+            norm_weights=norm_weights,
+            target_kind=target_kind,
+            id_col=id_col,
+            target_cols=known_target_cols,
+            scalar_row_ids=scalar_row_ids,
+            profile_row_id_arr=profile_row_id_arr,
+            is_windowed=is_windowed,
+            clip_unit=clip_unit,
+            output_dir=out_dir,
+            output_prefix=safe_prefix,
+            split_label="augmented input pool",
+        )
+
+        targets_sha256 = _sha256_file_nofollow(targets_path)
+        distill_manifest = TeacherDistillManifest(
+            schema_version=1,
+            source_lab_id=ensemble.lab_id,
+            source_ensemble_id=ensemble.ensemble_id,
+            source_spec_sha256=ensemble.spec_sha256,
+            task_name=ensemble.task_name,
+            n_teachers=len(ensemble.members),
+            teacher_eval_ids=[m.eval_id for m in ensemble.members],
+            teacher_weights=[float(w) for w in norm_weights.tolist()],
+            target_columns=resolved_target_cols,
+            targets_file=targets_path.name,
+            targets_sha256=targets_sha256,
+            n_rows=n_rows,
+            created_at=datetime.now(UTC),
+        )
+
+        manifest_path = out_dir / f"{safe_prefix}_manifest.json"
+        atomic_write_text(
+            manifest_path,
+            distill_manifest.model_dump_json(indent=2) + "\n",
+            mode=0o444,
+            anchor_root=out_dir,
+        )
+        _update_dataset_meta_if_present(
+            out_dir,
+            targets_file=targets_path.name,
+            manifest_file=manifest_path.name,
+            targets_key="teacher_aug_targets_file",
+            manifest_key="teacher_aug_manifest_file",
+        )
+        return distill_manifest
+    finally:
+        shutil.rmtree(distill_scratch, ignore_errors=True)
+
+
 __all__ = [
     "DistillError",
     "TeacherDistillManifest",
     "load_teacher_manifest",
+    "materialize_augmented_teacher_targets",
     "materialize_teacher_targets",
 ]
