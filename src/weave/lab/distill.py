@@ -56,7 +56,28 @@ _STRIPPED_PROFILE_NPZ_KEYS: frozenset[str] = frozenset(
     {"targets", "mask1", "mask2", "srna_control", "rep1", "rep2"}
 )
 _STRIPPED_PROFILE_YAML_KEYS: frozenset[str] = frozenset(
-    {"targets", "mask1", "mask2", "srna_control", "rep1", "rep2"}
+    {
+        "targets",
+        "mask1",
+        "mask2",
+        "srna_control",
+        "rep1",
+        "rep2",
+        "csrna_track",
+        "plus_track",
+        "minus_track",
+        "plus",
+        "minus",
+        "tracks",
+        "srna_track",
+        "rnaseq_track",
+        "rep1_track",
+        "rep2_track",
+        "mask1_track",
+        "mask2_track",
+        "bigwig",
+        "bigwigs",
+    }
 )
 _DEFAULT_SCALAR_LABEL_COLUMNS: frozenset[str] = frozenset({"target", "label", "y"})
 _OUTPUT_PREFIX_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
@@ -598,7 +619,11 @@ def _prepare_unlabeled_augmented_inputs(
             rewritten_species: list[Any] = []
             for entry in species_list:
                 if isinstance(entry, Mapping):
-                    entry_copy = dict(entry)
+                    entry_copy = {
+                        str(k): v
+                        for k, v in entry.items()
+                        if str(k) not in _STRIPPED_PROFILE_YAML_KEYS
+                    }
                     sp_fa = _copy_referenced_rel(entry_copy.get("genome_fasta"))
                     if sp_fa is not None:
                         entry_copy["genome_fasta"] = sp_fa
@@ -1071,33 +1096,15 @@ def _audit_native_pair_against_manifest(
         raise DistillError(
             f"Failed anti-leakage content audit of augmented inputs against {split_desc}: {exc}"
         ) from exc
-
-    # 1. Run standard manifest-level audit (same-species contig disjointness + strands + DNA).
-    base_prep = prep.model_copy(
-        update={
-            "train_path": aug_yaml,
-            "val_inputs_path": ref_yaml,
-            "val_inputs_mount_dir": ref_yaml.parent,
-        }
-    )
-    try:
-        base_report = task_spec.audit_splits(
-            base_prep,
-            task_config=prep_cfg,
-            homology_threshold=homology_threshold,
-        )
-    except Exception as exc:
+    if not aug_entries or not ref_entries:
         raise DistillError(
-            f"Failed anti-leakage content audit of augmented inputs against {split_desc}: {exc}"
-        ) from exc
-    if not base_report.ok:
-        raise DistillError(
-            f"Anti-leakage violation: augmented inputs overlap {split_desc} "
-            f"({'; '.join(base_report.errors)})"
+            f"Failed anti-leakage content audit against {split_desc}: empty native manifest entries"
         )
 
-    # 2. Pairwise cross-species DNA audit: prevents renaming/omitting `species` in `.init.yaml`
-    #    from bypassing exact/RC/haplotig checks against any sealed species or bridged OOD suite.
+    # Pairwise cross-species & same-species DNA audit: prevents renaming/omitting `species`
+    # in `.init.yaml` from bypassing exact/RC/haplotig checks against any sealed species or
+    # bridged OOD suite, while permitting coincidental contig names across explicitly distinct
+    # species (e.g., human chr1 vs mouse chr1 with disjoint DNA).
     audit_scratch.mkdir(parents=True, exist_ok=True)
     os.chmod(audit_scratch, 0o700)
     for ai, (aug_sp, aug_fa, aug_bed, aug_exp) in enumerate(aug_entries):
@@ -1475,14 +1482,22 @@ def _run_teachers_remote(
     sandbox: SandboxBackend,
     sandbox_sif: Path | None,
     predict_timeout_s: float,
+    preacquired_lock_path: Path | None = None,
 ) -> list[Path]:
     from weave.lab.engine import LabDaemon
 
-    source_daemon = LabDaemon(
-        source_paths,
-        sandbox=sandbox,
-        sandbox_sif=sandbox_sif,
-    )
+    daemon_kwargs: dict[str, Any] = {
+        "sandbox": sandbox,
+        "sandbox_sif": sandbox_sif,
+    }
+    if (
+        preacquired_lock_path is not None
+        and (source_paths.run_dir / "daemon.lock").expanduser().resolve()
+        == preacquired_lock_path.expanduser().resolve()
+    ):
+        daemon_kwargs["_preacquired_lock_path"] = preacquired_lock_path
+
+    source_daemon = LabDaemon(source_paths, **daemon_kwargs)
     with source_daemon:
         source_daemon.verify_integrity()
         target_pool, primary_gpu = source_daemon.grader._validate_sealed_test_backend_and_gpu(
@@ -1724,6 +1739,7 @@ def materialize_teacher_targets(
     allow_over_budget: bool = True,
     sandbox_sif: Path | None = None,
     predict_timeout_s: float = 1800.0,
+    _preacquired_lock_path: Path | None = None,
 ) -> TeacherDistillManifest:
     """Run archived source teachers in Zone 3 / remote GPU on label-stripped public train."""
     source_paths, ensemble = _resolve_source_lab_and_ensemble(
@@ -1796,6 +1812,7 @@ def materialize_teacher_targets(
                 sandbox=sandbox,
                 sandbox_sif=sandbox_sif,
                 predict_timeout_s=predict_timeout_s,
+                preacquired_lock_path=_preacquired_lock_path,
             )
 
         # Clip unit interval for EPIC / unit-interval presets
@@ -1879,6 +1896,7 @@ def materialize_augmented_teacher_targets(
     sandbox_sif: Path | None = None,
     predict_timeout_s: float = 1800.0,
     output_prefix: str = "teacher_aug_targets",
+    _preacquired_lock_path: Path | None = None,
 ) -> TeacherDistillManifest:
     """Run verified source teachers in Zone 3 / remote GPU on an augmented unlabeled sequence pool.
 
@@ -2107,6 +2125,7 @@ def materialize_augmented_teacher_targets(
                 sandbox=sandbox,
                 sandbox_sif=sandbox_sif,
                 predict_timeout_s=predict_timeout_s,
+                preacquired_lock_path=_preacquired_lock_path,
             )
 
         eff_primary_metric = (

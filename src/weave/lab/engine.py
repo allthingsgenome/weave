@@ -277,7 +277,8 @@ def _acquire_daemon_lock(lock_path: Path) -> int:
     """Acquire non-blocking exclusive `fcntl.flock` on `daemon.lock`; fail closed if held."""
     if os.path.islink(lock_path):
         raise SymlinkViolationError(f"Symlink disallowed at daemon lock path: {lock_path}")
-    lock_path.parent.mkdir(parents=True, exist_ok=True)
+    parent_fd = open_dir_nofollow(lock_path.parent, create=True)
+    os.close(parent_fd)
     fd = os.open(lock_path, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600)
     try:
         os.fchmod(fd, 0o600)
@@ -1193,6 +1194,7 @@ class LabDaemon(PortfolioBrokerHandler):
         live_log_poll_interval_s: float | None = None,
         acquire_retries: int | None = None,
         acquire_interval_s: float | None = None,
+        _preacquired_lock_path: Path | None = None,
     ) -> None:
         self.paths = paths
         self._explicit_connectors = dict(connectors) if connectors is not None else None
@@ -1210,6 +1212,11 @@ class LabDaemon(PortfolioBrokerHandler):
         self._live_log_poll_interval_s = live_log_poll_interval_s
         self._acquire_retries = acquire_retries
         self._acquire_interval_s = acquire_interval_s
+        self._preacquired_lock_path: Path | None = (
+            _preacquired_lock_path.expanduser().resolve()
+            if _preacquired_lock_path is not None
+            else None
+        )
 
         self._lock = threading.RLock()
         self._policy_amend_lock = threading.RLock()
@@ -1872,16 +1879,27 @@ class LabDaemon(PortfolioBrokerHandler):
                 return self
 
             self.paths.ensure_dirs(create_worktree=False)
-            lock_fd = _acquire_daemon_lock(self.daemon_lock_path)
-            if _probe_control_sock_active(self.control_sock):
-                with contextlib.suppress(OSError):
-                    fcntl.flock(lock_fd, fcntl.LOCK_UN)
-                with contextlib.suppress(OSError):
-                    os.close(lock_fd)
-                raise RuntimeError(
-                    f"Another LabDaemon is already active on {self.control_sock}"
-                )
-            self._daemon_lock_fd = lock_fd
+            lock_already_held = (
+                self._preacquired_lock_path is not None
+                and self.daemon_lock_path.expanduser().resolve() == self._preacquired_lock_path
+            )
+            if lock_already_held:
+                if _probe_control_sock_active(self.control_sock):
+                    raise RuntimeError(
+                        f"Another LabDaemon is already active on {self.control_sock}"
+                    )
+                self._daemon_lock_fd = None
+            else:
+                lock_fd = _acquire_daemon_lock(self.daemon_lock_path)
+                if _probe_control_sock_active(self.control_sock):
+                    with contextlib.suppress(OSError):
+                        fcntl.flock(lock_fd, fcntl.LOCK_UN)
+                    with contextlib.suppress(OSError):
+                        os.close(lock_fd)
+                    raise RuntimeError(
+                        f"Another LabDaemon is already active on {self.control_sock}"
+                    )
+                self._daemon_lock_fd = lock_fd
 
             try:
                 self._stop_requested = False

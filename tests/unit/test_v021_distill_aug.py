@@ -1905,3 +1905,271 @@ def test_second_pass_audit_repros_closed(sandbox_tmp_dir: Path) -> None:
     finally:
         src_db.close()
         src_gdb.close()
+
+
+@pytest.mark.skipif(not _BWRAP_AVAILABLE, reason="bwrap sandbox unavailable")
+def test_third_pass_audit_repros_closed(sandbox_tmp_dir: Path) -> None:
+    """Prove all 3 third-pass audit findings are permanently closed."""
+    import yaml
+    from typer.testing import CliRunner
+
+    from weave.cli.app import app
+    from weave.lab.distill import (
+        _audit_augmented_inputs_no_leakage,
+        _prepare_unlabeled_augmented_inputs,
+    )
+    from weave.lab.engine import LabDaemon
+
+    # --- 1. Multi-species nested `.init.yaml` strips raw track/target keys in every species ---
+    ms_strip_dir = sandbox_tmp_dir / "ms_strip"
+    ms_strip_dir.mkdir(parents=True, exist_ok=True)
+    (ms_strip_dir / "g1.fa").write_text(">chr1\n" + ("ACGT" * 20) + "\n", encoding="utf-8")
+    (ms_strip_dir / "b1.bed").write_text("chr1\t0\t80\t.\t0\t+\n", encoding="utf-8")
+    ms_yaml = ms_strip_dir / "nested.init.yaml"
+    ms_yaml.write_text(
+        yaml.safe_dump(
+            {
+                "targets": "/secret/top.npy",
+                "csrna_track": "/secret/top.bw",
+                "species": [
+                    {
+                        "species": "sp1",
+                        "genome_fasta": "g1.fa",
+                        "template_bed": "b1.bed",
+                        "targets": "/secret/sp1_targets.npy",
+                        "csrna_track": "/secret/sp1_csrna.txt.gz",
+                        "plus_track": "/secret/sp1_plus.bw",
+                        "minus_track": "/secret/sp1_minus.bw",
+                        "mask1_track": "/secret/sp1_mask1.bed",
+                        "srna_track": "/secret/sp1_srna.bw",
+                    }
+                ],
+            },
+            sort_keys=False,
+        ),
+        encoding="utf-8",
+    )
+    staged_yaml, _, _, _ = _prepare_unlabeled_augmented_inputs(
+        extra_inputs=ms_yaml,
+        target_kind=TargetKind.PROFILE_1D,
+        id_column="row_id",
+        strip_target_columns=[],
+        protected_feature_columns=[],
+        sealed_dirs=[],
+        prepared_list=[],
+        in_dir=sandbox_tmp_dir / "ms_strip_in",
+    )
+    raw_yaml_text = staged_yaml.read_text(encoding="utf-8")
+    assert "/secret/" not in raw_yaml_text
+    doc = yaml.safe_load(raw_yaml_text)
+    assert "targets" not in doc and "csrna_track" not in doc
+    sp_entry = doc["species"][0]
+    for stripped_k in (
+        "targets",
+        "csrna_track",
+        "plus_track",
+        "minus_track",
+        "mask1_track",
+        "srna_track",
+    ):
+        assert stripped_k not in sp_entry
+
+    # --- 2. Single-species native lab allows explicitly distinct species with same contig name ---
+    rng = np.random.default_rng(9876)
+    bases = np.array(list("ACGT"))
+    human_dna = "".join(rng.choice(bases, size=120).tolist())
+    mouse_dna = "".join(rng.choice(bases, size=120).tolist())
+    ss_dir = sandbox_tmp_dir / "ss_native"
+    ss_dir.mkdir(parents=True, exist_ok=True)
+    (ss_dir / "h.fa").write_text(f">chr1\n{human_dna}\n", encoding="utf-8")
+    (ss_dir / "h.bed").write_text("chr1\t0\t120\t.\t0\t+\n", encoding="utf-8")
+    (ss_dir / "m.fa").write_text(f">chr1\n{mouse_dna}\n", encoding="utf-8")
+    (ss_dir / "m.bed").write_text("chr1\t0\t120\t.\t0\t+\n", encoding="utf-8")
+    h_yaml = ss_dir / "human_val.init.yaml"
+    h_yaml.write_text(
+        yaml.safe_dump(
+            {
+                "species": "human",
+                "species_explicit": True,
+                "genome_fasta": "h.fa",
+                "template_bed": "h.bed",
+            },
+            sort_keys=False,
+        ),
+        encoding="utf-8",
+    )
+    m_yaml = ss_dir / "mouse_aug.init.yaml"
+    m_yaml.write_text(
+        yaml.safe_dump(
+            {"species": "mouse", "genome_fasta": "m.fa", "template_bed": "m.bed"},
+            sort_keys=False,
+        ),
+        encoding="utf-8",
+    )
+    ss_prep = PreparedSplitFiles(
+        task_name="seq2initiation",
+        target_kind=TargetKind.PROFILE_1D,
+        id_column="row_id",
+        target_columns=["profile"],
+        train_path=h_yaml,
+        val_inputs_path=h_yaml,
+        val_labels_path=h_yaml,
+        val_inputs_mount_dir=ss_dir,
+        example_submission_path=h_yaml,
+        prediction_file_ext=".npz",
+        n_train=1,
+        n_val=1,
+        dataset_sha256="b" * 64,
+        metadata={"geometry": "native", "config": {}},
+    )
+    # Disjoint mouse DNA on chr1 MUST pass against single-species human val chr1!
+    _audit_augmented_inputs_no_leakage(
+        task_name="seq2initiation",
+        target_kind=TargetKind.PROFILE_1D,
+        is_windowed=False,
+        in_entrypoint=m_yaml,
+        prepared_list=[ss_prep],
+        task_config={},
+        homology_threshold=0.5,
+        audit_scratch=sandbox_tmp_dir / "ss_audit_ok",
+    )
+    # Same DNA even with species="mouse" MUST STILL fail closed!
+    (ss_dir / "m_leak.fa").write_text(f">chr99\n{human_dna}\n", encoding="utf-8")
+    (ss_dir / "m_leak.bed").write_text("chr99\t0\t120\t.\t0\t+\n", encoding="utf-8")
+    m_leak_yaml = ss_dir / "mouse_leak.init.yaml"
+    m_leak_yaml.write_text(
+        yaml.safe_dump(
+            {"species": "mouse", "genome_fasta": "m_leak.fa", "template_bed": "m_leak.bed"},
+            sort_keys=False,
+        ),
+        encoding="utf-8",
+    )
+    with pytest.raises(DistillError, match=r"Anti-leakage violation"):
+        _audit_augmented_inputs_no_leakage(
+            task_name="seq2initiation",
+            target_kind=TargetKind.PROFILE_1D,
+            is_windowed=False,
+            in_entrypoint=m_leak_yaml,
+            prepared_list=[ss_prep],
+            task_config={},
+            homology_threshold=0.5,
+            audit_scratch=sandbox_tmp_dir / "ss_audit_leak",
+        )
+
+    # --- 3. Same-lab remote `distill-label` does NOT self-deadlock + rejects symlinked lock ---
+    src_paths, src_pol, _src_prep, src_db, src_gdb = _setup_bwrap_scalar_source_lab(
+        sandbox_tmp_dir, lab_id="self-distill-lab", seed=811
+    )
+    try:
+        spec = build_diversity_ensemble(
+            src_paths,
+            method="simplex",
+            max_members=2,
+            n_cv_folds=4,
+            ensemble_id="self-distill-ens",
+            seed=811,
+        )
+        # Ensure ledger has an anchor so verify_lab_integrity passes
+        LedgerStore(src_paths, src_db, src_pol.feedback_mode).append_event(
+            "anchor", src_pol.lab_id, {"trivial": {"primary_score": 0.0}}
+        )
+    finally:
+        src_db.close()
+        src_gdb.close()
+
+    aug_df = _build_gc_at_dataframe(10, seed=899, prefix="sd_aug")
+    aug_pq = sandbox_tmp_dir / "sd_aug.parquet"
+    aug_df.to_parquet(aug_pq, index=False)
+
+    runner = CliRunner()
+    # 3b. Symlinked daemon.lock MUST fail closed without following symlink!
+    victim_lock = sandbox_tmp_dir / "victim_lock.txt"
+    victim_lock.write_text("UNTOUCHED\n", encoding="utf-8")
+    src_paths.run_dir.mkdir(parents=True, exist_ok=True)
+    sym_lock = src_paths.run_dir / "daemon.lock"
+    sym_lock.symlink_to(victim_lock)
+    res_sym = runner.invoke(
+        app,
+        [
+            "distill-label",
+            "--teachers",
+            "self-distill-lab",
+            "--inputs",
+            str(aug_pq),
+            "--lab-id",
+            "self-distill-lab",
+            "--labs-root",
+            str(sandbox_tmp_dir / ".weave"),
+        ],
+    )
+    assert res_sym.exit_code != 0
+    assert "symlink" in res_sym.output.lower()
+    assert victim_lock.read_text(encoding="utf-8") == "UNTOUCHED\n"
+    sym_lock.unlink()
+
+    # 3a. Same-lab remote `distill-label --teachers self-distill-lab --lab-id self-distill-lab`
+    #     starts real LabDaemon(source_paths) under the preacquired lock without self-deadlock!
+    real_start = LabDaemon.start
+    daemon_entered = [False]
+
+    def _mock_batch_replay(
+        _self: Any,
+        manifests: Any,
+        suite_inputs: Any,
+        *,
+        pred_ext: str,
+        replay_scratch: Path,
+        primary_gpu: str | None,
+        **_kw: Any,
+    ) -> tuple[dict[int, dict[str, Path]], dict[int, dict[str, float]], str | None]:
+        daemon_entered[0] = True
+        replay_scratch.mkdir(parents=True, exist_ok=True)
+        preds_by_eval: dict[int, dict[str, Path]] = {}
+        infer_by_eval: dict[int, dict[str, float]] = {}
+        for m in manifests:
+            preds_by_eval[m.eval_id] = {}
+            infer_by_eval[m.eval_id] = {}
+            for sname, in_entry, _mdir in suite_inputs:
+                df_in = pd.read_parquet(in_entry)
+                out_p = replay_scratch / f"sd_{m.eval_id}_{sname}{pred_ext}"
+                pd.DataFrame(
+                    {"row_id": df_in["row_id"].tolist(), "y": np.ones(len(df_in))}
+                ).to_parquet(out_p, index=False)
+                preds_by_eval[m.eval_id][sname] = out_p
+                infer_by_eval[m.eval_id][sname] = 0.1
+        return preds_by_eval, infer_by_eval, primary_gpu
+
+    with (
+        patch.object(LabDaemon, "start", autospec=True, side_effect=real_start),
+        patch(
+            "weave.lab.grader.BlindedGrader._validate_sealed_test_backend_and_gpu",
+            return_value=(None, "L4"),
+        ),
+        patch(
+            "weave.lab.grader.BlindedGrader._replay_manifests_on_suites",
+            new=_mock_batch_replay,
+        ),
+    ):
+        res_self = runner.invoke(
+            app,
+            [
+                "distill-label",
+                "--teachers",
+                "self-distill-lab",
+                "--inputs",
+                str(aug_pq),
+                "--lab-id",
+                "self-distill-lab",
+                "--labs-root",
+                str(sandbox_tmp_dir / ".weave"),
+                "--teacher-backend",
+                "ssh",
+                "--output-prefix",
+                "self_remote_pool",
+                "--json",
+            ],
+        )
+    assert res_self.exit_code == 0, res_self.output
+    assert daemon_entered[0] is True
+    assert json.loads(res_self.output)["targets_file"] == "self_remote_pool.parquet"
+    assert spec.ensemble_id == "self-distill-ens"

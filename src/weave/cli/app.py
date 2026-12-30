@@ -3312,32 +3312,28 @@ def distill_label_cmd(
     output_dir: Path
     weave_home = _resolve_weave_home(labs_root)
     daemon_lock_fd: int | None = None
+    daemon_lock_path: Path | None = None
 
     try:
         if has_target_lab:
-            import fcntl
-
             try:
                 target_paths = _resolve_host_lab_paths(
                     lab_id=lab_id, lab_home=lab_home, labs_root=labs_root
                 )
-                from weave.lab.engine import _probe_control_sock_active
+                from weave.lab.engine import _acquire_daemon_lock, _probe_control_sock_active
 
-                target_paths.run_dir.mkdir(parents=True, exist_ok=True)
                 daemon_lock = target_paths.run_dir / "daemon.lock"
                 control_sock = target_paths.run_dir / "control.sock"
-                lock_fd = os.open(daemon_lock, os.O_CREAT | os.O_RDWR, 0o600)
                 try:
-                    fcntl.flock(lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-                except BlockingIOError as exc:
-                    os.close(lock_fd)
+                    daemon_lock_fd = _acquire_daemon_lock(daemon_lock)
+                except RuntimeError as exc:
                     raise RuntimeError(
                         f"Cannot stage augmented teacher targets into lab "
                         f"{target_paths.lab_home.name!r} while a daemon or another "
                         "distill-label operation is actively running; stop the active "
                         "campaign or wait for the lock first."
                     ) from exc
-                daemon_lock_fd = lock_fd
+                daemon_lock_path = daemon_lock
 
                 if _probe_control_sock_active(control_sock):
                     raise RuntimeError(
@@ -3415,6 +3411,7 @@ def distill_label_cmd(
                 sandbox_sif=eff_sif,
                 predict_timeout_s=teacher_timeout_s,
                 output_prefix=output_prefix,
+                _preacquired_lock_path=daemon_lock_path,
             )
             if (
                 target_paths is not None
