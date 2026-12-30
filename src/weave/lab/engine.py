@@ -4938,11 +4938,6 @@ class LabDaemon(PortfolioBrokerHandler):
                         read_only=True,
                     )
                 )
-            gpu_scratch = (
-                self.paths.scratch_dir / f"local_gpu_exec_{branch_id}"
-                if branch_id is not None
-                else self.paths.scratch_dir / "local_gpu_exec"
-            )
             return JobSpec(
                 job_id=job_id,
                 cmd=effective_cmd,
@@ -4956,7 +4951,7 @@ class LabDaemon(PortfolioBrokerHandler):
                 mounts=gpu_mounts,
                 network_none=True,
                 egress_sock=self.egress_sock if use_egress else None,
-                scratch_dir=gpu_scratch,
+                scratch_dir=None,
             )
 
         return JobSpec(

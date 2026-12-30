@@ -1448,3 +1448,56 @@ def test_local_gpu_apptainer_static_scratch_allocates_distinct_per_job_dirs(
             )
     finally:
         conn_sym.terminate(h_sym)
+
+
+def test_daemon_local_gpu_exec_leaves_scratch_dir_none_for_per_job_apptainer_dirs(
+    sandbox_tmp_dir: Path,
+) -> None:
+    """Audit P3-L1: LabDaemon local_gpu exec passes scratch_dir=None for per-job Apptainer -W."""
+    from unittest.mock import MagicMock
+
+    from weave.connectors.base import WorkerHandle
+    from weave.lab.engine import LabDaemon
+    from weave.paths import LabPaths
+    from weave.types import CampaignPolicy, EgressProfile
+
+    paths = LabPaths.for_lab("p3l1-lab", weave_home=sandbox_tmp_dir / ".weave")
+    paths.worktree_dir.mkdir(parents=True, exist_ok=True)
+    pub_dir = paths.lab_home / "public"
+    pub_dir.mkdir(parents=True, exist_ok=True)
+    (pub_dir / "train.parquet").write_bytes(b"stub")
+
+    daemon = LabDaemon(paths, sandbox=BwrapSandbox(use_cgroups=False))
+    daemon._policy = CampaignPolicy(
+        lab_id="p3l1-lab",
+        allowed_backends=["local", "local_gpu"],
+        allowed_gpus=["L4"],
+        egress_profile=EgressProfile.OFFLINE,
+    )
+    daemon._lease_manager = MagicMock()
+
+    connector = MagicMock()
+    handle = WorkerHandle(
+        lease_id="lease-p3l1",
+        backend="local_gpu",
+        worker_ref="local_gpu:0",
+        gpu_shape="L4",
+        work_dir="/workspace",
+    )
+    spec = daemon._build_exec_job_spec(
+        job_id="job-detach-1",
+        cmd=["python3", "train.py"],
+        params={},
+        backend="local_gpu",
+        detach=True,
+        connector=connector,
+        handle=handle,
+        prepared=None,
+        resolved_uploads=[],
+        remote_ckpt_dir=None,
+        worktree_dir=paths.worktree_dir,
+        branch_id="b1",
+    )
+    assert spec.scratch_dir is None
+    assert spec.network_none is True
+    assert spec.egress_sock is None
