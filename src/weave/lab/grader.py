@@ -2,12 +2,14 @@
 
 from __future__ import annotations
 
+import concurrent.futures
 import contextlib
 import json
 import logging
 import math
 import os
 import posixpath
+import queue
 import re
 import shutil
 import stat
@@ -93,6 +95,7 @@ _TERMINAL_JOB_STATES = frozenset(
     }
 )
 _SUITE_NAME_RE = re.compile(r"^[A-Za-z0-9._-]+$")
+_CROSS_LAB_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
 
 
 def _validate_suite_name(suite_name: str) -> str:
@@ -107,6 +110,65 @@ def _validate_suite_name(suite_name: str) -> str:
             "and not be '.' or '..'"
         )
     return suite_name
+
+
+def _validate_safe_lab_id(raw_lab_id: Any, *, label: str = "source_lab_id") -> str:
+    """Strictly validate a cross-lab ID, rejecting path separators, `..`, NUL, and bad chars."""
+    if not isinstance(raw_lab_id, str) or not raw_lab_id:
+        raise ValueError(f"Invalid {label} {raw_lab_id!r}: must be a non-empty string")
+    if (
+        "\x00" in raw_lab_id
+        or "/" in raw_lab_id
+        or "\\" in raw_lab_id
+        or ".." in raw_lab_id
+        or raw_lab_id in {".", ".."}
+        or not _CROSS_LAB_ID_RE.fullmatch(raw_lab_id)
+    ):
+        raise ValueError(
+            f"Invalid {label} {raw_lab_id!r}: must match {_CROSS_LAB_ID_RE.pattern} "
+            "and must not contain path separators, '..', or NUL bytes"
+        )
+    return raw_lab_id
+
+
+def _resolve_validated_lab_paths(
+    base_paths: LabPaths,
+    target_lab_id: str,
+    *,
+    label: str = "source_lab_id",
+) -> LabPaths:
+    """Resolve `LabPaths` for a validated cross-island `target_lab_id` without following links."""
+    safe_id = _validate_safe_lab_id(target_lab_id, label=label)
+    weave_home = base_paths.catalog_dir.parent
+    labs_root = weave_home / "labs"
+    if os.path.islink(weave_home) or os.path.islink(labs_root):
+        raise SymlinkViolationError(f"Symlink disallowed in labs root: {labs_root}")
+    raw_lab_home = labs_root / safe_id
+    if os.path.islink(raw_lab_home):
+        raise SymlinkViolationError(f"Symlink disallowed at lab_home: {raw_lab_home}")
+    resolved_paths = LabPaths.for_lab(safe_id, weave_home=weave_home)
+    assert_contained_within(resolved_paths.lab_home, labs_root)
+    if os.path.islink(resolved_paths.archive_dir):
+        raise SymlinkViolationError(
+            f"Symlink disallowed at archive_dir: {resolved_paths.archive_dir}"
+        )
+    return resolved_paths
+
+
+def _make_replay_eval_tag(key: str, eval_id: int, run_idx: int) -> str:
+    """Build a POSIX/Slurm-safe eval tag preserving `ood{eval_id}` for single-lab replays."""
+    if key == str(eval_id):
+        return f"ood{eval_id}"
+    safe = re.sub(r"[^A-Za-z0-9_-]+", "_", key).strip("_")[:48]
+    return f"ood_{safe or f'{run_idx:03d}'}"
+
+
+def _make_replay_scratch_dirname(key: str, eval_id: int, run_idx: int) -> str:
+    """Build a collision-free member scratch directory name for `key`."""
+    if key == str(eval_id):
+        return f"member_{eval_id:04d}"
+    safe = re.sub(r"[^A-Za-z0-9._-]+", "_", key).strip("_")[:48] or f"eval_{eval_id:04d}"
+    return f"member_{run_idx:03d}_{safe}"
 
 _REMOTE_ENV_BOOTSTRAP_SCRIPT = """from __future__ import annotations
 
@@ -1511,11 +1573,25 @@ class BlindedGrader:
         connector: ComputeConnector,
         handle: WorkerHandle,
         job: JobSpec,
+        *,
+        stop_event: threading.Event | None = None,
     ) -> tuple[JobStatus, float]:
+        if stop_event is not None and stop_event.is_set():
+            raise ConnectorCancelledError(
+                f"Remote predict.py cancelled before submit (job_id={job.job_id})"
+            )
         t0 = time.monotonic()
         ref = connector.submit(handle, job)
         deadline = t0 + self._predict_timeout_s
         while True:
+            if stop_event is not None and stop_event.is_set():
+                clean_fn = getattr(connector, "clean_remote_pgids", None)
+                if callable(clean_fn):
+                    with contextlib.suppress(Exception):
+                        clean_fn(handle)
+                raise ConnectorCancelledError(
+                    f"Remote predict.py cancelled (job_id={ref.job_id})"
+                )
             status = connector.poll(ref)
             if status.state in _TERMINAL_JOB_STATES:
                 elapsed = max(0.0, time.monotonic() - t0)
@@ -1543,7 +1619,10 @@ class BlindedGrader:
                 self._remote_poll_interval_s,
                 float(getattr(connector, "recommended_poll_interval_s", 0.0) or 0.0),
             )
-            time.sleep(poll_sleep_s)
+            if stop_event is not None:
+                stop_event.wait(timeout=poll_sleep_s)
+            else:
+                time.sleep(poll_sleep_s)
 
     def _prepare_remote_eval_dir(
         self,
@@ -1589,12 +1668,15 @@ class BlindedGrader:
         env_dir: Path | None = None,
         env_sha256: str | None = None,
         clean_pgids: bool = True,
+        stop_event: threading.Event | None = None,
     ) -> dict[str, float]:
         """Stage code & unlabeled inputs to isolated remote dir, run predict.py, pull outputs."""
         if not (code_snapshot_dir / "predict.py").is_file():
             raise PredictionExecutionError(
                 f"predict.py not found in code snapshot: {code_snapshot_dir}"
             )
+        if stop_event is not None and stop_event.is_set():
+            raise ConnectorCancelledError("Remote evaluation cancelled before staging")
 
         infer_times: dict[str, float] = {}
         with self._eval_grace_context(connector, handle.lease_id):
@@ -1644,6 +1726,10 @@ class BlindedGrader:
 
                 env_cache_root = self._remote_env_cache_root(handle)
                 for pass_name, local_input, local_mount_dir, local_output in input_specs:
+                    if stop_event is not None and stop_event.is_set():
+                        raise ConnectorCancelledError(
+                            f"Remote evaluation cancelled before pass {pass_name!r}"
+                        )
                     if local_mount_dir is not None:
                         assert_no_symlinks(local_mount_dir)
                         if not local_mount_dir.is_dir():
@@ -1713,9 +1799,15 @@ class BlindedGrader:
                         detach=False,
                         network_none=False,
                     )
-                    _, elapsed = self._poll_remote_job(connector, handle, job)
+                    _, elapsed = self._poll_remote_job(
+                        connector, handle, job, stop_event=stop_event
+                    )
                     infer_times[pass_name] = elapsed
 
+                    if stop_event is not None and stop_event.is_set():
+                        raise ConnectorCancelledError(
+                            f"Remote evaluation cancelled before stage_out for {pass_name!r}"
+                        )
                     local_output.parent.mkdir(parents=True, exist_ok=True)
                     connector.stage_out(handle, remote_out, local_output)
                     assert_no_symlinks(local_output)
@@ -2865,9 +2957,9 @@ class BlindedGrader:
         )
         return effective_prepared, suite_inputs
 
-    def _replay_manifests_on_suites(
+    def _replay_archive_manifests_on_suites(
         self,
-        manifests: Sequence[EvalArchiveManifest],
+        keyed_manifests: Sequence[tuple[str, EvalArchiveManifest]],
         suite_inputs: Sequence[tuple[str, Path, Path | None]],
         *,
         pred_ext: str,
@@ -2880,8 +2972,15 @@ class BlindedGrader:
         allow_over_budget: bool,
         stop_event: threading.Event | None = None,
         on_wait_event: Callable[[dict[str, Any]], None] | None = None,
-    ) -> tuple[dict[int, dict[str, Path]], dict[int, dict[str, float]], str | None]:
-        """Replay verified archive manifests on sealed suites, reusing one remote VM for all."""
+        parallel_replay_workers: int = 1,
+    ) -> tuple[dict[str, dict[str, Path]], dict[str, dict[str, float]], str | None]:
+        """Replay keyed verified archive manifests with optional K-GPU parallel cluster fan-out."""
+        if isinstance(parallel_replay_workers, bool) or not isinstance(
+            parallel_replay_workers, int
+        ):
+            raise ValueError(
+                f"parallel_replay_workers must be an int, got {parallel_replay_workers!r}"
+            )
         if os.path.islink(replay_scratch):
             raise SymlinkViolationError(
                 f"Symlink disallowed for replay_scratch: {replay_scratch}"
@@ -2889,43 +2988,56 @@ class BlindedGrader:
         replay_scratch.mkdir(parents=True, exist_ok=True)
         os.chmod(replay_scratch, 0o700)
 
-        unique_manifests: list[EvalArchiveManifest] = []
-        seen_manifests: dict[int, EvalArchiveManifest] = {}
-        for manifest in manifests:
-            prev = seen_manifests.get(manifest.eval_id)
-            if prev is not None:
+        dedup_runs: list[tuple[str, EvalArchiveManifest]] = []
+        seen_pair_keys: set[tuple[str, Path]] = set()
+        seen_by_key: dict[str, tuple[Path, EvalArchiveManifest]] = {}
+        for raw_key, manifest in keyed_manifests:
+            if not isinstance(raw_key, str) or not raw_key or "\x00" in raw_key:
+                raise ValueError(f"Invalid keyed manifest key: {raw_key!r}")
+            resolved_archive = manifest.archive_dir.expanduser().resolve()
+            prev_entry = seen_by_key.get(raw_key)
+            if prev_entry is not None:
+                prev_archive, prev_manifest = prev_entry
                 if (
-                    prev.code_tree_sha256 != manifest.code_tree_sha256
-                    or prev.checkpoint_sha256 != manifest.checkpoint_sha256
+                    prev_archive != resolved_archive
+                    or prev_manifest.code_tree_sha256 != manifest.code_tree_sha256
+                    or prev_manifest.checkpoint_sha256 != manifest.checkpoint_sha256
                 ):
                     raise GraderError(
-                        f"Conflicting archive manifests provided for eval_id={manifest.eval_id}"
+                        f"Conflicting archive manifests provided for key={raw_key!r}"
                     )
                 continue
-            seen_manifests[manifest.eval_id] = manifest
-            unique_manifests.append(manifest)
+            pair_key = (raw_key, resolved_archive)
+            if pair_key in seen_pair_keys:
+                continue
+            seen_pair_keys.add(pair_key)
+            seen_by_key[raw_key] = (resolved_archive, manifest)
+            dedup_runs.append((raw_key, manifest))
 
-        if not unique_manifests:
+        if not dedup_runs:
             return {}, {}, primary_gpu
 
         prepared_runs: list[
             tuple[
+                str,
                 EvalArchiveManifest,
                 Path,
                 Path,
                 Path | None,
                 list[tuple[str, Path, Path | None, Path]],
+                str,
             ]
         ] = []
-        pred_paths_by_eval: dict[int, dict[str, Path]] = {}
-        infer_s_by_eval: dict[int, dict[str, float]] = {}
+        pred_paths_by_key: dict[str, dict[str, Path]] = {}
+        infer_s_by_key: dict[str, dict[str, float]] = {}
 
         # Stage each manifest's archived code & checkpoint into its own member scratch upfront
         # so archive directories remain pristine :ro and invalid manifests fail before VM boot.
-        for manifest in unique_manifests:
+        for run_idx, (run_key, manifest) in enumerate(dedup_runs):
             if stop_event is not None and stop_event.is_set():
                 raise ConnectorCancelledError("Sealed test replay cancelled")
-            member_scratch = replay_scratch / f"member_{manifest.eval_id:04d}"
+            member_dirname = _make_replay_scratch_dirname(run_key, manifest.eval_id, run_idx)
+            member_scratch = replay_scratch / member_dirname
             if os.path.islink(member_scratch):
                 raise SymlinkViolationError(
                     f"Symlink disallowed for member_scratch: {member_scratch}"
@@ -2965,15 +3077,32 @@ class BlindedGrader:
                 run_specs.append((suite_name, in_path, mount_dir, pred_out))
                 pred_paths_by_suite[suite_name] = pred_out
 
-            pred_paths_by_eval[manifest.eval_id] = pred_paths_by_suite
+            pred_paths_by_key[run_key] = pred_paths_by_suite
+            eval_tag = _make_replay_eval_tag(run_key, manifest.eval_id, run_idx)
             prepared_runs.append(
-                (manifest, member_scratch, replay_code, replay_ckpt, run_specs)
+                (
+                    run_key,
+                    manifest,
+                    member_scratch,
+                    replay_code,
+                    replay_ckpt,
+                    run_specs,
+                    eval_tag,
+                )
             )
 
         resolved_gpu = primary_gpu
 
         if backend == "local":
-            for manifest, member_scratch, replay_code, replay_ckpt, run_specs in prepared_runs:
+            for (
+                run_key,
+                _,
+                member_scratch,
+                replay_code,
+                replay_ckpt,
+                run_specs,
+                _,
+            ) in prepared_runs:
                 member_infer: dict[str, float] = {}
                 for suite_name, in_path, mount_dir, pred_out in run_specs:
                     if stop_event is not None and stop_event.is_set():
@@ -2987,8 +3116,8 @@ class BlindedGrader:
                         input_mount_dir=mount_dir,
                         mount_workspace_envs=False,
                     )
-                infer_s_by_eval[manifest.eval_id] = member_infer
-            return pred_paths_by_eval, infer_s_by_eval, resolved_gpu
+                infer_s_by_key[run_key] = member_infer
+            return pred_paths_by_key, infer_s_by_key, resolved_gpu
 
         if stop_event is not None and stop_event.is_set():
             raise ConnectorCancelledError("Sealed test replay cancelled")
@@ -3005,10 +3134,206 @@ class BlindedGrader:
         use_separate = bool(
             separate_eval_vm or self.policy.separate_eval_vm or allow_over_budget
         )
+        supports_parallel = bool(getattr(connector, "supports_parallel_replay", False))
+        can_fan_out = (
+            supports_parallel
+            and len(prepared_runs) > 1
+            and parallel_replay_workers > 1
+        )
+
+        if can_fan_out:
+            n_workers = min(len(prepared_runs), parallel_replay_workers)
+            cancel_event = threading.Event()
+            bridge_done = threading.Event()
+            bridge_thread: threading.Thread | None = None
+            if stop_event is not None:
+                if stop_event.is_set():
+                    raise ConnectorCancelledError("Sealed test replay cancelled")
+
+                def _bridge_stop() -> None:
+                    while not bridge_done.is_set():
+                        if stop_event.is_set():
+                            cancel_event.set()
+                            return
+                        if stop_event.wait(timeout=0.02):
+                            cancel_event.set()
+                            return
+
+                bridge_thread = threading.Thread(
+                    target=_bridge_stop,
+                    name="weave-replay-stop-bridge",
+                    daemon=True,
+                )
+                bridge_thread.start()
+
+            extra_runs: queue.Queue[
+                tuple[
+                    str,
+                    EvalArchiveManifest,
+                    Path,
+                    Path,
+                    Path | None,
+                    list[tuple[str, Path, Path | None, Path]],
+                    str,
+                ]
+            ] = queue.Queue()
+            for overflow_run in prepared_runs[n_workers:]:
+                extra_runs.put(overflow_run)
+
+            results_lock = threading.Lock()
+            error_lock = threading.Lock()
+            first_error: BaseException | None = None
+            worker_gpus: dict[int, str | None] = {}
+
+            def _record_error(exc: BaseException) -> None:
+                nonlocal first_error
+                with error_lock:
+                    if first_error is None or (
+                        isinstance(first_error, ConnectorCancelledError)
+                        and not isinstance(exc, ConnectorCancelledError)
+                    ):
+                        first_error = exc
+                cancel_event.set()
+
+            def _run_parallel_worker(
+                worker_idx: int,
+                initial_run: tuple[
+                    str,
+                    EvalArchiveManifest,
+                    Path,
+                    Path,
+                    Path | None,
+                    list[tuple[str, Path, Path | None, Path]],
+                    str,
+                ],
+            ) -> None:
+                ephemeral: WorkerHandle | None = None
+                t_worker_start = 0.0
+                try:
+                    if cancel_event.is_set() or (stop_event is not None and stop_event.is_set()):
+                        raise ConnectorCancelledError("Sealed test replay cancelled")
+                    first_tag = initial_run[6]
+                    worker_tag = (
+                        first_tag
+                        if n_workers == len(prepared_runs)
+                        else f"oodw{worker_idx}_{first_tag}"
+                    )
+                    ephemeral = self._provision_ephemeral_eval_worker(
+                        connector,
+                        resource_spec,
+                        eval_tag=worker_tag,
+                        allow_over_budget=allow_over_budget,
+                        gpu_pool=target_pool,
+                        acquire_timeout_s=acquire_timeout_s,
+                        stop_event=cancel_event,
+                        on_wait_event=on_wait_event,
+                        max_burn_rate_per_hr=max_burn_rate_per_hr,
+                    )
+                    t_worker_start = time.monotonic()
+                    w_gpu = normalize_gpu_shape(ephemeral.gpu_shape) or primary_gpu
+                    with results_lock:
+                        worker_gpus[worker_idx] = w_gpu
+
+                    if cancel_event.is_set() or (stop_event is not None and stop_event.is_set()):
+                        raise ConnectorCancelledError("Sealed test replay cancelled")
+
+                    current_run: (
+                        tuple[
+                            str,
+                            EvalArchiveManifest,
+                            Path,
+                            Path,
+                            Path | None,
+                            list[tuple[str, Path, Path | None, Path]],
+                            str,
+                        ]
+                        | None
+                    ) = initial_run
+                    while current_run is not None:
+                        if cancel_event.is_set() or (
+                            stop_event is not None and stop_event.is_set()
+                        ):
+                            raise ConnectorCancelledError("Sealed test replay cancelled")
+                        (
+                            run_key,
+                            manifest,
+                            _,
+                            replay_code,
+                            replay_ckpt,
+                            run_specs,
+                            run_tag,
+                        ) = current_run
+                        times = self._run_remote_eval_passes(
+                            connector,
+                            ephemeral,
+                            eval_tag=run_tag,
+                            code_snapshot_dir=replay_code,
+                            local_ckpt=replay_ckpt,
+                            remote_ckpt_path=None,
+                            input_specs=run_specs,
+                            env_dir=manifest.env_dir,
+                            env_sha256=manifest.env_sha256,
+                            clean_pgids=True,
+                            stop_event=cancel_event,
+                        )
+                        with results_lock:
+                            infer_s_by_key[run_key] = times
+                        try:
+                            current_run = extra_runs.get_nowait()
+                        except queue.Empty:
+                            current_run = None
+                except BaseException as exc:
+                    _record_error(exc)
+                    raise
+                finally:
+                    if ephemeral is not None:
+                        worker_hr = max(0.0, (time.monotonic() - t_worker_start) / 3600.0)
+                        self._terminate_ephemeral_eval_worker(
+                            connector,
+                            ephemeral,
+                            estimated_cost=worker_hr * ephemeral.burn_rate_per_hr,
+                        )
+
+            try:
+                with concurrent.futures.ThreadPoolExecutor(
+                    max_workers=n_workers,
+                    thread_name_prefix="weave-replay",
+                ) as executor:
+                    futures = [
+                        executor.submit(_run_parallel_worker, w_idx, prepared_runs[w_idx])
+                        for w_idx in range(n_workers)
+                    ]
+                    try:
+                        for fut in concurrent.futures.as_completed(futures):
+                            try:
+                                fut.result()
+                            except BaseException as exc:
+                                _record_error(exc)
+                    except BaseException:
+                        cancel_event.set()
+                        raise
+            finally:
+                bridge_done.set()
+                if bridge_thread is not None:
+                    bridge_thread.join(timeout=1.0)
+
+            if first_error is not None:
+                raise first_error
+
+            for w_idx in range(n_workers):
+                cand_gpu = worker_gpus.get(w_idx)
+                if cand_gpu is not None:
+                    resolved_gpu = cand_gpu
+                    break
+            return pred_paths_by_key, infer_s_by_key, resolved_gpu
+
+        # Sequential single-VM replay (Colab/SSH or parallel_replay_workers <= 1 or 1 manifest)
+        first_manifest = prepared_runs[0][1]
+        first_eval_tag = prepared_runs[0][6]
         batch_tag = (
-            f"ood{unique_manifests[0].eval_id}"
-            if len(unique_manifests) == 1
-            else f"oodbatch{len(unique_manifests)}_{unique_manifests[0].eval_id}"
+            first_eval_tag
+            if len(prepared_runs) == 1
+            else f"oodbatch{len(prepared_runs)}_{first_manifest.eval_id}"
         )
 
         if use_separate:
@@ -3026,13 +3351,21 @@ class BlindedGrader:
             resolved_gpu = normalize_gpu_shape(ephemeral.gpu_shape) or primary_gpu
             t_ood_vm = time.monotonic()
             try:
-                for manifest, _, replay_code, replay_ckpt, run_specs in prepared_runs:
+                for (
+                    run_key,
+                    manifest,
+                    _,
+                    replay_code,
+                    replay_ckpt,
+                    run_specs,
+                    run_tag,
+                ) in prepared_runs:
                     if stop_event is not None and stop_event.is_set():
                         raise ConnectorCancelledError("Sealed test replay cancelled")
-                    infer_s_by_eval[manifest.eval_id] = self._run_remote_eval_passes(
+                    infer_s_by_key[run_key] = self._run_remote_eval_passes(
                         connector,
                         ephemeral,
-                        eval_tag=f"ood{manifest.eval_id}",
+                        eval_tag=run_tag,
                         code_snapshot_dir=replay_code,
                         local_ckpt=replay_ckpt,
                         remote_ckpt_path=None,
@@ -3040,6 +3373,7 @@ class BlindedGrader:
                         env_dir=manifest.env_dir,
                         env_sha256=manifest.env_sha256,
                         clean_pgids=True,
+                        stop_event=stop_event,
                     )
             finally:
                 ood_vm_hr = max(0.0, (time.monotonic() - t_ood_vm) / 3600.0)
@@ -3061,20 +3395,28 @@ class BlindedGrader:
             )
             resolved_gpu = normalize_gpu_shape(warm.gpu_shape) or primary_gpu
             job_id = (
-                f"ood-{unique_manifests[0].eval_id:04d}-{uuid.uuid4().hex[:6]}"
-                if len(unique_manifests) == 1
-                else f"ood-batch-{len(unique_manifests)}-{uuid.uuid4().hex[:6]}"
+                f"ood-{first_manifest.eval_id:04d}-{uuid.uuid4().hex[:6]}"
+                if len(prepared_runs) == 1
+                else f"ood-batch-{len(prepared_runs)}-{uuid.uuid4().hex[:6]}"
             )
             self.lease_manager.begin_job(warm.lease_id, job_id)
             t_ood_warm = time.monotonic()
             try:
-                for manifest, _, replay_code, replay_ckpt, run_specs in prepared_runs:
+                for (
+                    run_key,
+                    manifest,
+                    _,
+                    replay_code,
+                    replay_ckpt,
+                    run_specs,
+                    run_tag,
+                ) in prepared_runs:
                     if stop_event is not None and stop_event.is_set():
                         raise ConnectorCancelledError("Sealed test replay cancelled")
-                    infer_s_by_eval[manifest.eval_id] = self._run_remote_eval_passes(
+                    infer_s_by_key[run_key] = self._run_remote_eval_passes(
                         connector,
                         warm,
-                        eval_tag=f"ood{manifest.eval_id}",
+                        eval_tag=run_tag,
                         code_snapshot_dir=replay_code,
                         local_ckpt=replay_ckpt,
                         remote_ckpt_path=None,
@@ -3082,6 +3424,7 @@ class BlindedGrader:
                         env_dir=manifest.env_dir,
                         env_sha256=manifest.env_sha256,
                         clean_pgids=True,
+                        stop_event=stop_event,
                     )
             finally:
                 ood_warm_hr = max(0.0, (time.monotonic() - t_ood_warm) / 3600.0)
@@ -3091,7 +3434,71 @@ class BlindedGrader:
                     estimated_cost=ood_warm_hr * warm.burn_rate_per_hr,
                 )
 
-        return pred_paths_by_eval, infer_s_by_eval, resolved_gpu
+        return pred_paths_by_key, infer_s_by_key, resolved_gpu
+
+    def _replay_manifests_on_suites(
+        self,
+        manifests: Sequence[EvalArchiveManifest],
+        suite_inputs: Sequence[tuple[str, Path, Path | None]],
+        *,
+        pred_ext: str,
+        replay_scratch: Path,
+        backend: str,
+        primary_gpu: str | None,
+        target_pool: list[str] | None,
+        acquire_timeout_s: float | None,
+        separate_eval_vm: bool,
+        allow_over_budget: bool,
+        stop_event: threading.Event | None = None,
+        on_wait_event: Callable[[dict[str, Any]], None] | None = None,
+        parallel_replay_workers: int = 1,
+    ) -> tuple[dict[int, dict[str, Path]], dict[int, dict[str, float]], str | None]:
+        """Replay verified archive manifests on sealed suites (delegates to keyed helper)."""
+        unique_manifests: list[EvalArchiveManifest] = []
+        seen_manifests: dict[int, EvalArchiveManifest] = {}
+        for manifest in manifests:
+            prev = seen_manifests.get(manifest.eval_id)
+            if prev is not None:
+                if (
+                    prev.code_tree_sha256 != manifest.code_tree_sha256
+                    or prev.checkpoint_sha256 != manifest.checkpoint_sha256
+                ):
+                    raise GraderError(
+                        f"Conflicting archive manifests provided for eval_id={manifest.eval_id}"
+                    )
+                continue
+            seen_manifests[manifest.eval_id] = manifest
+            unique_manifests.append(manifest)
+
+        if not unique_manifests:
+            if os.path.islink(replay_scratch):
+                raise SymlinkViolationError(
+                    f"Symlink disallowed for replay_scratch: {replay_scratch}"
+                )
+            replay_scratch.mkdir(parents=True, exist_ok=True)
+            os.chmod(replay_scratch, 0o700)
+            return {}, {}, primary_gpu
+
+        preds_by_key, infer_by_key, resolved_gpu = self._replay_archive_manifests_on_suites(
+            [(str(m.eval_id), m) for m in unique_manifests],
+            suite_inputs,
+            pred_ext=pred_ext,
+            replay_scratch=replay_scratch,
+            backend=backend,
+            primary_gpu=primary_gpu,
+            target_pool=target_pool,
+            acquire_timeout_s=acquire_timeout_s,
+            separate_eval_vm=separate_eval_vm,
+            allow_over_budget=allow_over_budget,
+            stop_event=stop_event,
+            on_wait_event=on_wait_event,
+            parallel_replay_workers=parallel_replay_workers,
+        )
+        return (
+            {m.eval_id: preds_by_key[str(m.eval_id)] for m in unique_manifests},
+            {m.eval_id: infer_by_key[str(m.eval_id)] for m in unique_manifests},
+            resolved_gpu,
+        )
 
     def _replay_manifest_on_suites(
         self,
@@ -3340,6 +3747,7 @@ class BlindedGrader:
         task_config_overrides: Mapping[str, Any] | None = None,
         stop_event: threading.Event | None = None,
         on_wait_event: Callable[[dict[str, Any]], None] | None = None,
+        parallel_replay_workers: int | None = None,
     ) -> dict[str, Any]:
         """Replay all archived members of `ensemble` in Zone 3 and score blended sealed suites."""
         if not suites:
@@ -3348,6 +3756,15 @@ class BlindedGrader:
             _validate_suite_name(suite_name)
         if not ensemble.members:
             raise ValueError("ensemble.members must be non-empty")
+        if parallel_replay_workers is not None and (
+            isinstance(parallel_replay_workers, bool)
+            or not isinstance(parallel_replay_workers, int)
+            or parallel_replay_workers < 1
+        ):
+            raise ValueError(
+                "parallel_replay_workers must be a positive int or None, "
+                f"got {parallel_replay_workers!r}"
+            )
 
         actual_spec_sha = ensemble.compute_spec_sha256()
         if actual_spec_sha != ensemble.spec_sha256:
@@ -3372,16 +3789,59 @@ class BlindedGrader:
         self._verify_policy_integrity()
         prepared = self._resolve_prepared_splits()
 
-        # Verify every member's archive manifest upfront before executing any Zone 3 replay.
-        manifests: dict[int, EvalArchiveManifest] = {}
+        # Resolve and validate optional cross-island source_lab_id / best_single_source_lab_id.
+        member_lab_ids: list[str] = []
         for member in ensemble.members:
-            manifest = self._load_verified_archive_manifest(member.eval_id)
+            raw_m_lab = getattr(member, "source_lab_id", None)
+            if raw_m_lab is not None:
+                m_lab_id = _validate_safe_lab_id(raw_m_lab, label="source_lab_id")
+            else:
+                m_lab_id = self.policy.lab_id
+            member_lab_ids.append(m_lab_id)
+
+        raw_bs_lab = getattr(ensemble, "best_single_source_lab_id", None)
+        best_single_lab_id = (
+            _validate_safe_lab_id(raw_bs_lab, label="best_single_source_lab_id")
+            if raw_bs_lab is not None
+            else self.policy.lab_id
+        )
+        raw_source_labs = getattr(ensemble, "source_lab_ids", None)
+        declared_multi_lab = (
+            isinstance(raw_source_labs, Sequence)
+            and not isinstance(raw_source_labs, (str, bytes))
+            and len({str(x) for x in raw_source_labs if x}) > 1
+        )
+        all_lab_ids = set(member_lab_ids) | {best_single_lab_id}
+        is_multi_lab = (
+            declared_multi_lab
+            or len(all_lab_ids) > 1
+            or any(lid != self.policy.lab_id for lid in all_lab_ids)
+        )
+
+        def _member_key(lab_id: str, eval_id: int) -> str:
+            return f"{lab_id}:{eval_id}" if is_multi_lab else str(eval_id)
+
+        def _load_member_manifest(lab_id: str, eval_id: int) -> EvalArchiveManifest:
+            if lab_id == self.policy.lab_id:
+                return self._load_verified_archive_manifest(eval_id)
+            source_lab_paths = _resolve_validated_lab_paths(
+                self.paths, lab_id, label="source_lab_id"
+            )
+            return load_verified_archive_manifest(source_lab_paths, eval_id)
+
+        # Verify every member's archive manifest upfront before booting any VM/job.
+        manifests_by_key: dict[str, EvalArchiveManifest] = {}
+        member_keys: list[str] = []
+        for member, m_lab_id in zip(ensemble.members, member_lab_ids, strict=True):
+            m_key = _member_key(m_lab_id, member.eval_id)
+            member_keys.append(m_key)
+            manifest = _load_member_manifest(m_lab_id, member.eval_id)
             if (
                 member.code_tree_sha256 is not None
                 and manifest.code_tree_sha256 != member.code_tree_sha256
             ):
                 raise GraderError(
-                    f"Ensemble member eval_id={member.eval_id} code_tree_sha256 mismatch: "
+                    f"Ensemble member {m_key} code_tree_sha256 mismatch: "
                     f"archive={manifest.code_tree_sha256} != spec={member.code_tree_sha256}"
                 )
             if (
@@ -3390,23 +3850,35 @@ class BlindedGrader:
                 and manifest.checkpoint_sha256 != member.checkpoint_sha256
             ):
                 raise GraderError(
-                    f"Ensemble member eval_id={member.eval_id} checkpoint_sha256 mismatch: "
+                    f"Ensemble member {m_key} checkpoint_sha256 mismatch: "
                     f"archive={manifest.checkpoint_sha256} != spec={member.checkpoint_sha256}"
                 )
-            manifests[member.eval_id] = manifest
+            manifests_by_key[m_key] = manifest
 
         best_single_eval_id = ensemble.best_single_eval_id
-        best_single_in_members = best_single_eval_id in manifests
+        best_single_key = _member_key(best_single_lab_id, best_single_eval_id)
+        best_single_in_members = best_single_key in manifests_by_key
         if not best_single_in_members:
-            manifests[best_single_eval_id] = self._load_verified_archive_manifest(
-                best_single_eval_id
+            manifests_by_key[best_single_key] = _load_member_manifest(
+                best_single_lab_id, best_single_eval_id
             )
 
-        replay_manifests: list[EvalArchiveManifest] = [
-            manifests[m.eval_id] for m in ensemble.members
+        keyed_replay_manifests: list[tuple[str, EvalArchiveManifest]] = [
+            (m_key, manifests_by_key[m_key]) for m_key in member_keys
         ]
         if not best_single_in_members:
-            replay_manifests.append(manifests[best_single_eval_id])
+            keyed_replay_manifests.append((best_single_key, manifests_by_key[best_single_key]))
+
+        if parallel_replay_workers is not None:
+            eff_parallel = parallel_replay_workers
+        elif backend != "local":
+            eff_parallel = 1
+            with contextlib.suppress(KeyError):
+                conn = self._resolve_connector(backend)
+                if bool(getattr(conn, "supports_parallel_replay", False)):
+                    eff_parallel = max(1, len(keyed_replay_manifests))
+        else:
+            eff_parallel = 1
 
         ens_tag = ensemble.ensemble_id[:32]
         test_scratch = self.paths.scratch_dir / f"sealed_ens_{ens_tag}_{uuid.uuid4().hex[:8]}"
@@ -3423,19 +3895,22 @@ class BlindedGrader:
             if stop_event is not None and stop_event.is_set():
                 raise ConnectorCancelledError("Sealed ensemble test cancelled")
 
-            member_pred_paths, member_infer_s, resolved_gpu = self._replay_manifests_on_suites(
-                replay_manifests,
-                suite_inputs,
-                pred_ext=pred_ext,
-                replay_scratch=test_scratch,
-                backend=backend,
-                primary_gpu=primary_gpu,
-                target_pool=target_pool,
-                acquire_timeout_s=acquire_timeout_s,
-                separate_eval_vm=separate_eval_vm,
-                allow_over_budget=allow_over_budget,
-                stop_event=stop_event,
-                on_wait_event=on_wait_event,
+            member_pred_paths, member_infer_s, resolved_gpu = (
+                self._replay_archive_manifests_on_suites(
+                    keyed_replay_manifests,
+                    suite_inputs,
+                    pred_ext=pred_ext,
+                    replay_scratch=test_scratch,
+                    backend=backend,
+                    primary_gpu=primary_gpu,
+                    target_pool=target_pool,
+                    acquire_timeout_s=acquire_timeout_s,
+                    separate_eval_vm=separate_eval_vm,
+                    allow_over_budget=allow_over_budget,
+                    stop_event=stop_event,
+                    on_wait_event=on_wait_event,
+                    parallel_replay_workers=eff_parallel,
+                )
             )
 
             clip_unit = bool(
@@ -3454,8 +3929,7 @@ class BlindedGrader:
                     {
                         "mode": "blend",
                         "pred_paths": [
-                            str(member_pred_paths[m.eval_id][suite_name])
-                            for m in ensemble.members
+                            str(member_pred_paths[m_key][suite_name]) for m_key in member_keys
                         ],
                         "weights": [float(m.weight) for m in ensemble.members],
                         "target_kind": prepared.target_kind.value,
@@ -3487,23 +3961,24 @@ class BlindedGrader:
 
             # Score each member individually inside isolated `python -I` worker
             member_suites: dict[str, Any] = {}
-            for member in ensemble.members:
+            for m_key in member_keys:
+                if m_key in member_suites:
+                    continue
                 m_resp = self._invoke_grade_worker(
                     {
                         "mode": "ood",
                         "task_name": self.task.name,
                         "prepared_splits": effective_prepared.model_dump(mode="json"),
                         "ood_predictions": {
-                            s: str(p) for s, p in member_pred_paths[member.eval_id].items()
+                            s: str(p) for s, p in member_pred_paths[m_key].items()
                         },
                         "task_config": effective_task_cfg,
                     },
                     test_scratch,
                 )
-                member_suites[str(member.eval_id)] = m_resp.get("ood_results", {})
+                member_suites[m_key] = m_resp.get("ood_results", {})
 
-            # Score pruned best_single_eval_id explicitly so delta_vs_best_single is exact
-            best_single_key = str(best_single_eval_id)
+            # Score pruned best_single explicitly so delta_vs_best_single is exact
             if best_single_in_members:
                 best_single_suites = member_suites.get(best_single_key, {})
             else:
@@ -3513,8 +3988,7 @@ class BlindedGrader:
                         "task_name": self.task.name,
                         "prepared_splits": effective_prepared.model_dump(mode="json"),
                         "ood_predictions": {
-                            s: str(p)
-                            for s, p in member_pred_paths[best_single_eval_id].items()
+                            s: str(p) for s, p in member_pred_paths[best_single_key].items()
                         },
                         "task_config": effective_task_cfg,
                     },
@@ -3539,7 +4013,7 @@ class BlindedGrader:
                     delta = (
                         float(ens_score - base_score) if hib else float(base_score - ens_score)
                     )
-                delta_vs_best_single[suite_name] = {
+                delta_entry: dict[str, Any] = {
                     "metric": ens_metric,
                     "higher_is_better": hib,
                     "ensemble_score": ens_score,
@@ -3547,45 +4021,56 @@ class BlindedGrader:
                     "best_single_score": base_score,
                     "delta": delta,
                 }
+                if is_multi_lab or raw_bs_lab is not None:
+                    delta_entry["best_single_source_lab_id"] = best_single_lab_id
+                delta_vs_best_single[suite_name] = delta_entry
 
             total_infer_by_suite = {
                 suite_name: float(
-                    sum(member_infer_s[m.eval_id].get(suite_name, 0.0) for m in ensemble.members)
+                    sum(member_infer_s[m_key].get(suite_name, 0.0) for m_key in member_keys)
                 )
                 for suite_name in sorted(suites)
             }
+            members_payload: list[dict[str, Any]] = []
+            for m, m_lab_id, m_key in zip(
+                ensemble.members, member_lab_ids, member_keys, strict=True
+            ):
+                m_entry: dict[str, Any] = {
+                    "eval_id": m.eval_id,
+                    "branch_id": m.branch_id,
+                    "weight": m.weight,
+                    "code_tree_sha256": manifests_by_key[m_key].code_tree_sha256,
+                    "checkpoint_sha256": manifests_by_key[m_key].checkpoint_sha256,
+                    "env_sha256": manifests_by_key[m_key].env_sha256,
+                    "git_commit": manifests_by_key[m_key].git_commit,
+                    "infer_s": member_infer_s[m_key],
+                }
+                if is_multi_lab or getattr(m, "source_lab_id", None) is not None:
+                    m_entry["source_lab_id"] = m_lab_id
+                members_payload.append(m_entry)
+
+            result_payload: dict[str, Any] = {
+                "ensemble_id": ensemble.ensemble_id,
+                "spec_sha256": ensemble.spec_sha256,
+                "lab_id": self.policy.lab_id,
+                "task_name": self.task.name,
+                "method": ensemble.method,
+                "backend": backend,
+                "gpu_shape": resolved_gpu,
+                "best_single_eval_id": best_single_eval_id,
+                "best_single_suites": best_single_suites,
+                "members": members_payload,
+                "suites": ensemble_suites,
+                "member_suites": member_suites,
+                "delta_vs_best_single": delta_vs_best_single,
+                "infer_s": total_infer_by_suite,
+            }
+            if is_multi_lab or raw_bs_lab is not None:
+                result_payload["best_single_source_lab_id"] = best_single_lab_id
+
             return cast(
                 dict[str, Any],
-                sanitize_json_numbers(
-                    {
-                        "ensemble_id": ensemble.ensemble_id,
-                        "spec_sha256": ensemble.spec_sha256,
-                        "lab_id": self.policy.lab_id,
-                        "task_name": self.task.name,
-                        "method": ensemble.method,
-                        "backend": backend,
-                        "gpu_shape": resolved_gpu,
-                        "best_single_eval_id": best_single_eval_id,
-                        "best_single_suites": best_single_suites,
-                        "members": [
-                            {
-                                "eval_id": m.eval_id,
-                                "branch_id": m.branch_id,
-                                "weight": m.weight,
-                                "code_tree_sha256": manifests[m.eval_id].code_tree_sha256,
-                                "checkpoint_sha256": manifests[m.eval_id].checkpoint_sha256,
-                                "env_sha256": manifests[m.eval_id].env_sha256,
-                                "git_commit": manifests[m.eval_id].git_commit,
-                                "infer_s": member_infer_s[m.eval_id],
-                            }
-                            for m in ensemble.members
-                        ],
-                        "suites": ensemble_suites,
-                        "member_suites": member_suites,
-                        "delta_vs_best_single": delta_vs_best_single,
-                        "infer_s": total_infer_by_suite,
-                    }
-                ),
+                sanitize_json_numbers(result_payload),
             )
         finally:
             shutil.rmtree(test_scratch, ignore_errors=True)

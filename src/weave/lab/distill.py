@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import contextlib
 import hashlib
+import inspect
 import json
 import math
 import os
@@ -15,7 +17,7 @@ import uuid
 from collections.abc import Mapping, Sequence
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 import numpy as np
 import pandas as pd
@@ -33,10 +35,15 @@ from weave.lab.ensemble import (
     build_diversity_ensemble,
     load_ensemble_spec,
 )
-from weave.lab.grader import load_verified_archive_manifest
+from weave.lab.grader import (
+    _resolve_validated_lab_paths,
+    _validate_safe_lab_id,
+    load_verified_archive_manifest,
+)
 from weave.lab.workspace import EvalArchiveManifest
 from weave.paths import (
     LabPaths,
+    PathContainmentError,
     SymlinkViolationError,
     assert_contained_within,
     assert_no_symlinks,
@@ -108,6 +115,7 @@ class TeacherDistillManifest(BaseModel):
     targets_sha256: str = Field(min_length=64, max_length=64)
     inputs_file: str | None = None
     inputs_sha256: str | None = Field(default=None, min_length=64, max_length=64)
+    train_label_mode: Literal["in_sample", "oof_mixed", "oof"] = "in_sample"
     n_rows: int = Field(ge=0)
     created_at: datetime = Field(default_factory=lambda: datetime.now(UTC))
 
@@ -357,6 +365,23 @@ def _load_optional_lab_metadata(
     return policy, prepared
 
 
+def _resolve_member_source_lab_paths(
+    source_paths: LabPaths,
+    ensemble: EnsembleSpec,
+    member: Any,
+) -> tuple[str, LabPaths]:
+    """Return `(member_lab_id, member_lab_paths)` supporting cross-island ensembles."""
+    raw_m_lab = getattr(member, "source_lab_id", None)
+    if raw_m_lab is None:
+        return ensemble.lab_id, source_paths
+    m_lab_id = _validate_safe_lab_id(raw_m_lab, label="source_lab_id")
+    if m_lab_id == ensemble.lab_id:
+        return m_lab_id, source_paths
+    return m_lab_id, _resolve_validated_lab_paths(
+        source_paths, m_lab_id, label="source_lab_id"
+    )
+
+
 def _verify_ensemble_and_load_manifests(
     source_paths: LabPaths,
     ensemble: EnsembleSpec,
@@ -369,13 +394,21 @@ def _verify_ensemble_and_load_manifests(
 
     manifests: list[EvalArchiveManifest] = []
     for member in ensemble.members:
-        manifest = load_verified_archive_manifest(source_paths, member.eval_id)
+        m_lab_id, member_paths = _resolve_member_source_lab_paths(
+            source_paths, ensemble, member
+        )
+        manifest = load_verified_archive_manifest(member_paths, member.eval_id)
+        member_label = (
+            f"{m_lab_id}:{member.eval_id}"
+            if m_lab_id != ensemble.lab_id
+            else f"eval_id={member.eval_id}"
+        )
         if (
             member.code_tree_sha256 is not None
             and manifest.code_tree_sha256 != member.code_tree_sha256
         ):
             raise DistillError(
-                f"Teacher eval_id={member.eval_id} code_tree_sha256 mismatch: "
+                f"Teacher {member_label} code_tree_sha256 mismatch: "
                 f"archive={manifest.code_tree_sha256} != spec={member.code_tree_sha256}"
             )
         if (
@@ -384,11 +417,261 @@ def _verify_ensemble_and_load_manifests(
             and manifest.checkpoint_sha256 != member.checkpoint_sha256
         ):
             raise DistillError(
-                f"Teacher eval_id={member.eval_id} checkpoint_sha256 mismatch: "
+                f"Teacher {member_label} checkpoint_sha256 mismatch: "
                 f"archive={manifest.checkpoint_sha256} != spec={member.checkpoint_sha256}"
             )
         manifests.append(manifest)
     return manifests
+
+
+def _validate_parallel_workers(parallel_workers: int | None) -> int | None:
+    if parallel_workers is None:
+        return None
+    if (
+        isinstance(parallel_workers, bool)
+        or not isinstance(parallel_workers, int)
+        or parallel_workers < 1
+    ):
+        raise ValueError(
+            f"parallel_workers must be a positive int or None, got {parallel_workers!r}"
+        )
+    return parallel_workers
+
+
+def _accepts_keyword_arg(fn: Any, param_name: str) -> bool:
+    try:
+        sig = inspect.signature(fn)
+    except (TypeError, ValueError):
+        return False
+    for param in sig.parameters.values():
+        if param.kind == inspect.Parameter.VAR_KEYWORD:
+            return True
+        if param.name == param_name and param.kind in (
+            inspect.Parameter.POSITIONAL_OR_KEYWORD,
+            inspect.Parameter.KEYWORD_ONLY,
+        ):
+            return True
+    return False
+
+
+def _find_archived_oof_train_preds(
+    manifest: EvalArchiveManifest,
+    pred_ext: str,
+) -> Path | None:
+    """Locate immutable archived `oof_train_preds<ext>` strictly inside `manifest.archive_dir`."""
+    if (
+        not isinstance(pred_ext, str)
+        or not pred_ext.startswith(".")
+        or any(ch in pred_ext for ch in ("/", "\\", "\x00"))
+        or ".." in pred_ext
+    ):
+        raise DistillError(f"Invalid prediction file extension for OOF lookup: {pred_ext!r}")
+
+    archive_dir = manifest.archive_dir
+    if os.path.islink(archive_dir):
+        raise SymlinkViolationError(
+            f"Symlink disallowed at teacher archive_dir: {archive_dir}"
+        )
+    archive_fd = open_dir_nofollow(archive_dir, create=False)
+    os.close(archive_fd)
+    archive_root = archive_dir.expanduser().resolve()
+
+    oof_filename = f"oof_train_preds{pred_ext}"
+    candidates: list[Path] = []
+    if manifest.checkpoint_dir is not None:
+        candidates.append(manifest.checkpoint_dir / oof_filename)
+    candidates.append(archive_dir / oof_filename)
+
+    # Reject symlinks or escapes on ALL candidate paths before picking the first existing one.
+    existing_cand: Path | None = None
+    for cand in candidates:
+        if os.path.islink(cand):
+            raise SymlinkViolationError(
+                f"Symlink disallowed at archived OOF train predictions: {cand}"
+            )
+        cand_abs = Path(os.path.abspath(str(cand.expanduser())))
+        if cand_abs.is_relative_to(archive_root):
+            cur = archive_root
+            for part in cand_abs.relative_to(archive_root).parts:
+                cur = cur / part
+                if os.path.islink(cur):
+                    raise SymlinkViolationError(
+                        f"Symlink disallowed in archived OOF train predictions path: {cur}"
+                    )
+        if not os.path.lexists(cand):
+            continue
+        if not cand_abs.is_relative_to(archive_root):
+            raise DistillError(
+                f"Archived OOF train predictions {cand} escapes archive_dir {archive_root}"
+            )
+        if existing_cand is None:
+            existing_cand = cand
+
+    if existing_cand is None:
+        return None
+
+    try:
+        resolved_cand = assert_contained_within(existing_cand, archive_root)
+    except PathContainmentError as exc:
+        raise DistillError(
+            f"Archived OOF train predictions {existing_cand} escapes archive_dir {archive_root}"
+        ) from exc
+
+    try:
+        with open_regular_nofollow(resolved_cand):
+            pass
+    except SymlinkViolationError:
+        raise
+    except (PathContainmentError, OSError) as exc:
+        raise DistillError(
+            f"Invalid archived OOF train predictions file {resolved_cand}: {exc}"
+        ) from exc
+    return resolved_cand
+
+
+def _validate_archived_oof_train_preds(
+    *,
+    oof_path: Path,
+    eval_id: int,
+    target_prepared: PreparedSplitFiles,
+    scalar_row_ids: list[str] | None,
+    profile_row_id_arr: np.ndarray | None,
+    is_windowed: bool,
+    expected_profile_shape: tuple[int, ...] | None,
+) -> Path:
+    """Fail closed if archived OOF train predictions are malformed, non-finite, or misaligned."""
+    if target_prepared.target_kind == TargetKind.SCALAR:
+        assert scalar_row_ids is not None
+        id_col = target_prepared.id_column
+        target_cols = list(target_prepared.target_columns)
+        if not target_cols:
+            raise DistillError("Target prepared split has no target_columns for OOF validation")
+        try:
+            pdf = _read_tabular_nofollow(oof_path)
+        except SymlinkViolationError:
+            raise
+        except Exception as exc:
+            raise DistillError(
+                f"Malformed archived OOF train predictions for teacher eval_id={eval_id} "
+                f"({oof_path}): {exc}"
+            ) from exc
+
+        cols = [str(c) for c in pdf.columns]
+        if len(cols) != len(set(cols)):
+            raise DistillError(
+                f"Archived OOF train predictions for teacher eval_id={eval_id} contain "
+                f"duplicate column names: {cols}"
+            )
+        if id_col not in pdf.columns:
+            raise DistillError(
+                f"Archived OOF train predictions for teacher eval_id={eval_id} missing "
+                f"ID column {id_col!r}"
+            )
+        missing_cols = [c for c in target_cols if c not in pdf.columns]
+        if missing_cols:
+            raise DistillError(
+                f"Archived OOF train predictions for teacher eval_id={eval_id} missing "
+                f"target column(s) {missing_cols}"
+            )
+        for col in target_cols:
+            series = pdf[col]
+            if pd.api.types.is_bool_dtype(series) or not pd.api.types.is_numeric_dtype(series):
+                raise DistillError(
+                    f"Archived OOF train predictions for teacher eval_id={eval_id} column "
+                    f"{col!r} must be numeric (got {series.dtype})"
+                )
+        if pdf[id_col].isna().any():
+            raise DistillError(
+                f"Archived OOF train predictions for teacher eval_id={eval_id} contain "
+                f"null {id_col!r} values"
+            )
+        p_ids = [str(v).strip() for v in pdf[id_col].tolist()]
+        if (
+            any(not rid for rid in p_ids)
+            or len(p_ids) != len(scalar_row_ids)
+            or len(set(p_ids)) != len(p_ids)
+            or set(p_ids) != set(scalar_row_ids)
+        ):
+            raise DistillError(
+                f"Archived OOF train predictions for teacher eval_id={eval_id} {id_col!r} "
+                "does not match public train split"
+            )
+        try:
+            arr = pdf[target_cols].to_numpy(dtype=np.float64)
+        except Exception as exc:
+            raise DistillError(
+                f"Archived OOF train predictions for teacher eval_id={eval_id} failed "
+                f"numeric conversion: {exc}"
+            ) from exc
+        if arr.shape != (len(scalar_row_ids), len(target_cols)):
+            raise DistillError(
+                f"Archived OOF train predictions for teacher eval_id={eval_id} shape "
+                f"{arr.shape} != expected {(len(scalar_row_ids), len(target_cols))}"
+            )
+        if not bool(np.all(np.isfinite(arr))):
+            raise DistillError(
+                f"Archived OOF train predictions for teacher eval_id={eval_id} contain "
+                "non-finite values"
+            )
+        return oof_path
+
+    # TargetKind.PROFILE_1D
+    try:
+        arr, rid_arr, _ = _load_profile_pred_array(oof_path)
+    except SymlinkViolationError:
+        raise
+    except Exception as exc:
+        raise DistillError(
+            f"Malformed archived OOF train predictions for teacher eval_id={eval_id} "
+            f"({oof_path}): {exc}"
+        ) from exc
+
+    if is_windowed:
+        if arr.ndim < 2:
+            raise DistillError(
+                f"Windowed archived OOF train predictions for teacher eval_id={eval_id} "
+                f"must have ndim >= 2, got shape {arr.shape}"
+            )
+        if profile_row_id_arr is not None:
+            canon_ids = _decode_str_list(profile_row_id_arr)
+            if rid_arr is None:
+                raise DistillError(
+                    f"Windowed archived OOF train predictions for teacher eval_id={eval_id} "
+                    "missing 'row_id'"
+                )
+            p_ids = _decode_str_list(rid_arr)
+            if (
+                len(p_ids) != len(canon_ids)
+                or len(set(p_ids)) != len(p_ids)
+                or set(p_ids) != set(canon_ids)
+                or arr.shape[0] != len(canon_ids)
+            ):
+                raise DistillError(
+                    f"Windowed archived OOF train predictions for teacher eval_id={eval_id} "
+                    "'row_id' or row count mismatch vs public train split"
+                )
+        elif target_prepared.n_train > 0 and arr.shape[0] != target_prepared.n_train:
+            raise DistillError(
+                f"Windowed archived OOF train predictions for teacher eval_id={eval_id} "
+                f"row count {arr.shape[0]} != expected {target_prepared.n_train}"
+            )
+        if expected_profile_shape is not None and arr.shape != expected_profile_shape:
+            raise DistillError(
+                f"Windowed archived OOF train predictions for teacher eval_id={eval_id} "
+                f"shape {arr.shape} != expected {expected_profile_shape}"
+            )
+    else:
+        if arr.ndim < 1:
+            raise DistillError(
+                f"Native archived OOF train predictions for teacher eval_id={eval_id} "
+                f"must have ndim >= 1, got shape {arr.shape}"
+            )
+        if target_prepared.n_train > 0 and arr.shape[-1] != target_prepared.n_train:
+            raise DistillError(
+                f"Native archived OOF train predictions for teacher eval_id={eval_id} "
+                f"length {arr.shape[-1]} != expected {target_prepared.n_train}"
+            )
+    return oof_path
 
 
 def _assert_not_forbidden_input_path(
@@ -1435,22 +1718,29 @@ def _run_teachers_local(
     distill_scratch: Path,
     sandbox: SandboxBackend,
     predict_timeout_s: float,
+    members: Sequence[Any] | None = None,
 ) -> list[Path]:
+    run_members = list(members) if members is not None else list(ensemble.members)
+    if len(run_members) != len(manifests):
+        raise DistillError(
+            f"Teacher member count ({len(run_members)}) != manifest count ({len(manifests)})"
+        )
     teacher_pred_paths: list[Path] = []
-    for idx, (member, manifest) in enumerate(zip(ensemble.members, manifests, strict=True)):
+    for idx, (member, manifest) in enumerate(zip(run_members, manifests, strict=True)):
+        _, member_paths = _resolve_member_source_lab_paths(source_paths, ensemble, member)
         t_scratch = distill_scratch / f"teacher_{idx:02d}_eval_{member.eval_id:04d}"
         out_file = t_scratch / "out" / pred_filename
         cand_env_wt: Path | None = None
         if member.branch_id is not None:
-            b_wt = source_paths.branch_worktree_dir(member.branch_id)
+            b_wt = member_paths.branch_worktree_dir(member.branch_id)
             if b_wt.is_dir() and not os.path.islink(b_wt):
                 cand_env_wt = b_wt
         if (
             cand_env_wt is None
-            and source_paths.worktree_dir.is_dir()
-            and not os.path.islink(source_paths.worktree_dir)
+            and member_paths.worktree_dir.is_dir()
+            and not os.path.islink(member_paths.worktree_dir)
         ):
-            cand_env_wt = source_paths.worktree_dir
+            cand_env_wt = member_paths.worktree_dir
         _run_teacher_in_zone3(
             sandbox=sandbox,
             manifest=manifest,
@@ -1483,8 +1773,34 @@ def _run_teachers_remote(
     sandbox_sif: Path | None,
     predict_timeout_s: float,
     preacquired_lock_path: Path | None = None,
+    parallel_workers: int | None = None,
+    members: Sequence[Any] | None = None,
 ) -> list[Path]:
     from weave.lab.engine import LabDaemon
+
+    validated_parallel = _validate_parallel_workers(parallel_workers)
+    run_members = list(members) if members is not None else list(ensemble.members)
+    if len(run_members) != len(manifests):
+        raise DistillError(
+            f"Teacher member count ({len(run_members)}) != manifest count ({len(manifests)})"
+        )
+    if not run_members:
+        return []
+
+    member_keys: list[str] = []
+    is_multi_lab = False
+    for member in run_members:
+        raw_m_lab = getattr(member, "source_lab_id", None)
+        if raw_m_lab is not None:
+            m_lab_id = _validate_safe_lab_id(raw_m_lab, label="source_lab_id")
+            if m_lab_id != ensemble.lab_id:
+                is_multi_lab = True
+        else:
+            m_lab_id = ensemble.lab_id
+        member_keys.append(f"{m_lab_id}:{member.eval_id}")
+
+    eval_ids_list = [int(m.eval_id) for m in run_members]
+    has_colliding_eval_ids = len(set(eval_ids_list)) != len(eval_ids_list)
 
     daemon_kwargs: dict[str, Any] = {
         "sandbox": sandbox,
@@ -1505,24 +1821,74 @@ def _run_teachers_remote(
             gpu=gpu,
             gpu_pool=None,
         )
+
+        if validated_parallel is not None:
+            eff_parallel = validated_parallel
+        else:
+            eff_parallel = 1
+            resolve_conn = getattr(source_daemon.grader, "_resolve_connector", None)
+            if callable(resolve_conn):
+                with contextlib.suppress(Exception):
+                    conn = resolve_conn(backend)
+                    if bool(getattr(conn, "supports_parallel_replay", False)):
+                        eff_parallel = max(1, len(manifests))
+
+        keyed_replay = getattr(source_daemon.grader, "_replay_archive_manifests_on_suites", None)
         batch_replay = getattr(source_daemon.grader, "_replay_manifests_on_suites", None)
-        if callable(batch_replay):
-            preds_by_eval, _, _ = batch_replay(
-                manifests=list(manifests),
-                suite_inputs=[(suite_name, in_entrypoint, in_dir)],
-                pred_ext=pred_ext,
-                replay_scratch=distill_scratch / "remote_batch",
-                backend=backend,
-                primary_gpu=primary_gpu,
-                target_pool=target_pool,
-                acquire_timeout_s=predict_timeout_s,
-                separate_eval_vm=separate_eval_vm,
-                allow_over_budget=allow_over_budget,
-                stop_event=None,
-                on_wait_event=None,
-            )
+
+        def _call_keyed_replay() -> list[Path]:
+            assert callable(keyed_replay)
+            replay_kwargs: dict[str, Any] = {
+                "keyed_manifests": list(zip(member_keys, manifests, strict=True)),
+                "suite_inputs": [(suite_name, in_entrypoint, in_dir)],
+                "pred_ext": pred_ext,
+                "replay_scratch": distill_scratch / "remote_batch",
+                "backend": backend,
+                "primary_gpu": primary_gpu,
+                "target_pool": target_pool,
+                "acquire_timeout_s": predict_timeout_s,
+                "separate_eval_vm": separate_eval_vm,
+                "allow_over_budget": allow_over_budget,
+                "stop_event": None,
+                "on_wait_event": None,
+            }
+            if _accepts_keyword_arg(keyed_replay, "parallel_replay_workers"):
+                replay_kwargs["parallel_replay_workers"] = eff_parallel
+            preds_by_key, _, _ = keyed_replay(**replay_kwargs)
+            out_paths: list[Path] = []
+            for m_key in member_keys:
+                member_preds = preds_by_key.get(m_key)
+                if not isinstance(member_preds, Mapping) or suite_name not in member_preds:
+                    raise DistillError(
+                        f"Remote batch replay missing predictions for teacher "
+                        f"{m_key!r} suite={suite_name!r}"
+                    )
+                out_paths.append(Path(member_preds[suite_name]))
+            return out_paths
+
+        if (is_multi_lab or has_colliding_eval_ids) and callable(keyed_replay):
+            return _call_keyed_replay()
+
+        if not has_colliding_eval_ids and callable(batch_replay):
+            batch_kwargs: dict[str, Any] = {
+                "manifests": list(manifests),
+                "suite_inputs": [(suite_name, in_entrypoint, in_dir)],
+                "pred_ext": pred_ext,
+                "replay_scratch": distill_scratch / "remote_batch",
+                "backend": backend,
+                "primary_gpu": primary_gpu,
+                "target_pool": target_pool,
+                "acquire_timeout_s": predict_timeout_s,
+                "separate_eval_vm": separate_eval_vm,
+                "allow_over_budget": allow_over_budget,
+                "stop_event": None,
+                "on_wait_event": None,
+            }
+            if _accepts_keyword_arg(batch_replay, "parallel_replay_workers"):
+                batch_kwargs["parallel_replay_workers"] = eff_parallel
+            preds_by_eval, _, _ = batch_replay(**batch_kwargs)
             teacher_pred_paths: list[Path] = []
-            for member in ensemble.members:
+            for member in run_members:
                 member_preds = preds_by_eval.get(member.eval_id)
                 if not isinstance(member_preds, Mapping) or suite_name not in member_preds:
                     raise DistillError(
@@ -1532,8 +1898,11 @@ def _run_teachers_remote(
                 teacher_pred_paths.append(Path(member_preds[suite_name]))
             return teacher_pred_paths
 
+        if callable(keyed_replay):
+            return _call_keyed_replay()
+
         teacher_pred_paths = []
-        for idx, (member, manifest) in enumerate(zip(ensemble.members, manifests, strict=True)):
+        for idx, (member, manifest) in enumerate(zip(run_members, manifests, strict=True)):
             t_scratch = distill_scratch / f"teacher_{idx:02d}_eval_{member.eval_id:04d}"
             preds_map, _, _ = source_daemon.grader._replay_manifest_on_suites(
                 manifest=manifest,
@@ -1739,9 +2108,12 @@ def materialize_teacher_targets(
     allow_over_budget: bool = True,
     sandbox_sif: Path | None = None,
     predict_timeout_s: float = 1800.0,
+    prefer_oof_train_preds: bool = False,
+    parallel_workers: int | None = None,
     _preacquired_lock_path: Path | None = None,
 ) -> TeacherDistillManifest:
     """Run archived source teachers in Zone 3 / remote GPU on label-stripped public train."""
+    validated_parallel = _validate_parallel_workers(parallel_workers)
     source_paths, ensemble = _resolve_source_lab_and_ensemble(
         source,
         target_paths=target_paths,
@@ -1782,38 +2154,95 @@ def materialize_teacher_targets(
         )
 
         pred_ext = target_prepared.prediction_file_ext
-        norm_backend = backend.strip().lower() or "local"
-        if norm_backend == "local":
-            teacher_pred_paths = _run_teachers_local(
-                source_paths=source_paths,
-                ensemble=ensemble,
-                manifests=manifests,
-                in_dir=in_dir,
-                in_entrypoint=in_entrypoint,
-                pred_filename=f"train_preds{pred_ext}",
-                distill_scratch=distill_scratch,
-                sandbox=sandbox,
-                predict_timeout_s=predict_timeout_s,
-            )
+        oof_paths_by_idx: dict[int, Path] = {}
+        missing_indices: list[int] = list(range(len(ensemble.members)))
+        if prefer_oof_train_preds:
+            expected_profile_shape: tuple[int, ...] | None = None
+            if (
+                target_prepared.target_kind == TargetKind.PROFILE_1D
+                and is_windowed
+                and target_prepared.train_path.suffix.lower() == ".npz"
+            ):
+                with open_regular_nofollow(target_prepared.train_path) as handle, np.load(
+                    handle, allow_pickle=False
+                ) as zf:
+                    if "targets" in zf.files:
+                        expected_profile_shape = tuple(
+                            int(dim) for dim in np.asarray(zf["targets"]).shape
+                        )
+            missing_indices = []
+            for idx, (member, manifest) in enumerate(
+                zip(ensemble.members, manifests, strict=True)
+            ):
+                oof_cand = _find_archived_oof_train_preds(manifest, pred_ext)
+                if oof_cand is not None:
+                    oof_paths_by_idx[idx] = _validate_archived_oof_train_preds(
+                        oof_path=oof_cand,
+                        eval_id=member.eval_id,
+                        target_prepared=target_prepared,
+                        scalar_row_ids=scalar_row_ids,
+                        profile_row_id_arr=profile_row_id_arr,
+                        is_windowed=is_windowed,
+                        expected_profile_shape=expected_profile_shape,
+                    )
+                else:
+                    missing_indices.append(idx)
+
+        n_oof = len(oof_paths_by_idx)
+        train_label_mode: Literal["in_sample", "oof_mixed", "oof"]
+        if n_oof == len(ensemble.members):
+            train_label_mode = "oof"
+        elif n_oof > 0:
+            train_label_mode = "oof_mixed"
         else:
-            teacher_pred_paths = _run_teachers_remote(
-                source_paths=source_paths,
-                ensemble=ensemble,
-                manifests=manifests,
-                suite_name="distill_train",
-                in_entrypoint=in_entrypoint,
-                in_dir=in_dir,
-                pred_ext=pred_ext,
-                distill_scratch=distill_scratch,
-                backend=norm_backend,
-                gpu=gpu,
-                separate_eval_vm=separate_eval_vm,
-                allow_over_budget=allow_over_budget,
-                sandbox=sandbox,
-                sandbox_sif=sandbox_sif,
-                predict_timeout_s=predict_timeout_s,
-                preacquired_lock_path=_preacquired_lock_path,
-            )
+            train_label_mode = "in_sample"
+
+        inferred_by_idx: dict[int, Path] = {}
+        if missing_indices:
+            missing_members = [ensemble.members[i] for i in missing_indices]
+            missing_manifests = [manifests[i] for i in missing_indices]
+            norm_backend = backend.strip().lower() or "local"
+            if norm_backend == "local":
+                inferred_paths = _run_teachers_local(
+                    source_paths=source_paths,
+                    ensemble=ensemble,
+                    manifests=missing_manifests,
+                    in_dir=in_dir,
+                    in_entrypoint=in_entrypoint,
+                    pred_filename=f"train_preds{pred_ext}",
+                    distill_scratch=distill_scratch,
+                    sandbox=sandbox,
+                    predict_timeout_s=predict_timeout_s,
+                    members=missing_members,
+                )
+            else:
+                inferred_paths = _run_teachers_remote(
+                    source_paths=source_paths,
+                    ensemble=ensemble,
+                    manifests=missing_manifests,
+                    suite_name="distill_train",
+                    in_entrypoint=in_entrypoint,
+                    in_dir=in_dir,
+                    pred_ext=pred_ext,
+                    distill_scratch=distill_scratch,
+                    backend=norm_backend,
+                    gpu=gpu,
+                    separate_eval_vm=separate_eval_vm,
+                    allow_over_budget=allow_over_budget,
+                    sandbox=sandbox,
+                    sandbox_sif=sandbox_sif,
+                    predict_timeout_s=predict_timeout_s,
+                    preacquired_lock_path=_preacquired_lock_path,
+                    parallel_workers=validated_parallel,
+                    members=missing_members,
+                )
+            for idx, pred_p in zip(missing_indices, inferred_paths, strict=True):
+                inferred_by_idx[idx] = pred_p
+
+        teacher_pred_paths = [
+            oof_paths_by_idx[i] if i in oof_paths_by_idx else inferred_by_idx[i]
+            for i in range(len(ensemble.members))
+        ]
 
         # Clip unit interval for EPIC / unit-interval presets
         merged_cfg: dict[str, Any] = {}
@@ -1856,6 +2285,7 @@ def materialize_teacher_targets(
             target_columns=resolved_target_cols,
             targets_file=targets_path.name,
             targets_sha256=targets_sha256,
+            train_label_mode=train_label_mode,
             n_rows=n_rows,
             created_at=datetime.now(UTC),
         )
@@ -1896,6 +2326,7 @@ def materialize_augmented_teacher_targets(
     sandbox_sif: Path | None = None,
     predict_timeout_s: float = 1800.0,
     output_prefix: str = "teacher_aug_targets",
+    parallel_workers: int | None = None,
     _preacquired_lock_path: Path | None = None,
 ) -> TeacherDistillManifest:
     """Run verified source teachers in Zone 3 / remote GPU on an augmented unlabeled sequence pool.
@@ -1909,6 +2340,7 @@ def materialize_augmented_teacher_targets(
       `<output_prefix>_manifest.json` inside `output_dir`, updating `dataset_meta.json` if present
       without clobbering `teacher_targets_file`.
     """
+    validated_parallel = _validate_parallel_workers(parallel_workers)
     safe_prefix = _validate_output_prefix(output_prefix)
     if isinstance(extra_inputs, str) and not extra_inputs.strip():
         raise ValueError("extra_inputs must be a non-empty path")
@@ -1946,10 +2378,20 @@ def materialize_augmented_teacher_targets(
     if target_prepared is None and target_paths is not None:
         _, target_prepared_disk = _load_optional_lab_metadata(target_paths, verify_policy=True)
 
-    # Reject writing outputs inside any sealed_dir
+    # Reject writing outputs inside any sealed_dir (including cross-island source labs)
     sealed_dirs: list[Path] = [source_paths.sealed_dir]
     if target_paths is not None:
         sealed_dirs.append(target_paths.sealed_dir)
+    extra_island_prepared: list[PreparedSplitFiles] = []
+    seen_island_ids: set[str] = {ensemble.lab_id}
+    for member in ensemble.members:
+        m_lab_id, m_paths = _resolve_member_source_lab_paths(source_paths, ensemble, member)
+        if m_lab_id not in seen_island_ids:
+            seen_island_ids.add(m_lab_id)
+            sealed_dirs.append(m_paths.sealed_dir)
+            _, island_prep = _load_optional_lab_metadata(m_paths, verify_policy=True)
+            if island_prep is not None:
+                extra_island_prepared.append(island_prep)
     resolved_out_dir = out_dir.resolve()
     for sdir in sealed_dirs:
         resolved_sdir = sdir.expanduser().resolve()
@@ -1960,7 +2402,7 @@ def materialize_augmented_teacher_targets(
             )
 
     anti_leakage_prepared: list[PreparedSplitFiles] = []
-    for prep in (target_prepared, target_prepared_disk, source_prepared):
+    for prep in (target_prepared, target_prepared_disk, source_prepared, *extra_island_prepared):
         if prep is not None:
             anti_leakage_prepared.append(prep)
 
@@ -2126,6 +2568,7 @@ def materialize_augmented_teacher_targets(
                 sandbox_sif=sandbox_sif,
                 predict_timeout_s=predict_timeout_s,
                 preacquired_lock_path=_preacquired_lock_path,
+                parallel_workers=validated_parallel,
             )
 
         eff_primary_metric = (
