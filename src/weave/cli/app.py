@@ -77,7 +77,7 @@ from weave.lab.distill import (
 from weave.lab.engine import CampaignEngine, LabDaemon, amend_lab_budget
 from weave.lab.ensemble import build_diversity_ensemble, load_ensemble_spec
 from weave.lab.leases import LeaseManager
-from weave.lab.ledger import LedgerStore
+from weave.lab.ledger import LedgerStore, verify_lab_integrity
 from weave.lab.workspace import WorkspaceManager
 from weave.paths import (
     LabPaths,
@@ -1019,9 +1019,22 @@ def init_cmd(
         bool,
         typer.Option(
             "--teacher-separate-eval-vm",
-            help="Use ephemeral isolated VM(s) for remote Stage 2 teacher inference.",
+            help=(
+                "Force a dedicated ephemeral VM for remote Stage 2 teacher inference "
+                "(also automatic when --teacher-allow-over-budget is active, the default)."
+            ),
         ),
     ] = False,
+    teacher_allow_over_budget: Annotated[
+        bool,
+        typer.Option(
+            "--teacher-allow-over-budget/--no-teacher-allow-over-budget",
+            help=(
+                "Permit remote teacher inference after source lab budget exhaustion "
+                "(uses one ephemeral VM torn down after labeling; reserve floor still enforced)."
+            ),
+        ),
+    ] = True,
     teacher_timeout_s: Annotated[
         float,
         typer.Option(
@@ -1442,6 +1455,7 @@ def init_cmd(
                 backend=teacher_backend,
                 gpu=teacher_gpu,
                 separate_eval_vm=teacher_separate_eval_vm,
+                allow_over_budget=teacher_allow_over_budget,
                 sandbox_sif=eff_sif,
                 predict_timeout_s=teacher_timeout_s,
             )
@@ -1464,6 +1478,7 @@ def init_cmd(
                     backend=teacher_backend,
                     gpu=teacher_gpu,
                     separate_eval_vm=teacher_separate_eval_vm,
+                    allow_over_budget=teacher_allow_over_budget,
                     sandbox_sif=eff_sif,
                     predict_timeout_s=teacher_timeout_s,
                 )
@@ -1502,6 +1517,7 @@ def init_cmd(
             db.set_meta("teacher_manifest", teacher_manifest_payload)
         if teacher_aug_manifest_payload is not None:
             db.set_meta("teacher_aug_manifest", teacher_aug_manifest_payload)
+            db.set_meta("teacher_aug_manifests", [teacher_aug_manifest_payload])
         if staged_priors_payload:
             db.set_meta("catalog_priors", staged_priors_payload)
 
@@ -3225,9 +3241,22 @@ def distill_label_cmd(
         bool,
         typer.Option(
             "--teacher-separate-eval-vm",
-            help="Use a single ephemeral isolated VM for remote teacher inference.",
+            help=(
+                "Force a dedicated ephemeral VM for remote teacher inference "
+                "(also automatic when --teacher-allow-over-budget is active, the default)."
+            ),
         ),
     ] = False,
+    teacher_allow_over_budget: Annotated[
+        bool,
+        typer.Option(
+            "--teacher-allow-over-budget/--no-teacher-allow-over-budget",
+            help=(
+                "Permit remote teacher inference after source lab budget exhaustion "
+                "(uses one ephemeral VM torn down after labeling; reserve floor still enforced)."
+            ),
+        ),
+    ] = True,
     teacher_timeout_s: Annotated[
         float,
         typer.Option(
@@ -3288,10 +3317,36 @@ def distill_label_cmd(
             target_paths = _resolve_host_lab_paths(
                 lab_id=lab_id, lab_home=lab_home, labs_root=labs_root
             )
-            if not target_paths.policy_path.is_file():
-                raise FileNotFoundError(f"Lab policy not found at {target_paths.policy_path}")
-            with _open_regular_nofollow(target_paths.policy_path) as fh:
-                target_policy = CampaignPolicy.model_validate_json(fh.read().decode("utf-8"))
+            from weave.lab.engine import _is_daemon_lock_held, _probe_control_sock_active
+
+            daemon_lock = target_paths.run_dir / "daemon.lock"
+            control_sock = target_paths.run_dir / "control.sock"
+            if _is_daemon_lock_held(daemon_lock) or _probe_control_sock_active(control_sock):
+                raise RuntimeError(
+                    f"Cannot stage augmented teacher targets into lab "
+                    f"{target_paths.lab_home.name!r} while a daemon is actively running; "
+                    "stop the active campaign first."
+                )
+
+            verified_pol, integrity = verify_lab_integrity(target_paths)
+            if verified_pol is None or not integrity.get("policy_ok"):
+                raise RuntimeError(
+                    str(
+                        integrity.get("policy_error")
+                        or f"Invalid or tampered policy at {target_paths.policy_path}"
+                    )
+                )
+            if not integrity.get("ledger_ok"):
+                raise RuntimeError(
+                    "Refusing to stage augmented teacher targets on corrupted ledger: "
+                    f"{integrity.get('ledger_error')}"
+                )
+            if integrity.get("sanitized_ledger_ok") is False:
+                raise RuntimeError(
+                    "Refusing to stage augmented teacher targets on corrupted sanitized ledger: "
+                    f"{integrity.get('sanitized_ledger_error')}"
+                )
+            target_policy = verified_pol
             from weave.tasks.base import PreparedSplitFiles
 
             db = LabDB(target_paths.db_path)
@@ -3336,23 +3391,60 @@ def distill_label_cmd(
             backend=teacher_backend,
             gpu=teacher_gpu,
             separate_eval_vm=teacher_separate_eval_vm,
+            allow_over_budget=teacher_allow_over_budget,
             sandbox_sif=eff_sif,
             predict_timeout_s=teacher_timeout_s,
             output_prefix=output_prefix,
         )
-        if target_paths is not None and target_prepared is not None:
+        if target_paths is not None and target_prepared is not None and target_policy is not None:
+            old_dataset_sha = target_prepared.dataset_sha256
+            new_dataset_sha = hash_directory_tree(output_dir)
             refreshed = target_prepared.model_copy(
-                update={"dataset_sha256": hash_directory_tree(output_dir)}
+                update={"dataset_sha256": new_dataset_sha}
             )
             atomic_write_text(
                 target_paths.sealed_dir / "prepared_splits.json",
                 refreshed.model_dump_json(indent=2) + "\n",
                 mode=0o600,
             )
+            manifest_payload = manifest.model_dump(mode="json")
             db = LabDB(target_paths.db_path)
             try:
                 db.set_meta("prepared_splits", refreshed.model_dump(mode="json"))
-                db.set_meta("teacher_aug_manifest", manifest.model_dump(mode="json"))
+                db.set_meta("teacher_aug_manifest", manifest_payload)
+                existing_raw = db.get_meta("teacher_aug_manifests")
+                manifests_list: list[dict[str, Any]] = (
+                    [dict(item) for item in existing_raw if isinstance(item, dict)]
+                    if isinstance(existing_raw, list)
+                    else []
+                )
+                manifests_list = [
+                    item
+                    for item in manifests_list
+                    if item.get("targets_file") != manifest.targets_file
+                ]
+                manifests_list.append(manifest_payload)
+                db.set_meta("teacher_aug_manifests", manifests_list)
+                ledger = LedgerStore(target_paths, db, target_policy.feedback_mode)
+                ledger.append_event(
+                    "event",
+                    target_policy.lab_id,
+                    {
+                        "event": "augmented_teacher_targets_staged",
+                        "output_prefix": output_prefix,
+                        "source_lab_id": manifest.source_lab_id,
+                        "source_ensemble_id": manifest.source_ensemble_id,
+                        "teacher_eval_ids": list(manifest.teacher_eval_ids),
+                        "targets_file": manifest.targets_file,
+                        "targets_sha256": manifest.targets_sha256,
+                        "inputs_file": manifest.inputs_file,
+                        "inputs_sha256": manifest.inputs_sha256,
+                        "n_rows": manifest.n_rows,
+                        "old_dataset_sha256": old_dataset_sha,
+                        "new_dataset_sha256": new_dataset_sha,
+                    },
+                    isolation_tier=target_policy.isolation_tier,
+                )
             finally:
                 db.close()
     except Exception as exc:
@@ -3374,6 +3466,8 @@ def distill_label_cmd(
     table.add_row("Task", manifest.task_name)
     table.add_row("Output Dir", str(output_dir))
     table.add_row("Targets File", f"{manifest.targets_file} ({manifest.n_rows} rows)")
+    if manifest.inputs_file:
+        table.add_row("Inputs File", manifest.inputs_file)
     table.add_row("SHA-256", manifest.targets_sha256[:16] + "...")
     _console().print(table)
 

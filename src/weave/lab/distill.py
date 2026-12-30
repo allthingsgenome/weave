@@ -81,6 +81,8 @@ class TeacherDistillManifest(BaseModel):
     target_columns: list[str] = Field(min_length=1)
     targets_file: str = Field(min_length=1)
     targets_sha256: str = Field(min_length=64, max_length=64)
+    inputs_file: str | None = None
+    inputs_sha256: str | None = Field(default=None, min_length=64, max_length=64)
     n_rows: int = Field(ge=0)
     created_at: datetime = Field(default_factory=lambda: datetime.now(UTC))
 
@@ -924,6 +926,205 @@ def _weighted_mean_and_epistemic_std(
     return mean_arr, std_arr
 
 
+def _atomic_copy_file_readonly(
+    src: Path,
+    dest: Path,
+    *,
+    mode: int = 0o444,
+) -> Path:
+    """Atomically copy regular file `src` to `dest` (`O_NOFOLLOW`) with read-only permissions."""
+    if os.path.islink(dest) or os.path.islink(dest.parent):
+        raise SymlinkViolationError(f"Symlink disallowed at output path: {dest}")
+    assert_no_symlinks(src)
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path: Path | None = None
+    try:
+        with open_regular_nofollow(src) as rfh, tempfile.NamedTemporaryFile(
+            mode="wb",
+            dir=dest.parent,
+            prefix=f".{dest.name[:40]}.",
+            suffix=".tmp",
+            delete=False,
+        ) as wfh:
+            tmp_path = Path(wfh.name)
+            shutil.copyfileobj(rfh, wfh, length=1024 * 1024)
+            wfh.flush()
+            os.fsync(wfh.fileno())
+        os.chmod(tmp_path, mode)
+        os.replace(tmp_path, dest)
+        tmp_path = None
+    finally:
+        if tmp_path is not None and tmp_path.exists():
+            tmp_path.unlink(missing_ok=True)
+    return dest
+
+
+def _stage_unlabeled_augmented_inputs_readonly(
+    *,
+    in_dir: Path,
+    in_entrypoint: Path,
+    target_kind: TargetKind,
+    is_windowed: bool,
+    output_dir: Path,
+    output_prefix: str,
+) -> tuple[str, str]:
+    """Stage stripped unlabeled augmented inputs read-only (`0o444`) into `output_dir`."""
+    if target_kind == TargetKind.SCALAR:
+        dest = output_dir / f"{output_prefix}_inputs.parquet"
+        _atomic_copy_file_readonly(in_entrypoint, dest, mode=0o444)
+        return dest.name, _sha256_file_nofollow(dest)
+
+    if is_windowed:
+        dest = output_dir / f"{output_prefix}_inputs.npz"
+        _atomic_copy_file_readonly(in_entrypoint, dest, mode=0o444)
+        return dest.name, _sha256_file_nofollow(dest)
+
+    # Native profile `.init.yaml` + relative FASTA/BED files
+    dest_dir = output_dir / f"{output_prefix}_inputs"
+    if os.path.islink(dest_dir):
+        raise SymlinkViolationError(f"Symlink disallowed at output path: {dest_dir}")
+    tmp_dir = output_dir / f".{output_prefix}_inputs.{uuid.uuid4().hex[:8]}.tmp"
+    try:
+        copy_tree_nofollow(in_dir, tmp_dir)
+        for root_str, dirnames, filenames in os.walk(tmp_dir):
+            root_p = Path(root_str)
+            for fname in filenames:
+                fpath = root_p / fname
+                if not os.path.islink(fpath):
+                    os.chmod(fpath, 0o444)
+            for dname in dirnames:
+                dpath = root_p / dname
+                if not os.path.islink(dpath):
+                    os.chmod(dpath, 0o755)
+        if dest_dir.exists():
+            for root_str, dirnames, _ in os.walk(dest_dir):
+                os.chmod(root_str, 0o700)
+                for dname in dirnames:
+                    os.chmod(Path(root_str) / dname, 0o700)
+            shutil.rmtree(dest_dir)
+        os.replace(tmp_dir, dest_dir)
+    except BaseException:
+        if tmp_dir.exists():
+            shutil.rmtree(tmp_dir, ignore_errors=True)
+        raise
+
+    staged_yaml = dest_dir / in_entrypoint.name
+    return f"{dest_dir.name}/{in_entrypoint.name}", _sha256_file_nofollow(staged_yaml)
+
+
+def _audit_augmented_inputs_no_leakage(
+    *,
+    task_name: str,
+    target_kind: TargetKind,
+    is_windowed: bool,
+    in_entrypoint: Path,
+    prepared_list: Sequence[PreparedSplitFiles],
+    task_config: Mapping[str, Any] | None,
+) -> None:
+    """Fail closed if stripped augmented inputs overlap sealed val/test/OOD splits by content."""
+    matching_preps = [p for p in prepared_list if p.task_name == task_name]
+    if not matching_preps:
+        return
+
+    task_spec = get_task(task_name)
+    checked_refs: set[tuple[str, Path]] = set()
+    is_native_profile = target_kind == TargetKind.PROFILE_1D and not is_windowed
+
+    for prep in matching_preps:
+        prep_cfg: dict[str, Any] = {}
+        if isinstance(prep.metadata.get("column_mapping"), Mapping):
+            prep_cfg.update(dict(prep.metadata["column_mapping"]))
+        if isinstance(prep.metadata.get("config"), Mapping):
+            prep_cfg.update(dict(prep.metadata["config"]))
+        if task_config:
+            prep_cfg.update(dict(task_config))
+
+        # 1. Audit augmented inputs against sealed validation split
+        val_ref = prep.val_inputs_path if is_native_profile else prep.val_labels_path
+        if not val_ref.is_file() and not is_native_profile and prep.val_inputs_path.is_file():
+            val_ref = prep.val_inputs_path
+        if val_ref.is_file():
+            assert_no_symlinks(val_ref)
+            val_key = ("val", val_ref.expanduser().resolve())
+            if val_key not in checked_refs:
+                checked_refs.add(val_key)
+                if is_native_profile:
+                    if val_ref.suffix.lower() in {".yaml", ".yml"}:
+                        audit_prep = prep.model_copy(
+                            update={"train_path": in_entrypoint, "val_inputs_path": val_ref}
+                        )
+                    else:
+                        audit_prep = None
+                else:
+                    audit_prep = prep.model_copy(
+                        update={"train_path": in_entrypoint, "val_labels_path": val_ref}
+                    )
+                if audit_prep is not None:
+                    try:
+                        report = task_spec.audit_splits(audit_prep, task_config=prep_cfg)
+                    except Exception as exc:
+                        raise DistillError(
+                            "Failed anti-leakage content audit of augmented inputs against "
+                            f"sealed validation split: {exc}"
+                        ) from exc
+                    if not report.ok:
+                        raise DistillError(
+                            "Anti-leakage violation: augmented inputs overlap sealed "
+                            f"validation split ({'; '.join(report.errors)})"
+                        )
+
+        # 2. Audit augmented inputs against every sealed test / OOD suite
+        ood_candidates: list[tuple[str, Path]] = []
+        if is_native_profile:
+            ood_candidates.extend(prep.ood_inputs_paths.items())
+        else:
+            ood_candidates.extend(prep.ood_labels_paths.items())
+            for sname, spath in prep.ood_inputs_paths.items():
+                if sname not in prep.ood_labels_paths:
+                    ood_candidates.append((sname, spath))
+        for suite_name, suite_path in ood_candidates:
+            if not suite_path.is_file():
+                continue
+            assert_no_symlinks(suite_path)
+            suite_key = (f"ood:{suite_name}", suite_path.expanduser().resolve())
+            if suite_key in checked_refs:
+                continue
+            checked_refs.add(suite_key)
+
+            sfx = suite_path.suffix.lower()
+            if is_native_profile:
+                if sfx not in {".yaml", ".yml"}:
+                    continue
+                ood_prep = prep.model_copy(
+                    update={"train_path": in_entrypoint, "val_inputs_path": suite_path}
+                )
+            elif target_kind == TargetKind.PROFILE_1D:
+                if sfx != ".npz":
+                    continue
+                ood_prep = prep.model_copy(
+                    update={"train_path": in_entrypoint, "val_labels_path": suite_path}
+                )
+            else:
+                if sfx != ".parquet":
+                    continue
+                ood_prep = prep.model_copy(
+                    update={"train_path": in_entrypoint, "val_labels_path": suite_path}
+                )
+
+            try:
+                ood_report = task_spec.audit_splits(ood_prep, task_config=prep_cfg)
+            except Exception as exc:
+                raise DistillError(
+                    "Failed anti-leakage content audit of augmented inputs against sealed "
+                    f"suite {suite_name!r}: {exc}"
+                ) from exc
+            if not ood_report.ok:
+                raise DistillError(
+                    "Anti-leakage violation: augmented inputs overlap sealed suite "
+                    f"{suite_name!r} ({'; '.join(ood_report.errors)})"
+                )
+
+
 def _update_dataset_meta_if_present(
     public_train_dir: Path,
     *,
@@ -931,6 +1132,9 @@ def _update_dataset_meta_if_present(
     manifest_file: str,
     targets_key: str = "teacher_targets_file",
     manifest_key: str = "teacher_manifest_file",
+    inputs_file: str | None = None,
+    inputs_key: str | None = None,
+    pool_list_key: str | None = None,
 ) -> None:
     meta_path = public_train_dir / "dataset_meta.json"
     if os.path.islink(meta_path):
@@ -945,6 +1149,24 @@ def _update_dataset_meta_if_present(
         return
     meta_obj[targets_key] = targets_file
     meta_obj[manifest_key] = manifest_file
+    if inputs_file is not None and inputs_key is not None:
+        meta_obj[inputs_key] = inputs_file
+    if pool_list_key is not None:
+        raw_pools = meta_obj.get(pool_list_key)
+        pools: list[dict[str, str]] = (
+            [dict(p) for p in raw_pools if isinstance(p, dict)]
+            if isinstance(raw_pools, list)
+            else []
+        )
+        entry: dict[str, str] = {
+            "manifest_file": manifest_file,
+            "targets_file": targets_file,
+        }
+        if inputs_file is not None:
+            entry["inputs_file"] = inputs_file
+        pools = [p for p in pools if p.get("manifest_file") != manifest_file]
+        pools.append(entry)
+        meta_obj[pool_list_key] = pools
     atomic_write_text(
         meta_path,
         json.dumps(meta_obj, indent=2, sort_keys=True) + "\n",
@@ -1462,7 +1684,7 @@ def materialize_augmented_teacher_targets(
     source_policy, source_prepared = _load_optional_lab_metadata(source_paths, verify_policy=True)
     target_prepared_disk: PreparedSplitFiles | None = None
     if target_prepared is None and target_paths is not None:
-        _, target_prepared_disk = _load_optional_lab_metadata(target_paths, verify_policy=False)
+        _, target_prepared_disk = _load_optional_lab_metadata(target_paths, verify_policy=True)
 
     # Reject writing outputs inside any sealed_dir
     sealed_dirs: list[Path] = [source_paths.sealed_dir]
@@ -1573,6 +1795,30 @@ def materialize_augmented_teacher_targets(
             )
         )
 
+        merged_cfg: dict[str, Any] = {}
+        if source_prepared is not None and isinstance(
+            source_prepared.metadata.get("config"), Mapping
+        ):
+            merged_cfg.update(dict(source_prepared.metadata["config"]))
+        if source_policy is not None and source_policy.task_config:
+            merged_cfg.update(dict(source_policy.task_config))
+        if target_prepared is not None and isinstance(
+            target_prepared.metadata.get("config"), Mapping
+        ):
+            merged_cfg.update(dict(target_prepared.metadata["config"]))
+        if target_policy is not None and target_policy.task_config:
+            merged_cfg.update(dict(target_policy.task_config))
+
+        # Content-level fail-closed leakage check against sealed val/test/OOD BEFORE inference
+        _audit_augmented_inputs_no_leakage(
+            task_name=ensemble.task_name,
+            target_kind=target_kind,
+            is_windowed=is_windowed,
+            in_entrypoint=in_entrypoint,
+            prepared_list=anti_leakage_prepared,
+            task_config=merged_cfg,
+        )
+
         norm_backend = backend.strip().lower() or "local"
         if norm_backend == "local":
             teacher_pred_paths = _run_teachers_local(
@@ -1605,19 +1851,6 @@ def materialize_augmented_teacher_targets(
                 predict_timeout_s=predict_timeout_s,
             )
 
-        merged_cfg: dict[str, Any] = {}
-        if source_prepared is not None and isinstance(
-            source_prepared.metadata.get("config"), Mapping
-        ):
-            merged_cfg.update(dict(source_prepared.metadata["config"]))
-        if source_policy is not None and source_policy.task_config:
-            merged_cfg.update(dict(source_policy.task_config))
-        if target_prepared is not None and isinstance(
-            target_prepared.metadata.get("config"), Mapping
-        ):
-            merged_cfg.update(dict(target_prepared.metadata["config"]))
-        if target_policy is not None and target_policy.task_config:
-            merged_cfg.update(dict(target_policy.task_config))
         eff_primary_metric = (
             target_policy.primary_metric
             if target_policy is not None
@@ -1648,6 +1881,14 @@ def materialize_augmented_teacher_targets(
             output_prefix=safe_prefix,
             split_label="augmented input pool",
         )
+        staged_inputs_file, staged_inputs_sha256 = _stage_unlabeled_augmented_inputs_readonly(
+            in_dir=in_dir,
+            in_entrypoint=in_entrypoint,
+            target_kind=target_kind,
+            is_windowed=is_windowed,
+            output_dir=out_dir,
+            output_prefix=safe_prefix,
+        )
 
         targets_sha256 = _sha256_file_nofollow(targets_path)
         distill_manifest = TeacherDistillManifest(
@@ -1662,6 +1903,8 @@ def materialize_augmented_teacher_targets(
             target_columns=resolved_target_cols,
             targets_file=targets_path.name,
             targets_sha256=targets_sha256,
+            inputs_file=staged_inputs_file,
+            inputs_sha256=staged_inputs_sha256,
             n_rows=n_rows,
             created_at=datetime.now(UTC),
         )
@@ -1679,6 +1922,9 @@ def materialize_augmented_teacher_targets(
             manifest_file=manifest_path.name,
             targets_key="teacher_aug_targets_file",
             manifest_key="teacher_aug_manifest_file",
+            inputs_file=staged_inputs_file,
+            inputs_key="teacher_aug_inputs_file",
+            pool_list_key="teacher_aug_pools",
         )
         return distill_manifest
     finally:

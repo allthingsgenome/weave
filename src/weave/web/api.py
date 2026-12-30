@@ -3505,20 +3505,27 @@ async def stream_lab_events(
             finally:
                 lease_watcher.close()
 
-        close_fut = asyncio.get_running_loop().run_in_executor(None, _close_watchers)
         try:
-            await asyncio.shield(close_fut)
-        except BaseException:
-            # Under an already-cancelled task/AnyIO cancel scope, `await` raises
-            # immediately while `close_fut` stays scheduled in the executor thread
-            # to wait for any active poll lock before closing SQLite handles.
+            close_fut = asyncio.get_running_loop().run_in_executor(None, _close_watchers)
+        except RuntimeError:
+            _close_watchers()
             if sub is not None:
                 _reader, pending_writer = sub
                 pending_writer.close()
-            raise
-        if sub is not None:
-            _reader, pending_writer = sub
-            await _close_stream_writer(pending_writer)
+        else:
+            try:
+                await asyncio.shield(close_fut)
+            except BaseException:
+                # Under an already-cancelled task/AnyIO cancel scope, `await` raises
+                # immediately while `close_fut` stays scheduled in the executor thread
+                # to wait for any active poll lock before closing SQLite handles.
+                if sub is not None:
+                    _reader, pending_writer = sub
+                    pending_writer.close()
+                raise
+            if sub is not None:
+                _reader, pending_writer = sub
+                await _close_stream_writer(pending_writer)
 
 
 # ---------------------------------------------------------------------------

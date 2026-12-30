@@ -2474,7 +2474,7 @@ class PortfolioOrchestrator:
                         if not draining:
                             # Immediately refill freed slots from already-queued allocations
                             # without waiting for an active Coordinator pass to finish.
-                            submitted = _submit_available_slots(pool)
+                            _submit_available_slots(pool)
 
                             # Fail fast if all attempted workers crashed and nothing remains
                             # queued (and no Coordinator pass is active).
@@ -2498,7 +2498,6 @@ class PortfolioOrchestrator:
                                 if coord_done:
                                     dirty_slot_wake = (
                                         branch_finished_during_coord
-                                        and submitted == 0
                                         and len(in_flight) < eff_parallel
                                     )
                                     if periodic_due or dirty_slot_wake:

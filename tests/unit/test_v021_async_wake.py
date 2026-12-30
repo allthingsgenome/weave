@@ -969,3 +969,172 @@ def test_sync_mode_untouched_when_coordinator_wake_every_configured(tmp_path: Pa
 
     assert summary.stop_reason == "agent_stop"
     assert coord2_saw_slow_done[0] is True
+
+
+def test_dirty_slot_wake_fires_after_partial_coordinator_allocation(tmp_path: Path) -> None:
+    """When a branch finishes mid-turn and Coordinator fills only 1 of 2 slots, wake again."""
+    paths = LabPaths.for_lab("dirty-partial", weave_home=tmp_path / "w")
+    policy = CampaignPolicy(
+        lab_id="dirty-partial",
+        primary_metric="y.pearson_r",
+        exploration_mode=ExplorationMode.PORTFOLIO,
+        portfolio_branches=4,
+        max_parallel_branches=2,
+        portfolio_schedule=PortfolioSchedule.ASYNC,
+        max_val_evals=10,
+        max_compute_budget=20.0,
+        shared_eda_enabled=False,
+    )
+    _init_portfolio_lab(paths, policy)
+
+    coord2_started = threading.Event()
+    b2_done_during_coord2 = threading.Event()
+    coord3_woke_while_b3_running = threading.Event()
+    b3_started = threading.Event()
+    b3_release = threading.Event()
+    coord_calls: list[int] = []
+
+    def _coord_handler(ctx: AgentContext, call_num: int, _int: threading.Event) -> SessionResult:
+        assert ctx.broker_sock is not None and ctx.broker_token is not None
+        client = BrokerClient(ctx.broker_sock, ctx.broker_token, timeout_s=15.0)
+        coord_calls.append(call_num)
+        if call_num == 1:
+            _create_branch(client, "b1", round_id=1)
+            _create_branch(client, "b2", round_id=1)
+            return _ok_result(ctx, "coord", "r0")
+        if call_num == 2:
+            # Woken when b1 finished (slot 1 free, b2 still running).
+            # Hold until b2 ALSO finishes mid-turn, then allocate ONLY ONE branch (b3) so
+            # submitted==1 and len(in_flight)==1 < eff_parallel==2.
+            coord2_started.set()
+            assert b2_done_during_coord2.wait(timeout=10.0)
+            _create_branch(client, "b3", round_id=2)
+            return _ok_result(ctx, "coord", "r1_partial")
+        # call_num == 3 MUST fire immediately via dirty_slot_wake even while b3 is still held!
+        if b3_started.is_set() or not b3_release.is_set():
+            coord3_woke_while_b3_running.set()
+            b3_release.set()
+        client.call("decide", {"action": "stop", "rationale": "partial_dirty_wake_verified"})
+        return _ok_result(ctx, "coord", "r2_stop")
+
+    def _make_branch(branch_id: str) -> _CallbackAgent:
+        def _handler(ctx: AgentContext, _n: int, _int: threading.Event) -> SessionResult:
+            if branch_id == "b1":
+                return _ok_result(ctx, branch_id)
+            if branch_id == "b2":
+                assert coord2_started.wait(timeout=10.0)
+                b2_done_during_coord2.set()
+                return _ok_result(ctx, branch_id)
+            if branch_id == "b3":
+                b3_started.set()
+                assert b3_release.wait(timeout=10.0), (
+                    "Slot 2 starved: dirty_slot_wake did not fire after partial allocation"
+                )
+                return _ok_result(ctx, branch_id)
+            return _ok_result(ctx, branch_id)
+
+        return _CallbackAgent(f"branch_{branch_id}", _handler)
+
+    with LabDaemon(paths, sandbox=BwrapSandbox(use_cgroups=False)) as daemon:
+        engine = CampaignEngine(daemon)
+        summary = engine.run_research(
+            "mock",
+            coordinator_adapter=_CallbackAgent("coord", _coord_handler),
+            branch_adapter_factory=_make_branch,
+            max_parallel_branches=2,
+        )
+
+    assert summary.stop_reason == "agent_stop"
+    assert coord3_woke_while_b3_running.is_set()
+    assert len(coord_calls) >= 3
+
+
+def test_concurrent_mixed_tier_coordinator_and_branch_preserve_isolation_tiers(
+    tmp_path: Path,
+) -> None:
+    """Tier B Coordinator running concurrently with Tier A branch must not clobber branch tier."""
+    paths = LabPaths.for_lab("mixed-tier", weave_home=tmp_path / "w")
+    policy = CampaignPolicy(
+        lab_id="mixed-tier",
+        primary_metric="y.pearson_r",
+        exploration_mode=ExplorationMode.PORTFOLIO,
+        portfolio_branches=2,
+        max_parallel_branches=2,
+        portfolio_schedule=PortfolioSchedule.ASYNC,
+        coordinator_wake_every=1,
+        max_val_evals=10,
+        max_compute_budget=20.0,
+        shared_eda_enabled=False,
+    )
+    _init_portfolio_lab(paths, policy)
+
+    coord2_active = threading.Event()
+    b2_checked = threading.Event()
+    seen_tiers: dict[str, str] = {}
+
+    def _coord_handler(ctx: AgentContext, call_num: int, _int: threading.Event) -> SessionResult:
+        assert ctx.broker_sock is not None and ctx.broker_token is not None
+        client = BrokerClient(ctx.broker_sock, ctx.broker_token, timeout_s=15.0)
+        st = client.call("status", {})
+        seen_tiers[f"coord_{call_num}"] = str(st["isolation_tier"])
+        if call_num == 1:
+            _create_branch(client, "b1", round_id=1)
+            _create_branch(client, "b2", round_id=1)
+            return _ok_result(ctx, "coord", "r0")
+        if call_num == 2:
+            coord2_active.set()
+            assert b2_checked.wait(timeout=10.0)
+            return _ok_result(ctx, "coord", "r1")
+        client.call("decide", {"action": "stop", "rationale": "done"})
+        return _ok_result(ctx, "coord", "r2")
+
+    class _TierACallbackAgent(_CallbackAgent):
+        @property
+        def capabilities(self) -> AgentCapabilities:
+            return AgentCapabilities(
+                editable_transcript=False,
+                default_session_mode="continuous",
+                isolation_tier=IsolationTier.TIER_A_STRICT,
+            )
+
+    def _make_branch(branch_id: str) -> _CallbackAgent:
+        def _handler(ctx: AgentContext, _n: int, _int: threading.Event) -> SessionResult:
+            assert ctx.broker_sock is not None and ctx.broker_token is not None
+            client = BrokerClient(ctx.broker_sock, ctx.broker_token, timeout_s=15.0)
+            if branch_id == "b2":
+                assert coord2_active.wait(timeout=10.0)
+                st = client.call("status", {})
+                seen_tiers["b2_during_coord2"] = str(st["isolation_tier"])
+                client.call("decide", {"action": "discard", "rationale": "tier check"})
+                b2_checked.set()
+            return _ok_result(ctx, branch_id)
+
+        return _TierACallbackAgent(f"branch_{branch_id}", _handler)
+
+    tier_b_coord = _CallbackAgent("coord", _coord_handler)
+
+    with LabDaemon(paths, sandbox=BwrapSandbox(use_cgroups=False)) as daemon:
+        engine = CampaignEngine(daemon)
+        summary = engine.run_research(
+            "mock",
+            coordinator_adapter=tier_b_coord,
+            branch_adapter_factory=_make_branch,
+            max_parallel_branches=2,
+        )
+
+    assert summary.stop_reason in ("agent_stop", "agent_completed")
+    assert seen_tiers["coord_1"] == IsolationTier.TIER_B_EXTERNAL_OAUTH.value
+    assert seen_tiers["coord_2"] == IsolationTier.TIER_B_EXTERNAL_OAUTH.value
+    assert seen_tiers["b2_during_coord2"] == IsolationTier.TIER_A_STRICT.value
+    # Verify branch b2's ledger decision kept Tier A despite Tier B Coordinator running alongside!
+    entries = [
+        json.loads(line)
+        for line in paths.ledger_path.read_text(encoding="utf-8").splitlines()
+        if line.strip()
+    ]
+    b2_decisions = [
+        e
+        for e in entries
+        if e.get("kind") == "decision" and e.get("payload", {}).get("branch_id") == "b2"
+    ]
+    assert b2_decisions and b2_decisions[-1]["isolation_tier"] == IsolationTier.TIER_A_STRICT.value

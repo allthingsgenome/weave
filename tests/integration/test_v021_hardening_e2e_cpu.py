@@ -1,16 +1,17 @@
-"""Full local CPU (`bwrap` + `python -I`) E2E test for all 6 v0.2.1 FreeHand-safe improvements.
+"""Full local CPU (`bwrap` + `python -I`) E2E test for v0.2.1 hardening improvements.
 
-Exercises end-to-end through real CLI + Zone 1/2/3 isolation:
+Exercises end-to-end through real CLI + Zone 1/2/3 isolation (live SSE lock stress
+runs separately in `tests/unit/test_v021_web_sse_lock.py`):
 1. Async portfolio with `--coordinator-wake-every 2` + non-blocking concurrent Coordinator
    (verifying mid-wave wakeup while queue keeps slots full AND finishing branches refill
    slots while Coordinator is blocked mid-turn).
 2. `weave ensemble` + `weave eval-test --ensemble` running isolated `python -I` `"blend"` mode
    inside `_grade_worker.py` AND exact replay of `best_single_eval_id`.
 3. `weave init --teachers ... --teacher-extra-inputs <aug.parquet>` AND `weave distill-label`
-   labeling an unlabeled augmented sequence pool (stripping accidental label columns, writing
-   `0o444` mean + epistemic std, training a Stage 2 distilled student using both original train
-   + teacher-labeled augmented pool, and verifying sealed held-out test accuracy!).
-4. Concurrent `weave web` SSE polling vs teardown stress with zero crashes.
+   labeling an unlabeled augmented sequence pool (stripping accidental label columns, running
+   content-level val/test anti-leakage checks, staging `0o444` unlabeled inputs + teacher
+   mean/std + manifest directly in `/lab/data/train/`, training a sandboxed Stage 2 student
+   using ONLY `/lab/data/train/` with zero host smuggling, and verifying sealed test accuracy!).
 """
 
 from __future__ import annotations
@@ -35,8 +36,10 @@ from weave.agents.base import (
     EventCallback,
     SessionResult,
 )
+from weave.agents.prompt import build_runtime_prompt
 from weave.cli.app import app
 from weave.cli.client import BrokerClient
+from weave.lab.db import LabDB
 from weave.lab.engine import CampaignEngine, LabDaemon
 from weave.lab.ledger import verify_lab_integrity
 from weave.paths import LabPaths
@@ -191,11 +194,13 @@ train_dir = Path("/lab/data/train")
 tr_df = pd.read_parquet(train_dir / "train.parquet")
 t_df = pd.read_parquet(train_dir / "teacher_targets.parquet")
 aug_t_df = pd.read_parquet(train_dir / "teacher_aug_targets.parquet")
-aug_seq_df = pd.read_parquet("/workspace/aug_seqs_only.parquet")
+aug_seq_df = pd.read_parquet(train_dir / "teacher_aug_targets_inputs.parquet")
+assert "target" not in aug_seq_df.columns, "Decoy target column leaked into staged aug inputs!"
 
-# Verify read-only 0o444 enforcement inside Zone 3 bwrap
+# Verify read-only 0o444 enforcement inside Zone 3 bwrap for targets, inputs, and manifest
 for p in (
     train_dir / "teacher_aug_targets.parquet",
+    train_dir / "teacher_aug_targets_inputs.parquet",
     train_dir / "teacher_aug_targets_manifest.json",
 ):
     assert p.is_file(), f"Missing {p}"
@@ -532,12 +537,20 @@ def test_v021_hardening_full_local_cpu_e2e(sandbox_tmp_dir: Path) -> None:
     assert init2_data["teacher_manifest"]["n_rows"] == 60
     assert init2_data["teacher_aug_manifest"]["n_rows"] == 240
     assert init2_data["teacher_aug_manifest"]["targets_file"] == "teacher_aug_targets.parquet"
+    assert (
+        init2_data["teacher_aug_manifest"]["inputs_file"]
+        == "teacher_aug_targets_inputs.parquet"
+    )
+    assert len(init2_data["teacher_aug_manifest"]["inputs_sha256"]) == 64
 
     stage2_paths = LabPaths.for_lab("v021-stage2", weave_home=labs_root)
     aug_pq = stage2_paths.lab_home / "public" / "teacher_aug_targets.parquet"
+    aug_in_pq = stage2_paths.lab_home / "public" / "teacher_aug_targets_inputs.parquet"
     aug_mf = stage2_paths.lab_home / "public" / "teacher_aug_targets_manifest.json"
     assert stat.S_IMODE(os.lstat(aug_pq).st_mode) == 0o444
+    assert stat.S_IMODE(os.lstat(aug_in_pq).st_mode) == 0o444
     assert stat.S_IMODE(os.lstat(aug_mf).st_mode) == 0o444
+    assert "target" not in pd.read_parquet(aug_in_pq).columns
     aug_targets_df = pd.read_parquet(aug_pq)
     # Verify decoy `-9999` label was stripped (teacher mean is finite around [-2, 6], NOT -9999!)
     assert float(aug_targets_df["target__teacher_mean"].min()) > -10.0
@@ -565,10 +578,12 @@ def test_v021_hardening_full_local_cpu_e2e(sandbox_tmp_dir: Path) -> None:
     assert dl_res.exit_code == 0, dl_res.output
     dl_manifest = json.loads(dl_res.output)
     assert dl_manifest["targets_file"] == "custom_aug.parquet"
+    assert dl_manifest["inputs_file"] == "custom_aug_inputs.parquet"
     assert (standalone_out / "custom_aug.parquet").is_file()
+    assert (standalone_out / "custom_aug_inputs.parquet").is_file()
     assert (standalone_out / "custom_aug_manifest.json").is_file()
 
-    # Also test target-lab CLI `weave distill-label --lab-id` + integrity check
+    # Also test target-lab CLI `weave distill-label --lab-id` + multi-prefix & ledger integrity
     dl_lab_res = RUNNER.invoke(
         app,
         [
@@ -589,24 +604,57 @@ def test_v021_hardening_full_local_cpu_e2e(sandbox_tmp_dir: Path) -> None:
     assert dl_lab_res.exit_code == 0, dl_lab_res.output
     dl_lab_mf = json.loads(dl_lab_res.output)
     assert dl_lab_mf["targets_file"] == "extra_pool.parquet"
-    assert stat.S_IMODE(
-        os.lstat(stage2_paths.lab_home / "public" / "extra_pool.parquet").st_mode
-    ) == 0o444
+    assert dl_lab_mf["inputs_file"] == "extra_pool_inputs.parquet"
+    assert (
+        stat.S_IMODE(
+            os.lstat(stage2_paths.lab_home / "public" / "extra_pool.parquet").st_mode
+        )
+        == 0o444
+    )
+    assert (
+        stat.S_IMODE(
+            os.lstat(stage2_paths.lab_home / "public" / "extra_pool_inputs.parquet").st_mode
+        )
+        == 0o444
+    )
+    db2 = LabDB(stage2_paths.db_path)
+    try:
+        saved_pools = db2.get_meta("teacher_aug_manifests")
+    finally:
+        db2.close()
+    assert isinstance(saved_pools, list) and len(saved_pools) == 2
+    assert {p["targets_file"] for p in saved_pools} == {
+        "teacher_aug_targets.parquet",
+        "extra_pool.parquet",
+    }
+    meta2 = json.loads(
+        (stage2_paths.lab_home / "public" / "dataset_meta.json").read_text(encoding="utf-8")
+    )
+    assert len(meta2["teacher_aug_pools"]) == 2
+    ledger_lines = [
+        json.loads(line)
+        for line in stage2_paths.ledger_path.read_text(encoding="utf-8").splitlines()
+        if line.strip()
+    ]
+    assert any(
+        entry.get("payload", {}).get("event") == "augmented_teacher_targets_staged"
+        and entry.get("payload", {}).get("output_prefix") == "extra_pool"
+        for entry in ledger_lines
+    )
     pol2, int2 = verify_lab_integrity(stage2_paths)
     assert pol2 is not None
     assert int2["policy_ok"] is True, int2
     assert int2["ledger_ok"] is True, int2
 
-    # Train compact Stage 2 student using BOTH train + 4x teacher-labeled augmented pool!
+    # Train compact Stage 2 student using ONLY mounted `/lab/data/train/` (zero host smuggling!)
     student_eval_id: int | None = None
 
     def _student(ctx: AgentContext, _n: int, _ev: EventCallback | None) -> SessionResult:
         nonlocal student_eval_id
         assert ctx.broker_sock is not None and ctx.broker_token is not None
-        # Stage unlabeled augmented sequences into workspace to pair with teacher_aug_targets
-        pd.read_parquet(data["aug"])[["row_id", "sequence"]].to_parquet(
-            ctx.worktree_dir / "aug_seqs_only.parquet", index=False
-        )
+        prompt_text = build_runtime_prompt(ctx, use_host_paths=False)
+        assert len(prompt_text.split()) <= 220
+        assert "/lab/data/train/" in prompt_text and "_manifest.json" in prompt_text
         (ctx.worktree_dir / "train.py").write_text(_AUG_STUDENT_TRAIN, encoding="utf-8")
         (ctx.worktree_dir / "predict.py").write_text(_AUG_STUDENT_PREDICT, encoding="utf-8")
         client = BrokerClient(ctx.broker_sock, ctx.broker_token, timeout_s=180.0)

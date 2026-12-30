@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import math
 import os
 from collections.abc import Mapping, Sequence
@@ -54,6 +55,34 @@ def _resolve_teacher_manifest_prompt_path(
     if use_host_paths:
         return str(manifest.resolve())
     return "/lab/data/train/teacher_manifest.json"
+
+
+def _resolve_augmented_teacher_manifest_prompt_paths(
+    train_data_dir: Path | None, *, use_host_paths: bool
+) -> list[str]:
+    if train_data_dir is None:
+        return []
+    expanded_train = train_data_dir.expanduser()
+    if os.path.islink(expanded_train) or not expanded_train.is_dir():
+        return []
+    resolved_dir = expanded_train.resolve()
+    refs: list[str] = []
+    for cand in sorted(resolved_dir.glob("*_manifest.json")):
+        if cand.name == "teacher_manifest.json":
+            continue
+        if os.path.islink(cand) or not cand.is_file():
+            continue
+        try:
+            st = os.lstat(cand)
+            if st.st_size > 65536:
+                continue
+            parsed = json.loads(cand.read_text(encoding="utf-8"))
+        except (OSError, UnicodeDecodeError, json.JSONDecodeError):
+            continue
+        if not (isinstance(parsed, dict) and "targets_file" in parsed and "n_teachers" in parsed):
+            continue
+        refs.append(str(cand.resolve()) if use_host_paths else f"/lab/data/train/{cand.name}")
+    return refs
 
 
 def build_runtime_prompt(ctx: AgentContext, *, use_host_paths: bool = False) -> str:
@@ -136,6 +165,18 @@ def build_runtime_prompt(ctx: AgentContext, *, use_host_paths: bool = False) -> 
         paths_lines.append(
             f"- `{teacher_ref}` (and `teacher_targets.*`): optional training-split teacher "
             "ensemble mean & std predictions for distillation."
+        )
+    aug_refs = _resolve_augmented_teacher_manifest_prompt_paths(
+        ctx.train_data_dir, use_host_paths=use_host_paths
+    )
+    if aug_refs:
+        aug_label = (
+            f"`{aug_refs[0]}`"
+            if len(aug_refs) == 1
+            else f"`{aug_refs[0]}` (+{len(aug_refs) - 1} more)"
+        )
+        paths_lines.append(
+            f"- {aug_label} (paired `*_inputs.*`, `targets`): optional augmented teacher pool."
         )
 
     command_lines = [
@@ -425,6 +466,18 @@ def build_coordinator_prompt(
         paths_lines.append(
             f"- `{teacher_ref}` (and `teacher_targets.*`): optional training-split teacher "
             "ensemble mean & std predictions for distillation."
+        )
+    aug_refs = _resolve_augmented_teacher_manifest_prompt_paths(
+        ctx.train_data_dir, use_host_paths=use_host_paths
+    )
+    if aug_refs:
+        aug_label = (
+            f"`{aug_refs[0]}`"
+            if len(aug_refs) == 1
+            else f"`{aug_refs[0]}` (+{len(aug_refs) - 1} more)"
+        )
+        paths_lines.append(
+            f"- {aug_label} (paired `*_inputs.*`, `targets`): optional augmented teacher pool."
         )
     if shared_findings_path is not None:
         findings_ref = _format_shared_findings_path(

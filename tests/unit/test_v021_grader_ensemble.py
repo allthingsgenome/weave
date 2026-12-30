@@ -1272,3 +1272,52 @@ def test_local_zone3_replay_manifests_pruned_best_single_and_isolated_blend(
         )
     finally:
         fx.close()
+
+
+def test_grade_worker_blend_rejects_symlinked_grandparent_with_existing_child(
+    tmp_path: Path,
+) -> None:
+    """`blend` must reject `/sym_dir/existing_subdir/out.parquet` even if child exists."""
+    p1 = tmp_path / "m1.parquet"
+    pd.DataFrame({"row_id": ["r0", "r1"], "y": [1.0, 2.0]}).to_parquet(p1, index=False)
+
+    real_target = tmp_path / "real_target"
+    existing_sub = real_target / "existing_subdir"
+    existing_sub.mkdir(parents=True, exist_ok=True)
+
+    sym_dir = tmp_path / "sym_dir"
+    sym_dir.symlink_to(real_target, target_is_directory=True)
+    nested_out = sym_dir / "existing_subdir" / "blended.parquet"
+    assert nested_out.parent.exists() and not os.path.islink(nested_out.parent)
+
+    payload = {
+        "mode": "blend",
+        "pred_paths": [str(p1)],
+        "weights": [1.0],
+        "output_path": str(nested_out),
+        "target_kind": "scalar",
+        "clip_unit_interval": False,
+    }
+    req_json = tmp_path / "sym_gp_req.json"
+    out_json = tmp_path / "sym_gp_out.json"
+    req_json.write_text(json.dumps(payload), encoding="utf-8")
+    proc = subprocess.run(
+        [
+            sys.executable,
+            "-I",
+            str(_WORKTREE_GRADE_WORKER_SCRIPT),
+            "--request",
+            str(req_json),
+            "--output",
+            str(out_json),
+        ],
+        text=True,
+        capture_output=True,
+        check=False,
+        timeout=30,
+    )
+    assert proc.returncode != 0
+    err = json.loads(out_json.read_text(encoding="utf-8"))
+    assert err["ok"] is False
+    assert err["error_type"] == "SymlinkViolationError"
+    assert not (existing_sub / "blended.parquet").exists()

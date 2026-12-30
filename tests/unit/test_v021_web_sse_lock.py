@@ -522,3 +522,45 @@ async def test_web_sse_rapid_connect_disconnect_stress(
         stop_writer.set()
         writer_thread.join(timeout=5.0)
         stop_web()
+
+
+@pytest.mark.asyncio
+async def test_sse_teardown_falls_back_synchronously_when_executor_shutting_down(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """If `run_in_executor` raises RuntimeError during teardown, watchers still close safely."""
+    weave_home = tmp_path / ".weave"
+    paths = _seed_lab(weave_home, "sse-exec-shutdown")
+    closed_watchers: list[_RoDbVersionWatcher] = []
+    orig_close = _RoDbVersionWatcher.close
+
+    def _spy_close(self: _RoDbVersionWatcher) -> None:
+        closed_watchers.append(self)
+        orig_close(self)
+
+    monkeypatch.setattr(_RoDbVersionWatcher, "close", _spy_close)
+
+    async def _not_disconnected() -> bool:
+        return False
+
+    gen = stream_lab_events(
+        paths,
+        is_disconnected=_not_disconnected,
+        stop_signal=threading.Event(),
+        poll_interval_s=0.02,
+        keepalive_interval_s=60.0,
+    )
+    first_chunk = await asyncio.wait_for(anext(gen), timeout=5.0)
+    assert first_chunk.startswith(":") or first_chunk.startswith("event:")
+
+    loop = asyncio.get_running_loop()
+
+    def _raise_shutdown(*_args: Any, **_kwargs: Any) -> Any:
+        raise RuntimeError("cannot schedule new futures after shutdown")
+
+    monkeypatch.setattr(loop, "run_in_executor", _raise_shutdown)
+    await gen.aclose()
+
+    assert len(closed_watchers) == 2
+    assert all(w._closed for w in closed_watchers)

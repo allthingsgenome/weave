@@ -1260,6 +1260,8 @@ class LabDaemon(PortfolioBrokerHandler):
         self._active_adapter: AgentAdapter | None = None
         self._active_adapters: dict[str, AgentAdapter] = {}
         self._active_adapters_snapshot: tuple[AgentAdapter, ...] = ()
+        self._active_tiers: dict[str, IsolationTier] = {}
+        self._active_session_modes: dict[str, SessionMode] = {}
         self._active_isolation_tier: IsolationTier | None = None
         self._allowed_backends_override: tuple[str, ...] | None = None
         self._egress_profile_override: EgressProfile | None = None
@@ -1404,9 +1406,26 @@ class LabDaemon(PortfolioBrokerHandler):
             return min(self._baseline_max_evals_override, self.policy.baseline_max_evals)
         return self.policy.baseline_max_evals
 
-    def _current_isolation_tier(self) -> IsolationTier:
-        if self._active_isolation_tier is not None:
-            return self._active_isolation_tier
+    def _current_isolation_tier(
+        self,
+        *,
+        branch_id: str | None = None,
+        adapter_key: str | None = None,
+    ) -> IsolationTier:
+        with self._adapters_lock:
+            if adapter_key is not None and adapter_key in self._active_tiers:
+                return self._active_tiers[adapter_key]
+            if branch_id is not None:
+                b_tier = self._active_tiers.get(f"branch:{branch_id}")
+                if b_tier is not None:
+                    return b_tier
+            primary_tier = self._active_tiers.get("primary")
+            if primary_tier is not None:
+                return primary_tier
+            if self._active_isolation_tier is not None:
+                return self._active_isolation_tier
+            if branch_id is None and "coordinator" in self._active_tiers:
+                return self._active_tiers["coordinator"]
         return self.policy.isolation_tier
 
     def effective_max_parallel_branches(self) -> int:
@@ -1421,10 +1440,19 @@ class LabDaemon(PortfolioBrokerHandler):
         )
         return max(1, min(int(raw), max(1, int(policy.portfolio_branches))))
 
-    def register_active_adapter(self, key: str, adapter: AgentAdapter) -> None:
+    def register_active_adapter(
+        self,
+        key: str,
+        adapter: AgentAdapter,
+        *,
+        session_mode: SessionMode | None = None,
+    ) -> None:
         """Register an active agent adapter (single, coordinator, or branch) for clean stop."""
         with self._adapters_lock:
             self._active_adapters[key] = adapter
+            self._active_tiers[key] = adapter.capabilities.isolation_tier
+            if session_mode is not None:
+                self._active_session_modes[key] = session_mode
             self._active_adapters_snapshot = tuple(self._active_adapters.values())
 
     def unregister_active_adapter(
@@ -1435,6 +1463,8 @@ class LabDaemon(PortfolioBrokerHandler):
             existing = self._active_adapters.get(key)
             if existing is not None and (adapter is None or existing is adapter):
                 self._active_adapters.pop(key, None)
+                self._active_tiers.pop(key, None)
+                self._active_session_modes.pop(key, None)
             self._active_adapters_snapshot = tuple(self._active_adapters.values())
 
     def request_branch_stop(self, branch_id: str) -> None:
@@ -2295,7 +2325,7 @@ class LabDaemon(PortfolioBrokerHandler):
             round_id=round_id,
             episode_id=self._active_episode_id,
             turn_index=turn_index,
-            isolation_tier=isolation_tier or self._current_isolation_tier(),
+            isolation_tier=isolation_tier or self._current_isolation_tier(branch_id=branch_id),
             message=message,
             data=data or {},
         )
@@ -2683,7 +2713,7 @@ class LabDaemon(PortfolioBrokerHandler):
                     author=clean_author,
                     target_branch=clean_branch,
                     message=clean_note,
-                    isolation_tier=self._current_isolation_tier(),
+                    isolation_tier=self._current_isolation_tier(branch_id=clean_branch),
                 )
 
                 branch_desc = f" branch={clean_branch}" if clean_branch else ""
@@ -3187,7 +3217,8 @@ class LabDaemon(PortfolioBrokerHandler):
                 latest_steering_note_at = latest_dt.isoformat()
             steering_notes_path = (
                 str(self._resolve_records_dir() / "steering_notes.md")
-                if self._current_isolation_tier() == IsolationTier.TIER_B_EXTERNAL_OAUTH
+                if self._current_isolation_tier(branch_id=branch_id)
+                == IsolationTier.TIER_B_EXTERNAL_OAUTH
                 else "/lab/records/steering_notes.md"
             )
 
@@ -5894,7 +5925,7 @@ class LabDaemon(PortfolioBrokerHandler):
                 promote=promote,
                 primary_metric=self.policy.primary_metric,
                 higher_is_better=self.policy.higher_is_better,
-                isolation_tier=self._current_isolation_tier(),
+                isolation_tier=self._current_isolation_tier(branch_id=effective_branch_id),
                 branch_id=effective_branch_id,
                 round_id=active_round_id,
             )
@@ -6010,7 +6041,15 @@ class LabDaemon(PortfolioBrokerHandler):
             if verified_mirrors
             else (mirrors[-1] if mirrors else None)
         )
-        effective_tier = self._current_isolation_tier()
+        status_adapter_key = (
+            "coordinator"
+            if (auth_ctx is not None and auth_ctx.role == "coordinator")
+            else None
+        )
+        effective_tier = self._current_isolation_tier(
+            branch_id=auth_ctx.branch_id if auth_ctx is not None else None,
+            adapter_key=status_adapter_key,
+        )
         sanitized_mirror: dict[str, Any] | None = None
         if last_mirror is not None:
             mirror_local_path: str | None = last_mirror.local_path
@@ -6047,7 +6086,7 @@ class LabDaemon(PortfolioBrokerHandler):
             "higher_is_better": self.policy.higher_is_better,
             "feedback_mode": self.policy.feedback_mode.value,
             "eval_isolation_mode": self.policy.eval_isolation_mode.value,
-            "isolation_tier": self._current_isolation_tier().value,
+            "isolation_tier": effective_tier.value,
             "egress_profile": self.effective_egress_profile.value,
             "allowed_backends": list(self._effective_allowed_backends()),
             "allowed_gpus": list(self.policy.allowed_gpus),
@@ -6537,7 +6576,7 @@ class CampaignEngine:
     ) -> SessionResult:
         self.daemon.verify_integrity()
         reg_key = adapter_key or "primary"
-        self.daemon.register_active_adapter(reg_key, adapter)
+        self.daemon.register_active_adapter(reg_key, adapter, session_mode=session_mode)
         if adapter_key is None:
             self.daemon._active_adapter = adapter
             self.daemon._active_session_mode = session_mode
@@ -6546,8 +6585,6 @@ class CampaignEngine:
             with self.daemon._telemetry_lock:
                 self.daemon._session_turn_count = 0
         else:
-            self.daemon._active_session_mode = session_mode
-            self.daemon._active_isolation_tier = adapter.capabilities.isolation_tier
             if branch_id is not None:
                 with self.daemon._telemetry_lock:
                     bstate = self.daemon._branch_telemetry.setdefault(

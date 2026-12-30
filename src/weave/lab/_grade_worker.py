@@ -285,19 +285,17 @@ def _execute_request(req: dict[str, Any]) -> dict[str, Any]:
             weighted_inputs.append((pred_path, w_val))
 
         output_target = Path(raw_output_path)
-        if os.path.islink(output_target) or os.path.islink(output_target.parent):
-            raise SymlinkViolationError(
-                f"Symlink disallowed for output_path: {output_target}"
-            )
-        cur_parent = output_target.parent
-        while cur_parent != cur_parent.parent:
-            if os.path.islink(cur_parent):
+        abs_output = Path(os.path.abspath(output_target))
+        cur_path = abs_output
+        while True:
+            if os.path.islink(cur_path):
                 raise SymlinkViolationError(
-                    f"Symlink disallowed in output_path parent: {cur_parent}"
+                    f"Symlink disallowed in output_path: {cur_path}"
                 )
-            if cur_parent.exists():
+            parent = cur_path.parent
+            if parent == cur_path:
                 break
-            cur_parent = cur_parent.parent
+            cur_path = parent
 
         out_path = compute_weighted_predictions(
             weighted_inputs,

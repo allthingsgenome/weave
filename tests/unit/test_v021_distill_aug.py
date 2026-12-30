@@ -66,7 +66,7 @@ def _build_gc_at_dataframe(n_rows: int, *, seed: int, prefix: str) -> pd.DataFra
         {
             "row_id": [f"{prefix}_{i:04d}" for i in range(n_rows)],
             "sequence": seqs,
-            "feat_id": [f"f_{i % 10:02d}" for i in range(n_rows)],
+            "feat_id": [f"{prefix}_f_{i % 10:02d}" for i in range(n_rows)],
             "y": ys,
         }
     )
@@ -1206,6 +1206,236 @@ def test_remote_single_vm_batch_replay_delegation_and_fallback(
         np.testing.assert_allclose(fb_aug_df["y__teacher_mean"].to_numpy(), 0.75, atol=1e-12)
         fb_tr_df = pd.read_parquet(tgt_prep.train_path.parent / tr_fb.targets_file)
         np.testing.assert_allclose(fb_tr_df["y__teacher_mean"].to_numpy(), 0.75, atol=1e-12)
+    finally:
+        src_db.close()
+        src_gdb.close()
+
+
+@pytest.mark.skipif(not _BWRAP_AVAILABLE, reason="bwrap sandbox unavailable")
+def test_augmented_distill_stages_readonly_inputs_blocks_content_leakage_and_audits_cli(
+    sandbox_tmp_dir: Path,
+) -> None:
+    """Verify staged `*_inputs.*`, content-level val/test leak audit, prompt, & CLI guards."""
+    import fcntl
+
+    from typer.testing import CliRunner
+
+    from weave.agents.base import AgentContext
+    from weave.agents.prompt import build_coordinator_prompt, build_runtime_prompt
+    from weave.cli.app import app
+    from weave.tasks.seq2function.splits import reverse_complement
+
+    sandbox = BwrapSandbox(use_cgroups=False)
+    src_paths, _src_policy, src_prep, src_db, src_gdb = _setup_bwrap_scalar_source_lab(
+        sandbox_tmp_dir, lab_id="leak-audit-src", seed=333
+    )
+    try:
+        spec = build_diversity_ensemble(
+            src_paths,
+            method="simplex",
+            max_members=2,
+            n_cv_folds=4,
+            ensemble_id="leak-audit-ens",
+            seed=333,
+        )
+        spec_path = src_paths.ensembles_dir / f"{spec.ensemble_id}.json"
+
+        tgt_paths = LabPaths.for_lab("leak-audit-tgt", weave_home=sandbox_tmp_dir / ".weave")
+        tgt_paths.ensure_dirs(create_worktree=True)
+        raw_tgt = sandbox_tmp_dir / "raw_leak_tgt"
+        raw_tgt.mkdir(parents=True, exist_ok=True)
+        _build_gc_at_dataframe(30, seed=444, prefix="lt_tr").to_parquet(
+            raw_tgt / "train.parquet", index=False
+        )
+        _build_gc_at_dataframe(24, seed=445, prefix="lt_va").to_parquet(
+            raw_tgt / "val.parquet", index=False
+        )
+        tgt_prep = SEQ2FUNC_TASK.prepare_dataset(
+            DatasetBundle(
+                train_path=raw_tgt / "train.parquet",
+                val_path=raw_tgt / "val.parquet",
+            ),
+            public_dir=tgt_paths.lab_home / "data",
+            sealed_dir=tgt_paths.sealed_dir,
+            seed=444,
+        )
+        atomic_write_text(
+            tgt_paths.sealed_dir / "prepared_splits.json",
+            tgt_prep.model_dump_json(indent=2) + "\n",
+            mode=0o600,
+        )
+        tgt_policy = CampaignPolicy(
+            lab_id="leak-audit-tgt",
+            task_name="seq2function",
+            primary_metric="fragment_all.pearson_r",
+            feedback_mode=FeedbackMode.FULL,
+        )
+        _write_policy(tgt_paths, tgt_policy)
+        # Ensure target lab has an initialized DB + valid ledger chain for CLI audit tests
+        tgt_db = LabDB(tgt_paths.db_path)
+        try:
+            tgt_db.set_meta("prepared_splits", tgt_prep.model_dump(mode="json"))
+            LedgerStore(tgt_paths, tgt_db, tgt_policy.feedback_mode).append_event(
+                "anchor", tgt_policy.lab_id, {"trivial": {"primary_score": 0.0}}
+            )
+        finally:
+            tgt_db.close()
+
+        # 1. Content-level val leakage via copied file (different inode!) MUST fail closed!
+        val_copy = sandbox_tmp_dir / "copied_val_new_inode.parquet"
+        pd.read_parquet(tgt_prep.val_labels_path)[["row_id", "sequence"]].to_parquet(
+            val_copy, index=False
+        )
+        with pytest.raises(DistillError, match=r"Anti-leakage violation.*validation"):
+            materialize_augmented_teacher_targets(
+                source=spec_path,
+                extra_inputs=val_copy,
+                output_dir=tgt_prep.train_path.parent,
+                target_paths=tgt_paths,
+                target_policy=tgt_policy,
+                target_prepared=tgt_prep,
+                sandbox=sandbox,
+            )
+
+        # 2. Reverse-complement of a val sequence inside augmented pool MUST fail closed!
+        val_first_seq = str(pd.read_parquet(tgt_prep.val_labels_path)["sequence"].iloc[0])
+        rc_pool = _build_gc_at_dataframe(12, seed=777, prefix="rc_aug")[["row_id", "sequence"]]
+        rc_pool.loc[0, "sequence"] = reverse_complement(val_first_seq)
+        rc_pq = sandbox_tmp_dir / "rc_leaky_pool.parquet"
+        rc_pool.to_parquet(rc_pq, index=False)
+        with pytest.raises(DistillError, match=r"Anti-leakage violation.*validation"):
+            materialize_augmented_teacher_targets(
+                source=spec_path,
+                extra_inputs=rc_pq,
+                output_dir=tgt_prep.train_path.parent,
+                target_paths=tgt_paths,
+                target_policy=tgt_policy,
+                target_prepared=tgt_prep,
+                sandbox=sandbox,
+            )
+
+        # 3. Held-out test sequence inside augmented pool MUST fail closed even in standalone mode!
+        test_seq = str(
+            pd.read_parquet(src_prep.ood_labels_paths["heldout_test"])["sequence"].iloc[0]
+        )
+        test_leak_df = _build_gc_at_dataframe(10, seed=778, prefix="te_aug")[
+            ["row_id", "sequence"]
+        ]
+        test_leak_df.loc[0, "sequence"] = test_seq
+        test_leak_pq = sandbox_tmp_dir / "test_leaky_pool.parquet"
+        test_leak_df.to_parquet(test_leak_pq, index=False)
+        with pytest.raises(DistillError, match=r"Anti-leakage violation.*heldout_test"):
+            materialize_augmented_teacher_targets(
+                source=spec_path,
+                extra_inputs=test_leak_pq,
+                output_dir=sandbox_tmp_dir / "standalone_should_stay_empty",
+                sandbox=sandbox,
+            )
+
+        # 4. Clean augmented pool stages 0o444 `*_inputs.parquet` + prompt surfaces <= 220 words!
+        clean_aug = _build_gc_at_dataframe(16, seed=888, prefix="ok_aug")
+        clean_aug["target"] = -9999.0
+        clean_pq = sandbox_tmp_dir / "clean_aug.parquet"
+        clean_aug.to_parquet(clean_pq, index=False)
+
+        mf = materialize_augmented_teacher_targets(
+            source=spec_path,
+            extra_inputs=clean_pq,
+            output_dir=tgt_prep.train_path.parent,
+            target_paths=tgt_paths,
+            target_policy=tgt_policy,
+            target_prepared=tgt_prep,
+            sandbox=sandbox,
+            output_prefix="pool_a",
+        )
+        assert mf.inputs_file == "pool_a_inputs.parquet"
+        assert mf.inputs_sha256 is not None and len(mf.inputs_sha256) == 64
+        staged_in = tgt_prep.train_path.parent / "pool_a_inputs.parquet"
+        assert stat.S_IMODE(os.lstat(staged_in).st_mode) == 0o444
+        staged_df = pd.read_parquet(staged_in)
+        assert "target" not in staged_df.columns and "y" not in staged_df.columns
+        assert staged_df["row_id"].tolist() == clean_aug["row_id"].tolist()
+
+        # Verify runtime + coordinator prompts advertise augmented pool cleanly under 220 words
+        priors_dir = sandbox_tmp_dir / "priors_check"
+        priors_dir.mkdir(parents=True, exist_ok=True)
+        (priors_dir / "INDEX.md").write_text("# Priors\n", encoding="utf-8")
+        (tgt_prep.train_path.parent / "teacher_manifest.json").write_text(
+            mf.model_dump_json() + "\n", encoding="utf-8"
+        )
+        ctx = AgentContext(
+            lab_id=tgt_policy.lab_id,
+            session_mode="episodic",
+            worktree_dir=tgt_paths.worktree_dir,
+            host_state_dir=sandbox_tmp_dir / "state",
+            train_data_dir=tgt_prep.train_path.parent,
+            val_inputs_dir=tgt_prep.val_inputs_path.parent,
+            records_dir=tgt_paths.records_dir,
+            task_brief_path=tgt_paths.lab_home / "ro_docs" / "task" / "brief.md",
+            compute_docs_dir=tgt_paths.lab_home / "ro_docs" / "compute",
+            priors_dir=priors_dir,
+        )
+        rt_prompt = build_runtime_prompt(ctx, use_host_paths=False)
+        n_words = len(rt_prompt.split())
+        assert n_words <= 220, f"Prompt exceeded 220 words ({n_words})"
+        assert "/lab/data/train/pool_a_manifest.json" in rt_prompt
+        coord_prompt = build_coordinator_prompt(
+            ctx,
+            round_id=1,
+            target_branches=4,
+            max_parallel_branches=2,
+            use_host_paths=False,
+        )
+        assert "/lab/data/train/pool_a_manifest.json" in coord_prompt
+
+        # 5. CLI `weave distill-label --lab-id` blocks while daemon.lock is held and on bad policy
+        runner = CliRunner()
+        tgt_paths.run_dir.mkdir(parents=True, exist_ok=True)
+        lock_file = tgt_paths.run_dir / "daemon.lock"
+        lock_fd = os.open(lock_file, os.O_CREAT | os.O_RDWR, 0o600)
+        try:
+            fcntl.flock(lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            res_busy = runner.invoke(
+                app,
+                [
+                    "distill-label",
+                    "--teachers",
+                    str(spec_path),
+                    "--inputs",
+                    str(clean_pq),
+                    "--lab-id",
+                    tgt_policy.lab_id,
+                    "--labs-root",
+                    str(sandbox_tmp_dir / ".weave"),
+                ],
+            )
+            assert res_busy.exit_code != 0
+            assert "daemon is actively running" in res_busy.output.lower()
+        finally:
+            fcntl.flock(lock_fd, fcntl.LOCK_UN)
+            os.close(lock_fd)
+
+        # Tampering with target policy.sha256 MUST make `weave distill-label --lab-id` fail closed!
+        orig_sha = tgt_paths.policy_sha256_path.read_text(encoding="utf-8")
+        try:
+            tgt_paths.policy_sha256_path.write_text("0" * 64 + "\n", encoding="utf-8")
+            res_bad_pol = runner.invoke(
+                app,
+                [
+                    "distill-label",
+                    "--teachers",
+                    str(spec_path),
+                    "--inputs",
+                    str(clean_pq),
+                    "--lab-id",
+                    tgt_policy.lab_id,
+                    "--labs-root",
+                    str(sandbox_tmp_dir / ".weave"),
+                ],
+            )
+            assert res_bad_pol.exit_code != 0
+        finally:
+            tgt_paths.policy_sha256_path.write_text(orig_sha, encoding="utf-8")
     finally:
         src_db.close()
         src_gdb.close()
