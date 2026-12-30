@@ -20,9 +20,11 @@ EXPECTED_WHEEL_ASSETS: tuple[str, ...] = (
     "weave/web/static/training_view.js",
     "weave/web/static/weave-icon.png",
     "weave/web/static/weave-logo-dark.png",
-    # 3 connector docs
+    # 5 connector docs
     "weave/connectors/docs/README.md",
     "weave/connectors/docs/colab.md",
+    "weave/connectors/docs/local_gpu.md",
+    "weave/connectors/docs/slurm.md",
     "weave/connectors/docs/ssh.md",
     # 2 task briefs
     "weave/tasks/seq2function/brief.md",
@@ -69,7 +71,7 @@ def test_wheel_packages_all_runtime_assets_and_license_metadata(tmp_path: Path) 
     assert len(wheels) == 1, f"Expected exactly 1 wheel in {wheel_dir}, found {wheels}"
     wheel_path = wheels[0]
 
-    assert len(EXPECTED_WHEEL_ASSETS) == 14
+    assert len(EXPECTED_WHEEL_ASSETS) == 16
     with zipfile.ZipFile(wheel_path, "r") as zf:
         members = set(zf.namelist())
         missing = [asset for asset in EXPECTED_WHEEL_ASSETS if asset not in members]

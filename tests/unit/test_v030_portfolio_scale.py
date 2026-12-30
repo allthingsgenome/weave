@@ -1511,3 +1511,198 @@ def test_build_multi_lab_diversity_ensemble_colliding_eval_ids_and_fail_closed_c
     island_bad_pol.policy_sha256_path.write_text("0" * 64 + "  policy.json\n", encoding="utf-8")
     with pytest.raises(EnsembleError, match="integrity check failed"):
         build_multi_lab_diversity_ensemble([island_a_paths, island_bad_pol], persist=False)
+
+
+# ---------------------------------------------------------------------------
+# 6. N-M1: Sprint `max_turns` exit rolls back dirty tracked edits cleanly
+# ---------------------------------------------------------------------------
+
+
+def test_sprint_max_turns_exit_rolls_back_dirty_tracked_edits(tmp_path: Path) -> None:
+    """When a sprint branch hits `max_turns` with uncommitted tracked changes and no decision,
+    `_run_branch_round` rolls back the dirty edit cleanly and logs `max_turns/dirty_exit`.
+    """
+    paths = LabPaths.for_lab("mt1", weave_home=tmp_path / "w")
+    policy = CampaignPolicy(
+        lab_id="mt1",
+        exploration_mode=ExplorationMode.PORTFOLIO,
+        portfolio_branches=2,
+        max_parallel_branches=1,
+        max_val_evals=10,
+    )
+    _init_portfolio_lab(paths, policy)
+
+    def _coord_handler(ctx: AgentContext, call_num: int, _stop: threading.Event) -> SessionResult:
+        assert ctx.broker_sock is not None and ctx.broker_token is not None
+        client = BrokerClient(ctx.broker_sock, ctx.broker_token)
+        if call_num == 1:
+            client.call(
+                "portfolio",
+                {
+                    "action": "create_branch",
+                    "branch_id": "b_mt_status",
+                    "display_name": "MaxTurns Status Branch",
+                    "architecture_family": "cnn",
+                    "budget_cap": 0.0,
+                    "eval_cap": 2,
+                    "max_turns": 3,
+                },
+            )
+            client.call(
+                "portfolio",
+                {
+                    "action": "create_branch",
+                    "branch_id": "b_mt_count",
+                    "display_name": "MaxTurns Count Branch",
+                    "architecture_family": "ssm",
+                    "budget_cap": 0.0,
+                    "eval_cap": 2,
+                    "max_turns": 3,
+                },
+            )
+            return _ok_result(ctx, "coord")
+        client.call("decide", {"action": "stop", "rationale": "done"})
+        return _ok_result(ctx, "coord")
+
+    def _make_branch_agent(branch_id: str) -> _CallbackAgent:
+        if branch_id == "b_mt_status":
+            def _h_status(
+                ctx: AgentContext, _call_num: int, _stop: threading.Event
+            ) -> SessionResult:
+                (ctx.worktree_dir / "train.py").write_text(
+                    "print('dirty edit on max_turns status')\n", encoding="utf-8"
+                )
+                return _ok_result(ctx, "branch-b_mt_status", status="max_turns", turns=3)
+
+            return _CallbackAgent("branch-b_mt_status", _h_status, session_mode="continuous")
+
+        def _h_count(
+            ctx: AgentContext, call_num: int, _stop: threading.Event
+        ) -> SessionResult:
+            if call_num == 1:
+                (ctx.worktree_dir / "scratch_note.txt").write_text("ep1\n", encoding="utf-8")
+                return _ok_result(ctx, "branch-b_mt_count", status="completed", turns=1)
+            (ctx.worktree_dir / "train.py").write_text(
+                "print('dirty edit on round_turns_used >= max_turns')\n", encoding="utf-8"
+            )
+            return _ok_result(ctx, "branch-b_mt_count", status="completed", turns=2)
+
+        return _CallbackAgent("branch-b_mt_count", _h_count, session_mode="episodic")
+
+    daemon = LabDaemon(paths, sandbox=BwrapSandbox(use_cgroups=False))
+    engine = CampaignEngine(daemon)
+    summary = engine.run_research(
+        "coord",
+        coordinator_adapter=_CallbackAgent("coord", _coord_handler, session_mode="continuous"),
+        branch_adapter_factory=_make_branch_agent,
+        max_parallel_branches=1,
+    )
+    assert summary.stop_reason == "agent_stop"
+
+    # Both branch worktrees MUST have their dirty tracked edits rolled back to starter commit.
+    for bid in ("b_mt_status", "b_mt_count"):
+        b_wt = paths.branch_worktree_dir(bid)
+        assert (b_wt / "train.py").read_text(encoding="utf-8") == "print('starter')\n"
+        assert engine._has_uncommitted_tracked_changes(worktree_dir=b_wt) is False
+
+    # Ledger must record `crash` events with `reason="max_turns/dirty_exit"` for both branches.
+    crash_entries = [
+        json.loads(line)
+        for line in paths.ledger_path.read_text(encoding="utf-8").splitlines()
+        if line.strip()
+    ]
+    mt_crashes = [
+        e["payload"]
+        for e in crash_entries
+        if e.get("kind") == "crash"
+        and e.get("payload", {}).get("reason") == "max_turns/dirty_exit"
+    ]
+    assert {p["branch_id"] for p in mt_crashes} == {"b_mt_status", "b_mt_count"}
+    assert all(p.get("rollback_commit") for p in mt_crashes)
+
+    _, integrity = verify_lab_integrity(paths)
+    assert integrity["policy_ok"] is True
+    assert integrity["ledger_ok"] is True
+
+
+# ---------------------------------------------------------------------------
+# 7. N-L4: CLI `weave ensemble --labs` ignores CWD `./<lab_id>/policy.json` shadowing
+# ---------------------------------------------------------------------------
+
+
+def test_cli_ensemble_labs_ignores_cwd_shadowing_for_bare_lab_ids(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Bare `--labs island-a,island-b` resolves strictly via `LabPaths.for_lab`, never shadowed
+    by an unrelated `./island-a/policy.json` or `./island-b` symlink in CWD.
+    """
+    from typer.testing import CliRunner
+
+    from weave.cli.app import app
+
+    rng = np.random.default_rng(77)
+    n_rows = 40
+    alphabet = np.array(list("ACGT"))
+    seqs = ["".join(rng.choice(alphabet, size=24).tolist()) for _ in range(n_rows)]
+    y_true = np.sin(np.linspace(0.0, 4.0 * math.pi, n_rows))
+    val_df = pd.DataFrame(
+        {
+            "row_id": [f"v{i:04d}" for i in range(n_rows)],
+            "sequence": seqs,
+            "feat_id": [f"f{i % 5}" for i in range(n_rows)],
+            "y": y_true.astype(np.float64),
+        }
+    )
+
+    weave_home = tmp_path / ".weave"
+    island_a, pol_a, _ = _make_verified_island_lab(tmp_path, lab_id="island-a", val_df=val_df)
+    island_b, pol_b, _ = _make_verified_island_lab(tmp_path, lab_id="island-b", val_df=val_df)
+    _record_verified_island_eval(
+        island_a, pol_a, eval_id=1, val_df=val_df, y_pred=y_true + 0.2, branch_id="b1"
+    )
+    _record_verified_island_eval(
+        island_b, pol_b, eval_id=1, val_df=val_df, y_pred=y_true - 0.2, branch_id="b1"
+    )
+
+    # Create unrelated CWD containing a decoy `./island-a/policy.json` and symlink `./island-b`.
+    shadow_cwd = tmp_path / "unrelated_cwd"
+    (shadow_cwd / "island-a").mkdir(parents=True, exist_ok=True)
+    (shadow_cwd / "island-a" / "policy.json").write_text('{"decoy": true}\n', encoding="utf-8")
+    (shadow_cwd / "island-b").symlink_to(tmp_path / "nonexistent_target")
+
+    monkeypatch.chdir(shadow_cwd)
+    runner = CliRunner()
+    res = runner.invoke(
+        app,
+        [
+            "ensemble",
+            "--labs",
+            "island-a,island-b",
+            "--labs-root",
+            str(weave_home),
+            "--method",
+            "equal",
+            "--json",
+        ],
+    )
+    assert res.exit_code == 0, res.output
+    payload = json.loads(res.output)
+    assert payload["source_lab_ids"] == ["island-a", "island-b"]
+
+    # Explicit relative path `./island-a` IS treated as a path and rejected for escaping labs_root.
+    res_rel = runner.invoke(
+        app,
+        [
+            "ensemble",
+            "--labs",
+            "./island-a,island-b",
+            "--labs-root",
+            str(weave_home),
+            "--method",
+            "equal",
+            "--json",
+        ],
+    )
+    assert res_rel.exit_code != 0
+    assert "must reside directly under" in " ".join(res_rel.output.split())

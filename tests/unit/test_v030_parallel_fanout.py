@@ -44,21 +44,36 @@ from weave.lab.distill import (
     materialize_augmented_teacher_targets,
     materialize_teacher_targets,
 )
-from weave.lab.ensemble import EnsembleMemberSpec, EnsembleSpec
+from weave.lab.ensemble import (
+    EnsembleError,
+    EnsembleMemberSpec,
+    EnsembleSpec,
+    build_diversity_ensemble,
+    build_multi_lab_diversity_ensemble,
+)
 from weave.lab.grader import (
     BlindedGrader,
     GraderError,
     PredictionExecutionError,
+    load_verified_archive_manifest,
 )
 from weave.lab.leases import LeaseManager
 from weave.lab.ledger import LedgerStore
 from weave.lab.workspace import EvalArchiveManifest, WorkspaceManager
-from weave.paths import LabPaths, SymlinkViolationError, atomic_write_text, hash_directory_tree
+from weave.paths import (
+    LabPaths,
+    PathContainmentError,
+    SymlinkViolationError,
+    atomic_write_text,
+    hash_directory_tree,
+)
 from weave.sandbox import BwrapSandbox
 from weave.tasks.base import DatasetBundle, PreparedSplitFiles
 from weave.tasks.seq2function import TASK as SEQ2FUNC_TASK
 from weave.types import (
     CampaignPolicy,
+    EgressProfile,
+    EvalReceipt,
     FeedbackMode,
     LeaseState,
     ResourceSpec,
@@ -264,6 +279,8 @@ class _MockClusterReplayConnector:
     cleaned_pgid_leases: list[str] = field(default_factory=list)
     prepared_eval_dirs: list[tuple[str, str]] = field(default_factory=list)
     removed_eval_dirs: list[tuple[str, str]] = field(default_factory=list)
+    submitted_jobs: list[JobSpec] = field(default_factory=list)
+    staged_remote_paths: list[str] = field(default_factory=list)
     max_concurrent_leases: int = 0
     max_concurrent_submits: int = 0
     _active_submits: int = 0
@@ -353,6 +370,8 @@ class _MockClusterReplayConnector:
         exclude_dirs: frozenset[str] = frozenset(),
     ) -> StageManifest:
         _ = (handle, cache_sha256, exclude_dirs)
+        with self._lock:
+            self.staged_remote_paths.append(remote_dst)
         dst = self._map_remote(remote_dst)
         if local_src.is_file():
             dst.parent.mkdir(parents=True, exist_ok=True)
@@ -378,6 +397,7 @@ class _MockClusterReplayConnector:
 
     def submit(self, handle: WorkerHandle, job: JobSpec) -> JobRef:
         with self._lock:
+            self.submitted_jobs.append(job)
             self._active_submits += 1
             if self._active_submits > self.max_concurrent_submits:
                 self.max_concurrent_submits = self._active_submits
@@ -1578,3 +1598,340 @@ def test_distill_augmented_parallel_remote_fanout_and_cross_island(
             fx_island_b.close()
     finally:
         src_fx.close()
+
+
+# ---------------------------------------------------------------------------
+# 6. N-H2: Offline cluster replay (`slurm`/`local_gpu`) skips `_weave_env_run.py`
+# ---------------------------------------------------------------------------
+
+
+def test_offline_cluster_eval_skips_env_bootstrap_while_online_vm_uses_it(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Offline `slurm`/`local_gpu` replay skips `_weave_env_run.py` even with lockfiles;
+    online `colab` replay retains `_weave_env_run.py` env bootstrapping.
+    """
+    slurm_conn = _MockClusterReplayConnector(
+        remote_root=tmp_path / "remote_nh2_slurm",
+        backend_name="slurm",
+        supports_parallel_replay=True,
+    )
+    local_gpu_conn = _MockClusterReplayConnector(
+        remote_root=tmp_path / "remote_nh2_local_gpu",
+        backend_name="local_gpu",
+        supports_parallel_replay=True,
+    )
+    colab_conn = _MockClusterReplayConnector(
+        remote_root=tmp_path / "remote_nh2_colab",
+        backend_name="colab",
+        supports_parallel_replay=False,
+        burn_rate_per_hr=1.0,
+    )
+
+    fx = _create_cluster_lab_fixture(
+        tmp_path,
+        lab_id="nh2-offline-eval",
+        model_cfgs=[
+            {"w_gc": 3.0, "w_aa": 4.0, "w_cg": -2.0, "_val_score": 0.99},
+            {"w_gc": 3.0, "w_aa": 4.0, "w_cg": -2.0, "_val_score": 0.99},
+        ],
+        connectors={
+            "slurm": slurm_conn,
+            "local_gpu": local_gpu_conn,
+            "colab": colab_conn,
+        },
+        seed=707,
+    )
+    try:
+        _spy_grade_worker(monkeypatch, fx.grader)
+
+        # Eval 1 has unresolvable requirements.txt + pixi.toml + pixi.lock:
+        # invoking `_weave_env_run.py` under `--network=none` would attempt online install and fail!
+        m1 = fx.manifests[1]
+        m1.env_dir.mkdir(parents=True, exist_ok=True)
+        (m1.env_dir / "requirements.txt").write_text(
+            "nonexistent-offline-only-pkg==9.9.9\n", encoding="utf-8"
+        )
+        (m1.env_dir / "pixi.toml").write_text(
+            '[workspace]\nname = "offline-test"\n', encoding="utf-8"
+        )
+        (m1.env_dir / "pixi.lock").write_text("version: 6\n", encoding="utf-8")
+        env1_sha = hash_directory_tree(m1.env_dir)
+        m1_updated = m1.model_copy(
+            update={
+                "env_files": {
+                    "requirements.txt": hashlib.sha256(
+                        (m1.env_dir / "requirements.txt").read_bytes()
+                    ).hexdigest(),
+                    "pixi.toml": hashlib.sha256(
+                        (m1.env_dir / "pixi.toml").read_bytes()
+                    ).hexdigest(),
+                    "pixi.lock": hashlib.sha256(
+                        (m1.env_dir / "pixi.lock").read_bytes()
+                    ).hexdigest(),
+                },
+                "env_sha256": env1_sha,
+            }
+        )
+        m1_json = m1.archive_dir / "manifest.json"
+        m1_json.chmod(0o600)
+        atomic_write_text(m1_json, m1_updated.model_dump_json(indent=2) + "\n", mode=0o444)
+
+        # Eval 2 has a satisfied requirements.txt so online `colab` bootstrap succeeds locally.
+        m2 = fx.manifests[2]
+        m2.env_dir.mkdir(parents=True, exist_ok=True)
+        (m2.env_dir / "requirements.txt").write_text("# already satisfied\n", encoding="utf-8")
+        env2_sha = hash_directory_tree(m2.env_dir)
+        m2_updated = m2.model_copy(
+            update={
+                "env_files": {
+                    "requirements.txt": hashlib.sha256(
+                        (m2.env_dir / "requirements.txt").read_bytes()
+                    ).hexdigest(),
+                },
+                "env_sha256": env2_sha,
+            }
+        )
+        m2_json = m2.archive_dir / "manifest.json"
+        m2_json.chmod(0o600)
+        atomic_write_text(m2_json, m2_updated.model_dump_json(indent=2) + "\n", mode=0o444)
+
+        suites = {"heldout_test": fx.prepared.ood_inputs_paths["heldout_test"]}
+
+        spec1 = _make_signed_spec(
+            ensemble_id="ens-nh2-offline",
+            lab_id=fx.policy.lab_id,
+            members=[fx.member_specs[1].model_copy(update={"weight": 1.0})],
+            best_single_eval_id=1,
+            method="equal",
+        )
+        for backend_name, conn in (("slurm", slurm_conn), ("local_gpu", local_gpu_conn)):
+            res = fx.grader.run_sealed_ensemble_test(
+                spec1,
+                suites,
+                backend=backend_name,
+                gpu="H100" if backend_name == "slurm" else "L4",
+                allow_over_budget=True,
+            )
+            assert res["suites"]["heldout_test"]["primary_score"] > 0.999
+            assert len(conn.submitted_jobs) == 1
+            job = conn.submitted_jobs[0]
+            assert job.network_none is True
+            assert job.cmd[0] == "python3"
+            assert job.cmd[1].endswith("/predict.py")
+            assert not any("_weave_env_run.py" in tok for tok in job.cmd)
+            assert not any(p.endswith("/_weave_env_run.py") for p in conn.staged_remote_paths)
+            assert not any(p.endswith("/env") for p in conn.staged_remote_paths)
+
+        # Online `colab` VM MUST still stage and invoke `_weave_env_run.py` with network_none=False.
+        spec2 = _make_signed_spec(
+            ensemble_id="ens-nh2-online",
+            lab_id=fx.policy.lab_id,
+            members=[fx.member_specs[2].model_copy(update={"weight": 1.0})],
+            best_single_eval_id=2,
+            method="equal",
+        )
+        res_colab = fx.grader.run_sealed_ensemble_test(
+            spec2,
+            suites,
+            backend="colab",
+            gpu="L4",
+            separate_eval_vm=True,
+            allow_over_budget=True,
+        )
+        assert res_colab["suites"]["heldout_test"]["primary_score"] > 0.999
+        assert len(colab_conn.submitted_jobs) == 1
+        colab_job = colab_conn.submitted_jobs[0]
+        assert colab_job.network_none is False
+        assert colab_job.cmd[0] == "python3"
+        assert colab_job.cmd[1].endswith("/_weave_env_run.py")
+        assert any(p.endswith("/_weave_env_run.py") for p in colab_conn.staged_remote_paths)
+        assert any(p.endswith("/env") for p in colab_conn.staged_remote_paths)
+    finally:
+        fx.close()
+
+
+# ---------------------------------------------------------------------------
+# 7. N-M3: `manifest.checkpoint_dir = None` tamper bypass & `eval_dir` containment
+# ---------------------------------------------------------------------------
+
+
+def test_archive_manifest_checkpoint_null_bypass_and_containment_rejected(
+    tmp_path: Path,
+) -> None:
+    """Reject `checkpoint_dir=None` with valid `checkpoint_sha256` (and vice versa) and
+    out-of-`eval_dir` paths in both `load_verified_archive_manifest` and
+    `build_diversity_ensemble` / `build_multi_lab_diversity_ensemble`.
+    """
+    fx = _create_cluster_lab_fixture(
+        tmp_path,
+        lab_id="nm3-manifest-check",
+        model_cfgs=[{"w_gc": 3.0, "w_aa": 4.0, "w_cg": -2.0}],
+        seed=808,
+    )
+    try:
+        m1 = fx.manifests[1]
+        assert m1.checkpoint_dir is not None
+        assert m1.checkpoint_sha256 is not None
+
+        val_df = pd.read_parquet(fx.prepared.val_labels_path)
+        ev_dir = fx.paths.archive_dir / "eval_0001"
+        pd.DataFrame(
+            {"row_id": val_df["row_id"].tolist(), "y": val_df["y"].to_numpy(dtype=np.float64)}
+        ).to_parquet(ev_dir / "val_preds_unpermuted.parquet", index=False)
+
+        fx.grader.ledger.append_eval(
+            EvalReceipt(
+                eval_id=1,
+                lab_id=fx.policy.lab_id,
+                branch_id="b1",
+                round_id=1,
+                phase="research",
+                primary_metric=fx.policy.primary_metric,
+                higher_is_better=True,
+                primary_score=0.99,
+                feedback_mode=FeedbackMode.FULL,
+                redacted=False,
+                git_commit=m1.git_commit,
+                code_tree_sha256=m1.code_tree_sha256,
+                checkpoint_sha256=m1.checkpoint_sha256,
+            )
+        )
+
+        # Baseline passes in grader loader, single-lab ensemble, and multi-lab ensemble.
+        assert load_verified_archive_manifest(fx.paths, 1).eval_id == 1
+        assert build_diversity_ensemble(fx.paths, method="equal", persist=False).members
+        assert build_multi_lab_diversity_ensemble([fx.paths], persist=False).members
+
+        manifest_path = ev_dir / "manifest.json"
+        orig_raw = json.loads(manifest_path.read_text(encoding="utf-8"))
+
+        def _write_manifest(data: dict[str, Any]) -> None:
+            manifest_path.chmod(0o600)
+            atomic_write_text(manifest_path, json.dumps(data, indent=2) + "\n", mode=0o600)
+
+        # Attack 1: checkpoint_dir=None while checkpoint_sha256 remains valid!
+        _write_manifest({**orig_raw, "checkpoint_dir": None})
+        with pytest.raises(GraderError, match="checkpoint_dir and checkpoint_sha256"):
+            load_verified_archive_manifest(fx.paths, 1)
+        with pytest.raises(EnsembleError, match="checkpoint_dir and checkpoint_sha256"):
+            build_diversity_ensemble(fx.paths, method="equal", persist=False)
+        with pytest.raises(EnsembleError, match="checkpoint_dir and checkpoint_sha256"):
+            build_multi_lab_diversity_ensemble([fx.paths], persist=False)
+
+        # Attack 2: checkpoint_dir set while checkpoint_sha256=None!
+        _write_manifest({**orig_raw, "checkpoint_sha256": None})
+        with pytest.raises(GraderError, match="checkpoint_dir and checkpoint_sha256"):
+            load_verified_archive_manifest(fx.paths, 1)
+        with pytest.raises(EnsembleError, match="checkpoint_dir and checkpoint_sha256"):
+            build_diversity_ensemble(fx.paths, method="equal", persist=False)
+
+        # Attack 3: both checkpoint_dir=None and checkpoint_sha256=None while ledger has digest!
+        _write_manifest({**orig_raw, "checkpoint_dir": None, "checkpoint_sha256": None})
+        with pytest.raises(EnsembleError, match="checkpoint_dir is null"):
+            build_diversity_ensemble(fx.paths, method="equal", persist=False)
+
+        # Attack 4: eval_dir containment escapes (even with identical SHA-256 trees!)
+        ext_root = tmp_path / "outside_eval_dir"
+        ext_code = ext_root / "code_snapshot"
+        ext_ckpt = ext_root / "checkpoint"
+        ext_env = ext_root / "env"
+        shutil.copytree(m1.code_snapshot_dir, ext_code)
+        shutil.copytree(m1.checkpoint_dir, ext_ckpt)
+        shutil.copytree(m1.env_dir, ext_env)
+
+        _write_manifest({**orig_raw, "code_snapshot_dir": str(ext_code)})
+        with pytest.raises(PathContainmentError):
+            load_verified_archive_manifest(fx.paths, 1)
+        with pytest.raises(PathContainmentError):
+            build_diversity_ensemble(fx.paths, method="equal", persist=False)
+
+        _write_manifest({**orig_raw, "checkpoint_dir": str(ext_ckpt)})
+        with pytest.raises(PathContainmentError):
+            load_verified_archive_manifest(fx.paths, 1)
+        with pytest.raises(PathContainmentError):
+            build_diversity_ensemble(fx.paths, method="equal", persist=False)
+
+        _write_manifest({**orig_raw, "env_dir": str(ext_env), "env_sha256": None})
+        with pytest.raises(PathContainmentError):
+            load_verified_archive_manifest(fx.paths, 1)
+        with pytest.raises(PathContainmentError):
+            build_diversity_ensemble(fx.paths, method="equal", persist=False)
+    finally:
+        fx.close()
+
+
+# ---------------------------------------------------------------------------
+# 8. N-M2: Slurm training job spec honors `EgressProfile.OFFLINE`
+# ---------------------------------------------------------------------------
+
+
+def test_slurm_training_job_spec_honors_offline_egress_profile(tmp_path: Path) -> None:
+    """`LabDaemon._build_exec_job_spec` sets `network_none=True` for Slurm under OFFLINE."""
+    from weave.lab.engine import LabDaemon
+
+    for idx, (egress, expected_slurm_net_none) in enumerate(
+        (
+            (EgressProfile.OFFLINE, True),
+            (EgressProfile.PACKAGES_ONLY, False),
+        )
+    ):
+        lab_id = f"sl{idx}"
+        paths = LabPaths.for_lab(lab_id, weave_home=tmp_path / "w")
+        paths.ensure_dirs(create_worktree=True)
+        policy = CampaignPolicy(
+            lab_id=lab_id,
+            task_name="seq2function",
+            allowed_backends=["local", "slurm", "colab"],
+            allowed_gpus=["H100", "L4"],
+            allow_high_burn=True,
+            egress_profile=egress,
+        )
+        _write_policy(paths, policy)
+        with LabDB(paths.db_path) as db:
+            ws = WorkspaceManager(paths, lab_id=lab_id, db=db)
+            ws.init_greenfield({"train.py": "print('ok')\n"})
+
+        slurm_conn = _MockClusterReplayConnector(
+            remote_root=tmp_path / f"rem_slurm_{egress.value}",
+            backend_name="slurm",
+        )
+        colab_conn = _MockClusterReplayConnector(
+            remote_root=tmp_path / f"rem_colab_{egress.value}",
+            backend_name="colab",
+        )
+        with LabDaemon(paths, sandbox=BwrapSandbox(use_cgroups=False)) as daemon:
+            slurm_handle = slurm_conn.provision(
+                ResourceSpec(backend="slurm", gpu="H100"), lease_id=f"sl-{egress.value}"
+            )
+            slurm_job = daemon._build_exec_job_spec(
+                job_id=f"job-sl-{egress.value}",
+                cmd=["python3", "train.py"],
+                params={},
+                backend="slurm",
+                detach=False,
+                connector=slurm_conn,
+                handle=slurm_handle,
+                prepared=None,
+                resolved_uploads=[],
+                remote_ckpt_dir=None,
+            )
+            assert slurm_job.network_none is expected_slurm_net_none
+
+            colab_handle = colab_conn.provision(
+                ResourceSpec(backend="colab", gpu="L4"), lease_id=f"co-{egress.value}"
+            )
+            colab_job = daemon._build_exec_job_spec(
+                job_id=f"job-co-{egress.value}",
+                cmd=["python3", "train.py"],
+                params={},
+                backend="colab",
+                detach=False,
+                connector=colab_conn,
+                handle=colab_handle,
+                prepared=None,
+                resolved_uploads=[],
+                remote_ckpt_dir=None,
+            )
+            assert colab_job.network_none is False

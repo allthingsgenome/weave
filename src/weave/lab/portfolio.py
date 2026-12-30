@@ -2159,6 +2159,38 @@ class PortfolioOrchestrator:
                         res.status == "max_turns"
                         or round_turns_used >= int(cur_alloc.max_turns)
                     ):
+                        decisions_on_max_turns = len(
+                            self.daemon.db.list_decisions(branch_id=branch_id)
+                        )
+                        if decisions_on_max_turns == decisions_before and (
+                            self.engine._has_uncommitted_tracked_changes(worktree_dir=branch_wt)
+                        ):
+                            rollback_sha = branch_ws.rollback_dirty_exit()
+                            max_turns_payload = {
+                                "reason": "max_turns/dirty_exit",
+                                "branch_id": branch_id,
+                                "round_id": round_id,
+                                "episode_id": ep_id,
+                                "rollback_commit": rollback_sha,
+                                "session_status": res.status,
+                            }
+                            self.daemon.ledger.append_event(
+                                "crash",
+                                self.daemon.policy.lab_id,
+                                max_turns_payload,
+                                isolation_tier=branch_adapter.capabilities.isolation_tier,
+                            )
+                            self.daemon._publish_event(
+                                "decision",
+                                message=(
+                                    f"Branch {branch_id} episode {ep_id} dirty exit rolled back "
+                                    "(max_turns/dirty_exit)"
+                                ),
+                                data=max_turns_payload,
+                                isolation_tier=branch_adapter.capabilities.isolation_tier,
+                                branch_id=branch_id,
+                                round_id=round_id,
+                            )
                         break
                     if branch_mode == "continuous":
                         break

@@ -478,6 +478,7 @@ def test_v030_cluster_scale_full_e2e(
     monkeypatch.setenv("WEAVE_SLURM_PARTITIONS", "busy-part,gpu-part")
     monkeypatch.setenv("WEAVE_SLURM_WORK_ROOT", str(slurm_work_root))
     monkeypatch.setenv("WEAVE_SLURM_SIF", "")
+    monkeypatch.setenv("WEAVE_SLURM_ALLOW_UNSAFE_BARE_EVAL", "1")
     monkeypatch.setenv("WEAVE_SANDBOX_SIF", "")
     monkeypatch.setenv("PATH", f"{slurm_bin}:{os.environ.get('PATH', '')}")
 

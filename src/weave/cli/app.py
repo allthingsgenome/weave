@@ -3252,10 +3252,10 @@ def ensemble_cmd(
         island_paths: list[LabPaths] = []
         for raw_island in parsed_labs:
             try:
-                cand = Path(raw_island).expanduser()
-                if os.path.islink(cand):
-                    raise SymlinkViolationError(f"Symlink disallowed for island lab: {cand}")
-                if (cand / "policy.json").is_file():
+                if "/" in raw_island or "\\" in raw_island or raw_island.startswith("."):
+                    cand = Path(raw_island).expanduser()
+                    if os.path.islink(cand):
+                        raise SymlinkViolationError(f"Symlink disallowed for island lab: {cand}")
                     resolved_cand = cand.resolve()
                     if resolved_cand.parent != labs_parent:
                         raise ValueError(
@@ -3265,6 +3265,11 @@ def ensemble_cmd(
                     lp = LabPaths(cand, weave_home=wh)
                 else:
                     lp = LabPaths.for_lab(raw_island, weave_home=wh)
+                    raw_lab_home = wh / "labs" / raw_island
+                    if os.path.islink(raw_lab_home):
+                        raise SymlinkViolationError(
+                            f"Symlink disallowed at island lab_home: {raw_lab_home}"
+                        )
                 if os.path.islink(lp.lab_home):
                     raise SymlinkViolationError(
                         f"Symlink disallowed at island lab_home: {lp.lab_home}"

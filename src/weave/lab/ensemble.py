@@ -605,11 +605,21 @@ def _verify_optional_eval_archive_manifest(
     if receipt.code_tree_sha256 and receipt.code_tree_sha256 != manifest.code_tree_sha256:
         raise EnsembleError(f"Ledger vs manifest code_tree_sha256 mismatch for {label}")
 
+    if (manifest.checkpoint_sha256 is not None) != (manifest.checkpoint_dir is not None):
+        raise EnsembleError(
+            f"Archived checkpoint metadata mismatch for {label}: "
+            "checkpoint_dir and checkpoint_sha256 must either both be set or both be null"
+        )
+    if receipt.checkpoint_sha256 is not None and manifest.checkpoint_dir is None:
+        raise EnsembleError(
+            f"Archived checkpoint missing for {label}: "
+            "ledger records checkpoint_sha256 but manifest checkpoint_dir is null"
+        )
     if manifest.checkpoint_dir is not None:
         assert_contained_within(manifest.checkpoint_dir, eval_dir)
         assert_no_symlinks(manifest.checkpoint_dir)
         actual_ckpt_sha = hash_directory_tree(manifest.checkpoint_dir)
-        if manifest.checkpoint_sha256 and actual_ckpt_sha != manifest.checkpoint_sha256:
+        if actual_ckpt_sha != manifest.checkpoint_sha256:
             raise EnsembleError(
                 f"Archived checkpoint SHA-256 mismatch for {label}: "
                 f"{actual_ckpt_sha} != {manifest.checkpoint_sha256}"
@@ -620,8 +630,8 @@ def _verify_optional_eval_archive_manifest(
     ):
         raise EnsembleError(f"Ledger vs manifest checkpoint_sha256 mismatch for {label}")
 
+    assert_contained_within(manifest.env_dir, eval_dir)
     if manifest.env_sha256 is not None and manifest.env_dir.exists():
-        assert_contained_within(manifest.env_dir, eval_dir)
         assert_no_symlinks(manifest.env_dir)
         actual_env_sha = hash_directory_tree(manifest.env_dir)
         if actual_env_sha != manifest.env_sha256:
@@ -1996,6 +2006,7 @@ def build_diversity_ensemble(
         include_baseline=include_baseline,
         include_limit_violators=include_limit_violators,
         max_members=max_members,
+        verify_manifests=True,
     )
 
     return _fit_and_build_ensemble(

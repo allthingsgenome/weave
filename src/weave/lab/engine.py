@@ -4969,7 +4969,9 @@ class LabDaemon(PortfolioBrokerHandler):
             idle_self_destruct_s=self.policy.idle_reap_s,
             hard_ttl_s=self.policy.hard_ttl_s,
             checkpoint_dir=remote_ckpt_dir,
-            network_none=False,
+            network_none=(
+                backend == "slurm" and self.effective_egress_profile == EgressProfile.OFFLINE
+            ),
         )
 
     def _start_checkpoint_mirror(

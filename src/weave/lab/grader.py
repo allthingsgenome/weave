@@ -820,6 +820,7 @@ def load_verified_archive_manifest(paths: LabPaths, eval_id: int) -> EvalArchive
             f"Archive manifest eval_id mismatch: expected {eval_id}, got {manifest.eval_id}"
         )
 
+    assert_contained_within(manifest.code_snapshot_dir, eval_dir)
     assert_no_symlinks(manifest.code_snapshot_dir)
     actual_code_sha = hash_directory_tree(manifest.code_snapshot_dir)
     if actual_code_sha != manifest.code_tree_sha256:
@@ -828,15 +829,22 @@ def load_verified_archive_manifest(paths: LabPaths, eval_id: int) -> EvalArchive
             f"{actual_code_sha} != {manifest.code_tree_sha256}"
         )
 
+    if (manifest.checkpoint_sha256 is not None) != (manifest.checkpoint_dir is not None):
+        raise GraderError(
+            f"Archived checkpoint metadata mismatch for eval_id={eval_id}: "
+            "checkpoint_dir and checkpoint_sha256 must either both be set or both be null"
+        )
     if manifest.checkpoint_dir is not None:
+        assert_contained_within(manifest.checkpoint_dir, eval_dir)
         assert_no_symlinks(manifest.checkpoint_dir)
         actual_ckpt_sha = hash_directory_tree(manifest.checkpoint_dir)
-        if manifest.checkpoint_sha256 and actual_ckpt_sha != manifest.checkpoint_sha256:
+        if actual_ckpt_sha != manifest.checkpoint_sha256:
             raise GraderError(
                 f"Archived checkpoint SHA-256 mismatch for eval_id={eval_id}: "
                 f"{actual_ckpt_sha} != {manifest.checkpoint_sha256}"
             )
 
+    assert_contained_within(manifest.env_dir, eval_dir)
     if manifest.env_sha256 is not None and manifest.env_dir.exists():
         assert_no_symlinks(manifest.env_dir)
         actual_env_sha = hash_directory_tree(manifest.env_dir)
@@ -1690,10 +1698,20 @@ class BlindedGrader:
                 remote_code_dir = posixpath.join(remote_eval_dir, "code")
                 connector.stage_in(handle, code_snapshot_dir, remote_code_dir)
 
+                eval_network_none = getattr(connector, "name", handle.backend) in {
+                    "local",
+                    "local_gpu",
+                    "slurm",
+                }
                 remote_env_dir: str | None = None
                 remote_env_runner: str | None = None
                 effective_env_sha: str | None = None
-                if env_dir is not None and env_dir.is_dir() and any(env_dir.iterdir()):
+                if (
+                    not eval_network_none
+                    and env_dir is not None
+                    and env_dir.is_dir()
+                    and any(env_dir.iterdir())
+                ):
                     effective_env_sha = env_sha256 or hash_directory_tree(
                         env_dir, exclude_dirs=frozenset()
                     )
@@ -1797,10 +1815,7 @@ class BlindedGrader:
                         cwd=remote_code_dir,
                         env={"PYTHONDONTWRITEBYTECODE": "1"},
                         detach=False,
-                        network_none=(
-                            getattr(connector, "name", handle.backend)
-                            in {"local", "local_gpu", "slurm"}
-                        ),
+                        network_none=eval_network_none,
                     )
                     _, elapsed = self._poll_remote_job(
                         connector, handle, job, stop_event=stop_event
