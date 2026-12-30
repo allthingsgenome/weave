@@ -44,6 +44,7 @@ from weave.paths import (
     atomic_write_text,
     copy_tree_nofollow,
     default_weave_home,
+    hash_directory_tree,
     open_dir_nofollow,
 )
 from weave.sandbox import MountSpec, SandboxBackend, SandboxSpec
@@ -59,6 +60,9 @@ _STRIPPED_PROFILE_YAML_KEYS: frozenset[str] = frozenset(
 )
 _DEFAULT_SCALAR_LABEL_COLUMNS: frozenset[str] = frozenset({"target", "label", "y"})
 _OUTPUT_PREFIX_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
+_RESERVED_OUTPUT_PREFIXES: frozenset[str] = frozenset(
+    {"train", "teacher", "teacher_targets", "example_submission", "dataset_meta"}
+)
 
 
 class DistillError(RuntimeError):
@@ -138,6 +142,11 @@ def _validate_output_prefix(output_prefix: str) -> str:
     if not isinstance(output_prefix, str) or not _OUTPUT_PREFIX_RE.fullmatch(output_prefix):
         raise ValueError(
             f"Invalid output_prefix {output_prefix!r}: must match {_OUTPUT_PREFIX_RE.pattern}"
+        )
+    if output_prefix.lower() in _RESERVED_OUTPUT_PREFIXES:
+        raise ValueError(
+            f"Reserved output_prefix {output_prefix!r} is disallowed to prevent overwriting "
+            "core dataset or Stage 2 train teacher files"
         )
     return output_prefix
 
@@ -553,9 +562,9 @@ def _prepare_unlabeled_augmented_inputs(
             str(k): v for k, v in doc.items() if str(k) not in _STRIPPED_PROFILE_YAML_KEYS
         }
 
-        def _copy_referenced_rel(rel_val: Any) -> None:
+        def _copy_referenced_rel(rel_val: Any) -> str | None:
             if not isinstance(rel_val, str) or not rel_val.strip():
-                return
+                return None
             src_cand = assert_contained_within(extra_root / rel_val, extra_root)
             assert_no_symlinks(src_cand)
             if not src_cand.is_file():
@@ -576,15 +585,30 @@ def _prepare_unlabeled_augmented_inputs(
             if fai_cand.is_file() and not os.path.islink(fai_cand):
                 assert_contained_within(fai_cand, extra_root)
                 atomic_replace_file_nofollow(fai_cand, Path(str(dst_file) + ".fai"))
+            return rel_posix.as_posix()
 
-        _copy_referenced_rel(stripped_doc.get("genome_fasta"))
-        _copy_referenced_rel(stripped_doc.get("template_bed"))
+        rewritten_fa = _copy_referenced_rel(stripped_doc.get("genome_fasta"))
+        if rewritten_fa is not None:
+            stripped_doc["genome_fasta"] = rewritten_fa
+        rewritten_bed = _copy_referenced_rel(stripped_doc.get("template_bed"))
+        if rewritten_bed is not None:
+            stripped_doc["template_bed"] = rewritten_bed
         species_list = stripped_doc.get("species")
         if isinstance(species_list, list):
+            rewritten_species: list[Any] = []
             for entry in species_list:
                 if isinstance(entry, Mapping):
-                    _copy_referenced_rel(entry.get("genome_fasta"))
-                    _copy_referenced_rel(entry.get("template_bed"))
+                    entry_copy = dict(entry)
+                    sp_fa = _copy_referenced_rel(entry_copy.get("genome_fasta"))
+                    if sp_fa is not None:
+                        entry_copy["genome_fasta"] = sp_fa
+                    sp_bed = _copy_referenced_rel(entry_copy.get("template_bed"))
+                    if sp_bed is not None:
+                        entry_copy["template_bed"] = sp_bed
+                    rewritten_species.append(entry_copy)
+                else:
+                    rewritten_species.append(entry)
+            stripped_doc["species"] = rewritten_species
 
         out_yaml = in_dir / "aug_unlabeled.init.yaml"
         atomic_write_text(
@@ -983,6 +1007,13 @@ def _stage_unlabeled_augmented_inputs_readonly(
     dest_dir = output_dir / f"{output_prefix}_inputs"
     if os.path.islink(dest_dir):
         raise SymlinkViolationError(f"Symlink disallowed at output path: {dest_dir}")
+    if os.path.lexists(dest_dir):
+        if not dest_dir.is_dir():
+            raise DistillError(
+                f"Cannot stage native augmented inputs directory over non-directory: {dest_dir}"
+            )
+        assert_no_symlinks(dest_dir)
+
     tmp_dir = output_dir / f".{output_prefix}_inputs.{uuid.uuid4().hex[:8]}.tmp"
     try:
         copy_tree_nofollow(in_dir, tmp_dir)
@@ -996,11 +1027,19 @@ def _stage_unlabeled_augmented_inputs_readonly(
                 dpath = root_p / dname
                 if not os.path.islink(dpath):
                     os.chmod(dpath, 0o755)
-        if dest_dir.exists():
+        if os.path.lexists(dest_dir):
+            assert_no_symlinks(dest_dir)
             for root_str, dirnames, _ in os.walk(dest_dir):
-                os.chmod(root_str, 0o700)
+                root_p = Path(root_str)
+                if not os.path.islink(root_p):
+                    os.chmod(root_p, 0o700)
                 for dname in dirnames:
-                    os.chmod(Path(root_str) / dname, 0o700)
+                    dpath = root_p / dname
+                    if os.path.islink(dpath):
+                        raise SymlinkViolationError(
+                            f"Symlink disallowed inside existing staging directory: {dpath}"
+                        )
+                    os.chmod(dpath, 0o700)
             shutil.rmtree(dest_dir)
         os.replace(tmp_dir, dest_dir)
     except BaseException:
@@ -1008,8 +1047,156 @@ def _stage_unlabeled_augmented_inputs_readonly(
             shutil.rmtree(tmp_dir, ignore_errors=True)
         raise
 
-    staged_yaml = dest_dir / in_entrypoint.name
-    return f"{dest_dir.name}/{in_entrypoint.name}", _sha256_file_nofollow(staged_yaml)
+    return f"{dest_dir.name}/{in_entrypoint.name}", hash_directory_tree(dest_dir)
+
+
+def _audit_native_pair_against_manifest(
+    *,
+    task_spec: Any,
+    prep: PreparedSplitFiles,
+    aug_yaml: Path,
+    ref_yaml: Path,
+    prep_cfg: Mapping[str, Any],
+    homology_threshold: float,
+    audit_scratch: Path,
+    split_desc: str,
+) -> None:
+    """Audit every `(aug_entry, ref_entry)` native pair for cross-species DNA leakage."""
+    from weave.tasks.seq2initiation.splits import _load_native_manifest_entries
+
+    try:
+        aug_entries = _load_native_manifest_entries(aug_yaml)
+        ref_entries = _load_native_manifest_entries(ref_yaml)
+    except Exception as exc:
+        raise DistillError(
+            f"Failed anti-leakage content audit of augmented inputs against {split_desc}: {exc}"
+        ) from exc
+
+    # 1. Run standard manifest-level audit (same-species contig disjointness + strands + DNA).
+    base_prep = prep.model_copy(
+        update={
+            "train_path": aug_yaml,
+            "val_inputs_path": ref_yaml,
+            "val_inputs_mount_dir": ref_yaml.parent,
+        }
+    )
+    try:
+        base_report = task_spec.audit_splits(
+            base_prep,
+            task_config=prep_cfg,
+            homology_threshold=homology_threshold,
+        )
+    except Exception as exc:
+        raise DistillError(
+            f"Failed anti-leakage content audit of augmented inputs against {split_desc}: {exc}"
+        ) from exc
+    if not base_report.ok:
+        raise DistillError(
+            f"Anti-leakage violation: augmented inputs overlap {split_desc} "
+            f"({'; '.join(base_report.errors)})"
+        )
+
+    # 2. Pairwise cross-species DNA audit: prevents renaming/omitting `species` in `.init.yaml`
+    #    from bypassing exact/RC/haplotig checks against any sealed species or bridged OOD suite.
+    audit_scratch.mkdir(parents=True, exist_ok=True)
+    os.chmod(audit_scratch, 0o700)
+    for ai, (aug_sp, aug_fa, aug_bed, aug_exp) in enumerate(aug_entries):
+        for ri, (ref_sp, ref_fa, ref_bed, ref_exp) in enumerate(ref_entries):
+            pair_dir = audit_scratch / f"pair_{ai}_{ri}_{uuid.uuid4().hex[:6]}"
+            pair_dir.mkdir(parents=True, exist_ok=True)
+            pair_aug_yaml = pair_dir / "aug.init.yaml"
+            pair_ref_yaml = pair_dir / "ref.init.yaml"
+            atomic_write_text(
+                pair_aug_yaml,
+                yaml.safe_dump(
+                    {
+                        "species": "__audit__",
+                        "genome_fasta": str(aug_fa),
+                        "template_bed": str(aug_bed),
+                    },
+                    sort_keys=False,
+                ),
+                mode=0o600,
+                anchor_root=pair_dir,
+            )
+            atomic_write_text(
+                pair_ref_yaml,
+                yaml.safe_dump(
+                    {
+                        "species": "__audit__",
+                        "genome_fasta": str(ref_fa),
+                        "template_bed": str(ref_bed),
+                    },
+                    sort_keys=False,
+                ),
+                mode=0o600,
+                anchor_root=pair_dir,
+            )
+            pair_meta = dict(prep.metadata)
+            pair_meta["geometry"] = "native"
+            pair_prep = prep.model_copy(
+                update={
+                    "train_path": pair_aug_yaml,
+                    "val_inputs_path": pair_ref_yaml,
+                    "val_inputs_mount_dir": pair_dir,
+                    "metadata": pair_meta,
+                }
+            )
+            try:
+                pair_report = task_spec.audit_splits(
+                    pair_prep,
+                    task_config=prep_cfg,
+                    homology_threshold=homology_threshold,
+                )
+            except Exception as exc:
+                raise DistillError(
+                    "Failed anti-leakage cross-species audit of augmented inputs against "
+                    f"{split_desc}: {exc}"
+                ) from exc
+            if pair_report.ok:
+                continue
+
+            # For two explicitly distinct species (e.g., human vs mouse), coincidental
+            # contig-name collisions (e.g., both having `chr1`) are allowed, while ANY
+            # DNA sequence/haplotig overlap still fails closed.
+            distinct_explicit_species = aug_exp and ref_exp and aug_sp != ref_sp
+            if distinct_explicit_species:
+                dna_errors = [
+                    err
+                    for err in pair_report.errors
+                    if not (
+                        err.startswith("contig_disjointness:")
+                        or err.startswith("strand_split_contigs:")
+                    )
+                ]
+            else:
+                dna_errors = list(pair_report.errors)
+            if dna_errors:
+                raise DistillError(
+                    f"Anti-leakage violation: augmented inputs overlap {split_desc} "
+                    f"({'; '.join(dna_errors)})"
+                )
+
+
+def _adapt_scalar_suite_for_seq_col(
+    suite_path: Path,
+    *,
+    seq_col: str,
+    audit_scratch: Path,
+) -> Path:
+    """Adapt a scalar OOD Parquet using default `'sequence'` column to custom `seq_col`."""
+    if seq_col == "sequence":
+        return suite_path
+    with open_regular_nofollow(suite_path) as handle:
+        df = pd.read_parquet(handle)
+    if seq_col in df.columns or "sequence" not in df.columns:
+        return suite_path
+    renamed = df.rename(columns={"sequence": seq_col})
+    audit_scratch.mkdir(parents=True, exist_ok=True)
+    os.chmod(audit_scratch, 0o700)
+    tmp_pq = audit_scratch / f"ood_seqcol_{uuid.uuid4().hex[:8]}.parquet"
+    _atomic_write_parquet(renamed, tmp_pq, mode=0o600)
+    return tmp_pq
 
 
 def _audit_augmented_inputs_no_leakage(
@@ -1020,6 +1207,8 @@ def _audit_augmented_inputs_no_leakage(
     in_entrypoint: Path,
     prepared_list: Sequence[PreparedSplitFiles],
     task_config: Mapping[str, Any] | None,
+    homology_threshold: float,
+    audit_scratch: Path,
 ) -> None:
     """Fail closed if stripped augmented inputs overlap sealed val/test/OOD splits by content."""
     matching_preps = [p for p in prepared_list if p.task_name == task_name]
@@ -1039,6 +1228,21 @@ def _audit_augmented_inputs_no_leakage(
         if task_config:
             prep_cfg.update(dict(task_config))
 
+        if target_kind == TargetKind.PROFILE_1D:
+            prep_is_native = (
+                prep.val_inputs_mount_dir is not None
+                or str(prep.metadata.get("geometry", "windowed")) != "windowed"
+                or prep.val_inputs_path.suffix.lower() in {".yaml", ".yml"}
+            )
+            if is_native_profile != prep_is_native:
+                raise DistillError(
+                    "Anti-leakage audit geometry mismatch: augmented input format "
+                    f"({'native' if is_native_profile else 'windowed'}) does not match "
+                    f"lab split geometry ({'native' if prep_is_native else 'windowed'})"
+                )
+
+        seq_col = str(prep_cfg.get("seq_col") or "sequence")
+
         # 1. Audit augmented inputs against sealed validation split
         val_ref = prep.val_inputs_path if is_native_profile else prep.val_labels_path
         if not val_ref.is_file() and not is_native_profile and prep.val_inputs_path.is_file():
@@ -1049,19 +1253,38 @@ def _audit_augmented_inputs_no_leakage(
             if val_key not in checked_refs:
                 checked_refs.add(val_key)
                 if is_native_profile:
-                    if val_ref.suffix.lower() in {".yaml", ".yml"}:
-                        audit_prep = prep.model_copy(
-                            update={"train_path": in_entrypoint, "val_inputs_path": val_ref}
+                    if val_ref.suffix.lower() not in {".yaml", ".yml"}:
+                        raise DistillError(
+                            "Anti-leakage audit mismatch: expected native .init.yaml "
+                            f"validation manifest, got {val_ref}"
                         )
-                    else:
-                        audit_prep = None
-                else:
-                    audit_prep = prep.model_copy(
-                        update={"train_path": in_entrypoint, "val_labels_path": val_ref}
+                    _audit_native_pair_against_manifest(
+                        task_spec=task_spec,
+                        prep=prep,
+                        aug_yaml=in_entrypoint,
+                        ref_yaml=val_ref,
+                        prep_cfg=prep_cfg,
+                        homology_threshold=homology_threshold,
+                        audit_scratch=audit_scratch,
+                        split_desc="sealed validation split",
                     )
-                if audit_prep is not None:
+                else:
+                    audit_val_ref = (
+                        _adapt_scalar_suite_for_seq_col(
+                            val_ref, seq_col=seq_col, audit_scratch=audit_scratch
+                        )
+                        if target_kind == TargetKind.SCALAR
+                        else val_ref
+                    )
+                    audit_prep = prep.model_copy(
+                        update={"train_path": in_entrypoint, "val_labels_path": audit_val_ref}
+                    )
                     try:
-                        report = task_spec.audit_splits(audit_prep, task_config=prep_cfg)
+                        report = task_spec.audit_splits(
+                            audit_prep,
+                            task_config=prep_cfg,
+                            homology_threshold=homology_threshold,
+                        )
                     except Exception as exc:
                         raise DistillError(
                             "Failed anti-leakage content audit of augmented inputs against "
@@ -1094,11 +1317,23 @@ def _audit_augmented_inputs_no_leakage(
             sfx = suite_path.suffix.lower()
             if is_native_profile:
                 if sfx not in {".yaml", ".yml"}:
-                    continue
-                ood_prep = prep.model_copy(
-                    update={"train_path": in_entrypoint, "val_inputs_path": suite_path}
+                    raise DistillError(
+                        "Anti-leakage audit mismatch: expected native .init.yaml "
+                        f"for sealed suite {suite_name!r}, got {suite_path}"
+                    )
+                _audit_native_pair_against_manifest(
+                    task_spec=task_spec,
+                    prep=prep,
+                    aug_yaml=in_entrypoint,
+                    ref_yaml=suite_path,
+                    prep_cfg=prep_cfg,
+                    homology_threshold=homology_threshold,
+                    audit_scratch=audit_scratch,
+                    split_desc=f"sealed suite {suite_name!r}",
                 )
-            elif target_kind == TargetKind.PROFILE_1D:
+                continue
+
+            if target_kind == TargetKind.PROFILE_1D:
                 if sfx != ".npz":
                     continue
                 ood_prep = prep.model_copy(
@@ -1107,12 +1342,19 @@ def _audit_augmented_inputs_no_leakage(
             else:
                 if sfx != ".parquet":
                     continue
+                adapted_suite = _adapt_scalar_suite_for_seq_col(
+                    suite_path, seq_col=seq_col, audit_scratch=audit_scratch
+                )
                 ood_prep = prep.model_copy(
-                    update={"train_path": in_entrypoint, "val_labels_path": suite_path}
+                    update={"train_path": in_entrypoint, "val_labels_path": adapted_suite}
                 )
 
             try:
-                ood_report = task_spec.audit_splits(ood_prep, task_config=prep_cfg)
+                ood_report = task_spec.audit_splits(
+                    ood_prep,
+                    task_config=prep_cfg,
+                    homology_threshold=homology_threshold,
+                )
             except Exception as exc:
                 raise DistillError(
                     "Failed anti-leakage content audit of augmented inputs against sealed "
@@ -1746,7 +1988,7 @@ def materialize_augmented_teacher_targets(
         if prep.task_name == ensemble.task_name:
             strip_target_cols.extend(prep.target_columns)
     protected_feature_cols = (
-        list(target_prepared.feature_columns) if target_prepared is not None else []
+        list(schema_prepared.feature_columns) if schema_prepared is not None else []
     )
 
     norm_weights = _normalize_weights([m.weight for m in ensemble.members])
@@ -1809,6 +2051,20 @@ def materialize_augmented_teacher_targets(
         if target_policy is not None and target_policy.task_config:
             merged_cfg.update(dict(target_policy.task_config))
 
+        # Resolve strictest configured homology_threshold across target/source policies
+        hom_candidates: list[float] = []
+        for pol in (target_policy, source_policy):
+            if pol is not None:
+                hom_candidates.append(float(pol.homology_threshold))
+        raw_cfg_hom = merged_cfg.get("homology_threshold")
+        if (
+            isinstance(raw_cfg_hom, (int, float))
+            and not isinstance(raw_cfg_hom, bool)
+            and 0.0 < float(raw_cfg_hom) <= 1.0
+        ):
+            hom_candidates.append(float(raw_cfg_hom))
+        eff_homology_threshold = min(hom_candidates) if hom_candidates else 0.5
+
         # Content-level fail-closed leakage check against sealed val/test/OOD BEFORE inference
         _audit_augmented_inputs_no_leakage(
             task_name=ensemble.task_name,
@@ -1817,6 +2073,8 @@ def materialize_augmented_teacher_targets(
             in_entrypoint=in_entrypoint,
             prepared_list=anti_leakage_prepared,
             task_config=merged_cfg,
+            homology_threshold=eff_homology_threshold,
+            audit_scratch=distill_scratch / "audit",
         )
 
         norm_backend = backend.strip().lower() or "local"

@@ -26,7 +26,12 @@ from weave.lab.diversity import (
     select_representative_priors,
 )
 from weave.lab.ensemble import compute_weighted_predictions
-from weave.paths import SymlinkViolationError, atomic_write_text
+from weave.paths import (
+    PathContainmentError,
+    SymlinkViolationError,
+    atomic_write_text,
+    open_dir_nofollow,
+)
 from weave.tasks.base import PreparedSplitFiles, sanitize_json_numbers
 from weave.tasks.registry import get_task
 from weave.tasks.stats import safe_finite_float
@@ -284,9 +289,17 @@ def _execute_request(req: dict[str, Any]) -> dict[str, Any]:
                 raise ValueError(f"weights[{idx}] must be finite and > 0, got {raw_w!r}")
             weighted_inputs.append((pred_path, w_val))
 
+        if "\x00" in raw_output_path:
+            raise ValueError(f"Invalid output_path containing NUL byte: {raw_output_path!r}")
         output_target = Path(raw_output_path)
-        abs_output = Path(os.path.abspath(output_target))
-        cur_path = abs_output
+        if ".." in output_target.parts:
+            raise PathContainmentError(
+                f"Parent traversal '..' disallowed in output_path: {output_target}"
+            )
+        clean_output = (
+            output_target if output_target.is_absolute() else (Path.cwd() / output_target)
+        )
+        cur_path = clean_output
         while True:
             if os.path.islink(cur_path):
                 raise SymlinkViolationError(
@@ -296,10 +309,16 @@ def _execute_request(req: dict[str, Any]) -> dict[str, Any]:
             if parent == cur_path:
                 break
             cur_path = parent
+        parent_fd = open_dir_nofollow(clean_output.parent, create=True)
+        os.close(parent_fd)
+        if os.path.islink(clean_output):
+            raise SymlinkViolationError(
+                f"Symlink disallowed for output_path: {clean_output}"
+            )
 
         out_path = compute_weighted_predictions(
             weighted_inputs,
-            output_target,
+            clean_output,
             target_kind=target_kind,
             clip_unit_interval=raw_clip,
         )

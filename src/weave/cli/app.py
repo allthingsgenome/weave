@@ -3311,144 +3311,181 @@ def distill_label_cmd(
     target_prepared: Any | None = None
     output_dir: Path
     weave_home = _resolve_weave_home(labs_root)
-
-    if has_target_lab:
-        try:
-            target_paths = _resolve_host_lab_paths(
-                lab_id=lab_id, lab_home=lab_home, labs_root=labs_root
-            )
-            from weave.lab.engine import _is_daemon_lock_held, _probe_control_sock_active
-
-            daemon_lock = target_paths.run_dir / "daemon.lock"
-            control_sock = target_paths.run_dir / "control.sock"
-            if _is_daemon_lock_held(daemon_lock) or _probe_control_sock_active(control_sock):
-                raise RuntimeError(
-                    f"Cannot stage augmented teacher targets into lab "
-                    f"{target_paths.lab_home.name!r} while a daemon is actively running; "
-                    "stop the active campaign first."
-                )
-
-            verified_pol, integrity = verify_lab_integrity(target_paths)
-            if verified_pol is None or not integrity.get("policy_ok"):
-                raise RuntimeError(
-                    str(
-                        integrity.get("policy_error")
-                        or f"Invalid or tampered policy at {target_paths.policy_path}"
-                    )
-                )
-            if not integrity.get("ledger_ok"):
-                raise RuntimeError(
-                    "Refusing to stage augmented teacher targets on corrupted ledger: "
-                    f"{integrity.get('ledger_error')}"
-                )
-            if integrity.get("sanitized_ledger_ok") is False:
-                raise RuntimeError(
-                    "Refusing to stage augmented teacher targets on corrupted sanitized ledger: "
-                    f"{integrity.get('sanitized_ledger_error')}"
-                )
-            target_policy = verified_pol
-            from weave.tasks.base import PreparedSplitFiles
-
-            db = LabDB(target_paths.db_path)
-            try:
-                raw_prep = db.get_meta("prepared_splits")
-            finally:
-                db.close()
-            if isinstance(raw_prep, dict):
-                target_prepared = PreparedSplitFiles.model_validate(raw_prep)
-            else:
-                with _open_regular_nofollow(target_paths.sealed_dir / "prepared_splits.json") as fh:
-                    target_prepared = PreparedSplitFiles.model_validate_json(
-                        fh.read().decode("utf-8")
-                    )
-            output_dir = target_prepared.train_path.parent
-            weave_home = target_paths.catalog_dir.parent
-        except Exception as exc:
-            raise _fail(str(exc)) from exc
-    else:
-        assert out is not None
-        output_dir = out.expanduser().resolve()
-
-    eff_sif = sandbox_sif.expanduser() if sandbox_sif is not None else None
-    if eff_sif is None:
-        env_sif = os.environ.get("WEAVE_SANDBOX_SIF", "").strip()
-        if env_sif:
-            eff_sif = Path(env_sif)
+    daemon_lock_fd: int | None = None
 
     try:
-        sb = select_sandbox_backend(norm_sb, sif_path=eff_sif)
-        manifest = materialize_augmented_teacher_targets(
-            source=teachers.strip(),
-            extra_inputs=extra_in_path,
-            output_dir=output_dir,
-            target_paths=target_paths,
-            target_policy=target_policy,
-            target_prepared=target_prepared,
-            sandbox=sb,
-            weave_home=weave_home,
-            max_members=teacher_max_members,
-            eval_ids=parsed_eval_ids or None,
-            backend=teacher_backend,
-            gpu=teacher_gpu,
-            separate_eval_vm=teacher_separate_eval_vm,
-            allow_over_budget=teacher_allow_over_budget,
-            sandbox_sif=eff_sif,
-            predict_timeout_s=teacher_timeout_s,
-            output_prefix=output_prefix,
-        )
-        if target_paths is not None and target_prepared is not None and target_policy is not None:
-            old_dataset_sha = target_prepared.dataset_sha256
-            new_dataset_sha = hash_directory_tree(output_dir)
-            refreshed = target_prepared.model_copy(
-                update={"dataset_sha256": new_dataset_sha}
-            )
-            atomic_write_text(
-                target_paths.sealed_dir / "prepared_splits.json",
-                refreshed.model_dump_json(indent=2) + "\n",
-                mode=0o600,
-            )
-            manifest_payload = manifest.model_dump(mode="json")
-            db = LabDB(target_paths.db_path)
+        if has_target_lab:
+            import fcntl
+
             try:
-                db.set_meta("prepared_splits", refreshed.model_dump(mode="json"))
-                db.set_meta("teacher_aug_manifest", manifest_payload)
-                existing_raw = db.get_meta("teacher_aug_manifests")
-                manifests_list: list[dict[str, Any]] = (
-                    [dict(item) for item in existing_raw if isinstance(item, dict)]
-                    if isinstance(existing_raw, list)
-                    else []
+                target_paths = _resolve_host_lab_paths(
+                    lab_id=lab_id, lab_home=lab_home, labs_root=labs_root
                 )
-                manifests_list = [
-                    item
-                    for item in manifests_list
-                    if item.get("targets_file") != manifest.targets_file
-                ]
-                manifests_list.append(manifest_payload)
-                db.set_meta("teacher_aug_manifests", manifests_list)
-                ledger = LedgerStore(target_paths, db, target_policy.feedback_mode)
-                ledger.append_event(
-                    "event",
-                    target_policy.lab_id,
-                    {
-                        "event": "augmented_teacher_targets_staged",
-                        "output_prefix": output_prefix,
-                        "source_lab_id": manifest.source_lab_id,
-                        "source_ensemble_id": manifest.source_ensemble_id,
-                        "teacher_eval_ids": list(manifest.teacher_eval_ids),
-                        "targets_file": manifest.targets_file,
-                        "targets_sha256": manifest.targets_sha256,
-                        "inputs_file": manifest.inputs_file,
-                        "inputs_sha256": manifest.inputs_sha256,
-                        "n_rows": manifest.n_rows,
-                        "old_dataset_sha256": old_dataset_sha,
-                        "new_dataset_sha256": new_dataset_sha,
-                    },
-                    isolation_tier=target_policy.isolation_tier,
+                from weave.lab.engine import _probe_control_sock_active
+
+                target_paths.run_dir.mkdir(parents=True, exist_ok=True)
+                daemon_lock = target_paths.run_dir / "daemon.lock"
+                control_sock = target_paths.run_dir / "control.sock"
+                lock_fd = os.open(daemon_lock, os.O_CREAT | os.O_RDWR, 0o600)
+                try:
+                    fcntl.flock(lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                except BlockingIOError as exc:
+                    os.close(lock_fd)
+                    raise RuntimeError(
+                        f"Cannot stage augmented teacher targets into lab "
+                        f"{target_paths.lab_home.name!r} while a daemon or another "
+                        "distill-label operation is actively running; stop the active "
+                        "campaign or wait for the lock first."
+                    ) from exc
+                daemon_lock_fd = lock_fd
+
+                if _probe_control_sock_active(control_sock):
+                    raise RuntimeError(
+                        f"Cannot stage augmented teacher targets into lab "
+                        f"{target_paths.lab_home.name!r} while a daemon is actively running; "
+                        "stop the active campaign first."
+                    )
+
+                verified_pol, integrity = verify_lab_integrity(target_paths)
+                if verified_pol is None or not integrity.get("policy_ok"):
+                    raise RuntimeError(
+                        str(
+                            integrity.get("policy_error")
+                            or f"Invalid or tampered policy at {target_paths.policy_path}"
+                        )
+                    )
+                if not integrity.get("ledger_ok"):
+                    raise RuntimeError(
+                        "Refusing to stage augmented teacher targets on corrupted ledger: "
+                        f"{integrity.get('ledger_error')}"
+                    )
+                if integrity.get("sanitized_ledger_ok") is False:
+                    raise RuntimeError(
+                        "Refusing to stage augmented teacher targets on corrupted sanitized "
+                        f"ledger: {integrity.get('sanitized_ledger_error')}"
+                    )
+                target_policy = verified_pol
+                from weave.tasks.base import PreparedSplitFiles
+
+                db = LabDB(target_paths.db_path)
+                try:
+                    raw_prep = db.get_meta("prepared_splits")
+                finally:
+                    db.close()
+                if isinstance(raw_prep, dict):
+                    target_prepared = PreparedSplitFiles.model_validate(raw_prep)
+                else:
+                    with _open_regular_nofollow(
+                        target_paths.sealed_dir / "prepared_splits.json"
+                    ) as fh:
+                        target_prepared = PreparedSplitFiles.model_validate_json(
+                            fh.read().decode("utf-8")
+                        )
+                output_dir = target_prepared.train_path.parent
+                weave_home = target_paths.catalog_dir.parent
+            except Exception as exc:
+                raise _fail(str(exc)) from exc
+        else:
+            assert out is not None
+            output_dir = out.expanduser().resolve()
+
+        eff_sif = sandbox_sif.expanduser() if sandbox_sif is not None else None
+        if eff_sif is None:
+            env_sif = os.environ.get("WEAVE_SANDBOX_SIF", "").strip()
+            if env_sif:
+                eff_sif = Path(env_sif)
+
+        try:
+            sb = select_sandbox_backend(norm_sb, sif_path=eff_sif)
+            manifest = materialize_augmented_teacher_targets(
+                source=teachers.strip(),
+                extra_inputs=extra_in_path,
+                output_dir=output_dir,
+                target_paths=target_paths,
+                target_policy=target_policy,
+                target_prepared=target_prepared,
+                sandbox=sb,
+                weave_home=weave_home,
+                max_members=teacher_max_members,
+                eval_ids=parsed_eval_ids or None,
+                backend=teacher_backend,
+                gpu=teacher_gpu,
+                separate_eval_vm=teacher_separate_eval_vm,
+                allow_over_budget=teacher_allow_over_budget,
+                sandbox_sif=eff_sif,
+                predict_timeout_s=teacher_timeout_s,
+                output_prefix=output_prefix,
+            )
+            if (
+                target_paths is not None
+                and target_prepared is not None
+                and target_policy is not None
+            ):
+                old_dataset_sha = target_prepared.dataset_sha256
+                new_dataset_sha = hash_directory_tree(output_dir)
+                refreshed = target_prepared.model_copy(
+                    update={"dataset_sha256": new_dataset_sha}
                 )
-            finally:
-                db.close()
-    except Exception as exc:
-        raise _fail(str(exc)) from exc
+                atomic_write_text(
+                    target_paths.sealed_dir / "prepared_splits.json",
+                    refreshed.model_dump_json(indent=2) + "\n",
+                    mode=0o600,
+                )
+                manifest_payload = manifest.model_dump(mode="json")
+                db = LabDB(target_paths.db_path)
+                try:
+                    db.set_meta("prepared_splits", refreshed.model_dump(mode="json"))
+                    legacy_single = db.get_meta("teacher_aug_manifest")
+                    existing_raw = db.get_meta("teacher_aug_manifests")
+                    manifests_list: list[dict[str, Any]] = (
+                        [dict(item) for item in existing_raw if isinstance(item, dict)]
+                        if isinstance(existing_raw, list)
+                        else (
+                            [dict(legacy_single)]
+                            if isinstance(legacy_single, dict)
+                            else []
+                        )
+                    )
+                    manifests_list = [
+                        item
+                        for item in manifests_list
+                        if item.get("targets_file") != manifest.targets_file
+                    ]
+                    manifests_list.append(manifest_payload)
+                    db.set_meta("teacher_aug_manifest", manifest_payload)
+                    db.set_meta("teacher_aug_manifests", manifests_list)
+                    ledger = LedgerStore(target_paths, db, target_policy.feedback_mode)
+                    ledger.append_event(
+                        "event",
+                        target_policy.lab_id,
+                        {
+                            "event": "augmented_teacher_targets_staged",
+                            "output_prefix": output_prefix,
+                            "source_lab_id": manifest.source_lab_id,
+                            "source_ensemble_id": manifest.source_ensemble_id,
+                            "teacher_eval_ids": list(manifest.teacher_eval_ids),
+                            "targets_file": manifest.targets_file,
+                            "targets_sha256": manifest.targets_sha256,
+                            "inputs_file": manifest.inputs_file,
+                            "inputs_sha256": manifest.inputs_sha256,
+                            "n_rows": manifest.n_rows,
+                            "old_dataset_sha256": old_dataset_sha,
+                            "new_dataset_sha256": new_dataset_sha,
+                        },
+                        isolation_tier=target_policy.isolation_tier,
+                    )
+                finally:
+                    db.close()
+        except Exception as exc:
+            raise _fail(str(exc)) from exc
+    finally:
+        if daemon_lock_fd is not None:
+            import fcntl
+
+            with contextlib.suppress(OSError):
+                fcntl.flock(daemon_lock_fd, fcntl.LOCK_UN)
+            with contextlib.suppress(OSError):
+                os.close(daemon_lock_fd)
 
     if json_out:
         typer.echo(manifest.model_dump_json(indent=2))

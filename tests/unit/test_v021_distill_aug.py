@@ -1410,7 +1410,7 @@ def test_augmented_distill_stages_readonly_inputs_blocks_content_leakage_and_aud
                 ],
             )
             assert res_busy.exit_code != 0
-            assert "daemon is actively running" in res_busy.output.lower()
+            assert "actively running" in res_busy.output.lower()
         finally:
             fcntl.flock(lock_fd, fcntl.LOCK_UN)
             os.close(lock_fd)
@@ -1436,6 +1436,472 @@ def test_augmented_distill_stages_readonly_inputs_blocks_content_leakage_and_aud
             assert res_bad_pol.exit_code != 0
         finally:
             tgt_paths.policy_sha256_path.write_text(orig_sha, encoding="utf-8")
+    finally:
+        src_db.close()
+        src_gdb.close()
+
+
+@pytest.mark.skipif(not _BWRAP_AVAILABLE, reason="bwrap sandbox unavailable")
+def test_second_pass_audit_repros_closed(sandbox_tmp_dir: Path) -> None:
+    """Prove all second-pass audit findings are permanently closed."""
+    import fcntl
+
+    import yaml
+    from typer.testing import CliRunner
+
+    from weave.cli.app import app
+    from weave.lab.distill import (
+        _audit_augmented_inputs_no_leakage,
+        _prepare_unlabeled_augmented_inputs,
+        _stage_unlabeled_augmented_inputs_readonly,
+        _validate_output_prefix,
+    )
+    from weave.paths import SymlinkViolationError, hash_directory_tree
+
+    # --- 3b. Reserved output_prefix values MUST be rejected ---
+    for reserved in (
+        "train",
+        "TRAIN",
+        "teacher",
+        "teacher_targets",
+        "example_submission",
+        "dataset_meta",
+    ):
+        with pytest.raises(ValueError, match="Reserved output_prefix"):
+            _validate_output_prefix(reserved)
+
+    # --- 3c. Native .init.yaml absolute-path rewrite + 3a symlink chmod guard ---
+    nat_src = sandbox_tmp_dir / "nat_abs_src"
+    nat_src.mkdir(parents=True, exist_ok=True)
+    fa_file = nat_src / "genome.fa"
+    bed_file = nat_src / "windows.bed"
+    fa_file.write_text(">chr_aug\n" + ("ACGT" * 20) + "\n", encoding="utf-8")
+    bed_file.write_text("chr_aug\t0\t80\t.\t0\t+\n", encoding="utf-8")
+    nat_yaml = nat_src / "abs.init.yaml"
+    nat_yaml.write_text(
+        yaml.safe_dump(
+            {
+                "species": "aug_sp",
+                "genome_fasta": str(fa_file.resolve()),
+                "template_bed": str(bed_file.resolve()),
+                "targets": "should_strip.bw",
+            },
+            sort_keys=False,
+        ),
+        encoding="utf-8",
+    )
+    in_dir = sandbox_tmp_dir / "nat_in_dir"
+    in_entry, _, _, is_win = _prepare_unlabeled_augmented_inputs(
+        extra_inputs=nat_yaml,
+        target_kind=TargetKind.PROFILE_1D,
+        id_column="row_id",
+        strip_target_columns=[],
+        protected_feature_columns=[],
+        sealed_dirs=[],
+        prepared_list=[],
+        in_dir=in_dir,
+    )
+    assert is_win is False
+    parsed_staged = yaml.safe_load(in_entry.read_text(encoding="utf-8"))
+    assert parsed_staged["genome_fasta"] == "genome.fa"
+    assert parsed_staged["template_bed"] == "windows.bed"
+    assert "targets" not in parsed_staged
+    assert str(nat_src) not in in_entry.read_text(encoding="utf-8")
+
+    # 3a. Existing dest_dir with symlinked subdir MUST NOT chmod victim_dir!
+    stage_out = sandbox_tmp_dir / "nat_stage_out"
+    stage_out.mkdir(parents=True, exist_ok=True)
+    victim_dir = sandbox_tmp_dir / "victim_external_dir"
+    victim_dir.mkdir(parents=True, exist_ok=True)
+    os.chmod(victim_dir, 0o755)
+    pre_dest = stage_out / "pool_nat_inputs"
+    pre_dest.mkdir(parents=True, exist_ok=True)
+    (pre_dest / "sneaky_link").symlink_to(victim_dir, target_is_directory=True)
+    with pytest.raises(SymlinkViolationError):
+        _stage_unlabeled_augmented_inputs_readonly(
+            in_dir=in_dir,
+            in_entrypoint=in_entry,
+            target_kind=TargetKind.PROFILE_1D,
+            is_windowed=False,
+            output_dir=stage_out,
+            output_prefix="pool_nat",
+        )
+    assert stat.S_IMODE(os.lstat(victim_dir).st_mode) == 0o755
+
+    # Clean staging succeeds and hashes entire directory tree (not just yaml)
+    (pre_dest / "sneaky_link").unlink()
+    staged_rel, staged_tree_sha = _stage_unlabeled_augmented_inputs_readonly(
+        in_dir=in_dir,
+        in_entrypoint=in_entry,
+        target_kind=TargetKind.PROFILE_1D,
+        is_windowed=False,
+        output_dir=stage_out,
+        output_prefix="pool_nat",
+    )
+    assert staged_rel == "pool_nat_inputs/aug_unlabeled.init.yaml"
+    assert staged_tree_sha == hash_directory_tree(stage_out / "pool_nat_inputs")
+
+    # --- 2a. Multi-species native seq2initiation cross-species bypass & geometry mismatch ---
+    rng = np.random.default_rng(1234)
+    bases = np.array(list("ACGT"))
+    human_val_seq = "".join(rng.choice(bases, size=120).tolist())
+    mouse_val_seq = "".join(rng.choice(bases, size=120).tolist())
+    clean_aug_seq = "".join(rng.choice(bases, size=120).tolist())
+
+    ms_dir = sandbox_tmp_dir / "ms_native"
+    ms_dir.mkdir(parents=True, exist_ok=True)
+    h_fa = ms_dir / "human_val.fa"
+    h_bed = ms_dir / "human_val.bed"
+    h_fa.write_text(f">chr2\n{human_val_seq}\n", encoding="utf-8")
+    h_bed.write_text("chr2\t0\t120\t.\t0\t+\n", encoding="utf-8")
+    m_fa = ms_dir / "mouse_val.fa"
+    m_bed = ms_dir / "mouse_val.bed"
+    m_fa.write_text(f">chr9\n{mouse_val_seq}\n", encoding="utf-8")
+    m_bed.write_text("chr9\t0\t120\t.\t0\t+\n", encoding="utf-8")
+    ms_val_yaml = ms_dir / "val.init.yaml"
+    ms_val_yaml.write_text(
+        yaml.safe_dump(
+            {
+                "species": [
+                    {
+                        "species": "human",
+                        "genome_fasta": "human_val.fa",
+                        "template_bed": "human_val.bed",
+                    },
+                    {
+                        "species": "mouse",
+                        "genome_fasta": "mouse_val.fa",
+                        "template_bed": "mouse_val.bed",
+                    },
+                ]
+            },
+            sort_keys=False,
+        ),
+        encoding="utf-8",
+    )
+    ms_prep = PreparedSplitFiles(
+        task_name="seq2initiation",
+        target_kind=TargetKind.PROFILE_1D,
+        id_column="row_id",
+        target_columns=["profile"],
+        train_path=ms_val_yaml,
+        val_inputs_path=ms_val_yaml,
+        val_labels_path=ms_val_yaml,
+        val_inputs_mount_dir=ms_dir,
+        example_submission_path=ms_val_yaml,
+        prediction_file_ext=".npz",
+        n_train=2,
+        n_val=2,
+        dataset_sha256="a" * 64,
+        metadata={"geometry": "multi_species", "config": {}},
+    )
+
+    # Leaky aug pool with OMITTED species & renamed contig containing exact human val DNA
+    leak_fa = ms_dir / "leak_aug.fa"
+    leak_bed = ms_dir / "leak_aug.bed"
+    leak_fa.write_text(f">fake_chr99\n{human_val_seq}\n", encoding="utf-8")
+    leak_bed.write_text("fake_chr99\t0\t120\t.\t0\t+\n", encoding="utf-8")
+    for label, aug_doc in (
+        ("omitted_species", {"genome_fasta": "leak_aug.fa", "template_bed": "leak_aug.bed"}),
+        (
+            "renamed_species",
+            {"species": "aug_pool", "genome_fasta": "leak_aug.fa", "template_bed": "leak_aug.bed"},
+        ),
+        (
+            "two_entry_species",
+            {
+                "species": [
+                    {
+                        "species": "aug_s1",
+                        "genome_fasta": "leak_aug.fa",
+                        "template_bed": "leak_aug.bed",
+                    },
+                    {
+                        "species": "aug_s2",
+                        "genome_fasta": "leak_aug.fa",
+                        "template_bed": "leak_aug.bed",
+                    },
+                ]
+            },
+        ),
+    ):
+        aug_y = ms_dir / f"aug_{label}.init.yaml"
+        aug_y.write_text(yaml.safe_dump(aug_doc, sort_keys=False), encoding="utf-8")
+        with pytest.raises(DistillError, match=r"Anti-leakage violation"):
+            _audit_augmented_inputs_no_leakage(
+                task_name="seq2initiation",
+                target_kind=TargetKind.PROFILE_1D,
+                is_windowed=False,
+                in_entrypoint=aug_y,
+                prepared_list=[ms_prep],
+                task_config={},
+                homology_threshold=0.5,
+                audit_scratch=sandbox_tmp_dir / f"audit_{label}",
+            )
+
+    # Disjoint DNA with matching contig name on explicit distinct species passes cleanly!
+    clean_fa = ms_dir / "clean_aug.fa"
+    clean_bed = ms_dir / "clean_aug.bed"
+    clean_fa.write_text(f">chr2\n{clean_aug_seq}\n", encoding="utf-8")
+    clean_bed.write_text("chr2\t0\t120\t.\t0\t+\n", encoding="utf-8")
+    clean_aug_y = ms_dir / "aug_clean_distinct.init.yaml"
+    clean_aug_y.write_text(
+        yaml.safe_dump(
+            {
+                "species": "zebrafish",
+                "genome_fasta": "clean_aug.fa",
+                "template_bed": "clean_aug.bed",
+            },
+            sort_keys=False,
+        ),
+        encoding="utf-8",
+    )
+    _audit_augmented_inputs_no_leakage(
+        task_name="seq2initiation",
+        target_kind=TargetKind.PROFILE_1D,
+        is_windowed=False,
+        in_entrypoint=clean_aug_y,
+        prepared_list=[ms_prep],
+        task_config={},
+        homology_threshold=0.5,
+        audit_scratch=sandbox_tmp_dir / "audit_clean_distinct",
+    )
+
+    # Geometry mismatch (windowed .npz prep given native .init.yaml) MUST fail closed!
+    win_prep = ms_prep.model_copy(
+        update={
+            "val_inputs_mount_dir": None,
+            "val_inputs_path": ms_dir / "val.npz",
+            "val_labels_path": ms_dir / "val.npz",
+            "metadata": {"geometry": "windowed", "config": {}},
+        }
+    )
+    with pytest.raises(DistillError, match="geometry mismatch"):
+        _audit_augmented_inputs_no_leakage(
+            task_name="seq2initiation",
+            target_kind=TargetKind.PROFILE_1D,
+            is_windowed=False,
+            in_entrypoint=clean_aug_y,
+            prepared_list=[win_prep],
+            task_config={},
+            homology_threshold=0.5,
+            audit_scratch=sandbox_tmp_dir / "audit_geom_mismatch",
+        )
+
+    # --- 2b. Policy homology_threshold=0.2 enforced + 2c. Custom seq_col="dna_seq" + OOD ---
+    sandbox = BwrapSandbox(use_cgroups=False)
+    src_paths, _src_pol, _src_prep, src_db, src_gdb = _setup_bwrap_scalar_source_lab(
+        sandbox_tmp_dir, lab_id="p2-hom-src", seed=555
+    )
+    try:
+        spec = build_diversity_ensemble(
+            src_paths,
+            method="simplex",
+            max_members=2,
+            n_cv_folds=4,
+            ensemble_id="p2-hom-ens",
+            seed=555,
+        )
+        spec_path = src_paths.ensembles_dir / f"{spec.ensemble_id}.json"
+
+        # Strict target lab (homology_threshold=0.2)
+        strict_paths = LabPaths.for_lab("p2-strict-hom", weave_home=sandbox_tmp_dir / ".weave")
+        strict_paths.ensure_dirs(create_worktree=True)
+        raw_strict = sandbox_tmp_dir / "raw_strict_hom"
+        raw_strict.mkdir(parents=True, exist_ok=True)
+        tr_df = _build_gc_at_dataframe(24, seed=601, prefix="sh_tr")
+        va_df = _build_gc_at_dataframe(20, seed=602, prefix="sh_va")
+        tr_df.to_parquet(raw_strict / "train.parquet", index=False)
+        va_df.to_parquet(raw_strict / "val.parquet", index=False)
+        strict_prep = SEQ2FUNC_TASK.prepare_dataset(
+            DatasetBundle(
+                train_path=raw_strict / "train.parquet",
+                val_path=raw_strict / "val.parquet",
+            ),
+            public_dir=strict_paths.lab_home / "data",
+            sealed_dir=strict_paths.sealed_dir,
+            seed=601,
+        )
+        strict_policy = CampaignPolicy(
+            lab_id="p2-strict-hom",
+            task_name="seq2function",
+            primary_metric="fragment_all.pearson_r",
+            feedback_mode=FeedbackMode.FULL,
+            homology_threshold=0.2,
+        )
+        _write_policy(strict_paths, strict_policy)
+
+        # Build a sequence sharing ~60% of a val sequence (Jaccard > 0.2, < 0.5)
+        va_seq0 = str(va_df["sequence"].iloc[0])
+        near_hom = va_seq0[:21] + ("A" * (len(va_seq0) - 21))
+        hom_df = _build_gc_at_dataframe(8, seed=603, prefix="sh_aug")
+        hom_df.loc[0, "sequence"] = near_hom
+        hom_pq = sandbox_tmp_dir / "hom_043.parquet"
+        hom_df.to_parquet(hom_pq, index=False)
+        with pytest.raises(DistillError, match=r"Anti-leakage violation.*validation"):
+            materialize_augmented_teacher_targets(
+                source=spec_path,
+                extra_inputs=hom_pq,
+                output_dir=strict_prep.train_path.parent,
+                target_paths=strict_paths,
+                target_policy=strict_policy,
+                target_prepared=strict_prep,
+                sandbox=sandbox,
+            )
+
+        # 2c. Custom seq_col="dna_seq" + OOD suite with column "sequence"
+        cust_dir = sandbox_tmp_dir / "custom_seqcol"
+        cust_dir.mkdir(parents=True, exist_ok=True)
+        c_tr = _build_gc_at_dataframe(16, seed=701, prefix="ct_tr").rename(
+            columns={"sequence": "dna_seq"}
+        )
+        c_va = _build_gc_at_dataframe(14, seed=702, prefix="ct_va").rename(
+            columns={"sequence": "dna_seq"}
+        )
+        c_ood = _build_gc_at_dataframe(10, seed=703, prefix="ct_ood")  # default "sequence"!
+        c_tr.to_parquet(cust_dir / "tr.parquet", index=False)
+        c_va.to_parquet(cust_dir / "va.parquet", index=False)
+        c_ood.to_parquet(cust_dir / "ood.parquet", index=False)
+        c_prep = SEQ2FUNC_TASK.prepare_dataset(
+            DatasetBundle(
+                train_path=cust_dir / "tr.parquet",
+                val_path=cust_dir / "va.parquet",
+                test_path=cust_dir / "ood.parquet",
+                task_config={"seq_col": "dna_seq"},
+            ),
+            public_dir=cust_dir / "pub",
+            sealed_dir=cust_dir / "sealed",
+            seed=701,
+        )
+        c_aug_ok = _build_gc_at_dataframe(10, seed=704, prefix="ct_aug").rename(
+            columns={"sequence": "dna_seq"}
+        )[["row_id", "dna_seq"]]
+        c_aug_ok_pq = cust_dir / "aug_ok.parquet"
+        c_aug_ok.to_parquet(c_aug_ok_pq, index=False)
+        # Clean pool MUST NOT crash against OOD suite using "sequence"
+        _audit_augmented_inputs_no_leakage(
+            task_name="seq2function",
+            target_kind=TargetKind.SCALAR,
+            is_windowed=False,
+            in_entrypoint=c_aug_ok_pq,
+            prepared_list=[c_prep],
+            task_config={"seq_col": "dna_seq"},
+            homology_threshold=0.5,
+            audit_scratch=cust_dir / "audit_ok",
+        )
+        # Leaky pool matching OOD "sequence" MUST still fail closed!
+        c_aug_leak = c_aug_ok.copy()
+        c_aug_leak.loc[0, "dna_seq"] = str(c_ood["sequence"].iloc[0])
+        c_aug_leak_pq = cust_dir / "aug_leak.parquet"
+        c_aug_leak.to_parquet(c_aug_leak_pq, index=False)
+        with pytest.raises(DistillError, match=r"Anti-leakage violation.*heldout_test"):
+            _audit_augmented_inputs_no_leakage(
+                task_name="seq2function",
+                target_kind=TargetKind.SCALAR,
+                is_windowed=False,
+                in_entrypoint=c_aug_leak_pq,
+                prepared_list=[c_prep],
+                task_config={"seq_col": "dna_seq"},
+                homology_threshold=0.5,
+                audit_scratch=cust_dir / "audit_leak",
+            )
+
+        # --- 4. `weave distill-label --lab-id` holds exclusive `daemon.lock` + legacy seed ---
+        lock_lab_paths = LabPaths.for_lab("p2-lock-lab", weave_home=sandbox_tmp_dir / ".weave")
+        lock_lab_paths.ensure_dirs(create_worktree=True)
+        atomic_write_text(
+            lock_lab_paths.sealed_dir / "prepared_splits.json",
+            strict_prep.model_dump_json(indent=2) + "\n",
+            mode=0o600,
+        )
+        lock_pol = CampaignPolicy(
+            lab_id="p2-lock-lab",
+            task_name="seq2function",
+            primary_metric="fragment_all.pearson_r",
+            feedback_mode=FeedbackMode.LADDER,
+        )
+        _write_policy(lock_lab_paths, lock_pol)
+        ldb = LabDB(lock_lab_paths.db_path)
+        try:
+            ldb.set_meta("prepared_splits", strict_prep.model_dump(mode="json"))
+            # Seed legacy singular `teacher_aug_manifest` without `teacher_aug_manifests` list
+            ldb.set_meta(
+                "teacher_aug_manifest",
+                {"targets_file": "legacy_pool.parquet", "n_rows": 5},
+            )
+            LedgerStore(lock_lab_paths, ldb, lock_pol.feedback_mode).append_event(
+                "anchor", lock_pol.lab_id, {"trivial": {"primary_score": 0.0}}
+            )
+        finally:
+            ldb.close()
+
+        lock_held_during_call = [False]
+        real_mat = materialize_augmented_teacher_targets
+
+        def _spy_mat(*args: Any, **kwargs: Any) -> Any:
+            probe_fd = os.open(lock_lab_paths.run_dir / "daemon.lock", os.O_RDWR)
+            try:
+                try:
+                    fcntl.flock(probe_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                except BlockingIOError:
+                    lock_held_during_call[0] = True
+                else:
+                    fcntl.flock(probe_fd, fcntl.LOCK_UN)
+            finally:
+                os.close(probe_fd)
+            return real_mat(*args, **kwargs)
+
+        clean_aug = _build_gc_at_dataframe(10, seed=808, prefix="lk_aug")
+        clean_pq = sandbox_tmp_dir / "lock_clean_aug.parquet"
+        clean_aug.to_parquet(clean_pq, index=False)
+
+        runner = CliRunner()
+        with patch("weave.cli.app.materialize_augmented_teacher_targets", side_effect=_spy_mat):
+            res = runner.invoke(
+                app,
+                [
+                    "distill-label",
+                    "--teachers",
+                    str(spec_path),
+                    "--inputs",
+                    str(clean_pq),
+                    "--lab-id",
+                    "p2-lock-lab",
+                    "--labs-root",
+                    str(sandbox_tmp_dir / ".weave"),
+                    "--output-prefix",
+                    "pool_lock",
+                    "--json",
+                ],
+            )
+        assert res.exit_code == 0, res.output
+        assert lock_held_during_call[0] is True, "daemon.lock was NOT exclusively held!"
+
+        # Verify lock was released cleanly after exit
+        after_fd = os.open(lock_lab_paths.run_dir / "daemon.lock", os.O_RDWR)
+        try:
+            fcntl.flock(after_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            fcntl.flock(after_fd, fcntl.LOCK_UN)
+        finally:
+            os.close(after_fd)
+
+        # Verify legacy singular manifest preserved + LADDER sanitized ledger parity holds!
+        ldb2 = LabDB(lock_lab_paths.db_path)
+        try:
+            all_mfs = ldb2.get_meta("teacher_aug_manifests")
+        finally:
+            ldb2.close()
+        assert {m["targets_file"] for m in all_mfs} == {
+            "legacy_pool.parquet",
+            "pool_lock.parquet",
+        }
+        from weave.lab.ledger import verify_lab_integrity
+
+        vpol, vint = verify_lab_integrity(lock_lab_paths)
+        assert vpol is not None
+        assert vint["policy_ok"] is True, vint
+        assert vint["ledger_ok"] is True, vint
+        assert vint["sanitized_ledger_ok"] is True, vint
     finally:
         src_db.close()
         src_gdb.close()

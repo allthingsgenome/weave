@@ -1321,3 +1321,59 @@ def test_grade_worker_blend_rejects_symlinked_grandparent_with_existing_child(
     assert err["ok"] is False
     assert err["error_type"] == "SymlinkViolationError"
     assert not (existing_sub / "blended.parquet").exists()
+
+
+def test_grade_worker_blend_rejects_symlink_dotdot_escape_without_side_effects(
+    tmp_path: Path,
+) -> None:
+    """`blend` must reject `work/link/../pwn.parquet` and create zero side-effect dirs."""
+    p1 = tmp_path / "m1.parquet"
+    pd.DataFrame({"row_id": ["r0", "r1"], "y": [1.0, 2.0]}).to_parquet(p1, index=False)
+
+    victim = tmp_path / "victim"
+    victim_sub = victim / "sub"
+    victim_sub.mkdir(parents=True, exist_ok=True)
+    work = tmp_path / "work"
+    work.mkdir(parents=True, exist_ok=True)
+    link = work / "link"
+    link.symlink_to(victim_sub, target_is_directory=True)
+
+    for rel_escape in ("../pwn.parquet", "../side_effect_dir/pwn.parquet"):
+        escaped_out = f"{link}/{rel_escape}"
+        req_json = tmp_path / f"esc_req_{abs(hash(rel_escape))}.json"
+        out_json = tmp_path / f"esc_out_{abs(hash(rel_escape))}.json"
+        req_json.write_text(
+            json.dumps(
+                {
+                    "mode": "blend",
+                    "pred_paths": [str(p1)],
+                    "weights": [1.0],
+                    "output_path": escaped_out,
+                    "target_kind": "scalar",
+                    "clip_unit_interval": False,
+                }
+            ),
+            encoding="utf-8",
+        )
+        proc = subprocess.run(
+            [
+                sys.executable,
+                "-I",
+                str(_WORKTREE_GRADE_WORKER_SCRIPT),
+                "--request",
+                str(req_json),
+                "--output",
+                str(out_json),
+            ],
+            text=True,
+            capture_output=True,
+            check=False,
+            timeout=30,
+        )
+        assert proc.returncode != 0
+        err = json.loads(out_json.read_text(encoding="utf-8"))
+        assert err["ok"] is False
+        assert err["error_type"] in {"PathContainmentError", "SymlinkViolationError"}
+
+    assert not (victim / "pwn.parquet").exists()
+    assert not (victim / "side_effect_dir").exists()

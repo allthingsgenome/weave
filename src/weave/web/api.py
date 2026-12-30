@@ -3508,10 +3508,12 @@ async def stream_lab_events(
         try:
             close_fut = asyncio.get_running_loop().run_in_executor(None, _close_watchers)
         except RuntimeError:
-            _close_watchers()
-            if sub is not None:
-                _reader, pending_writer = sub
-                pending_writer.close()
+            try:
+                _close_watchers()
+            finally:
+                if sub is not None:
+                    _reader, pending_writer = sub
+                    pending_writer.close()
         else:
             try:
                 await asyncio.shield(close_fut)

@@ -2259,6 +2259,8 @@ class LabDaemon(PortfolioBrokerHandler):
 
             with self._adapters_lock:
                 self._active_adapters.clear()
+                self._active_tiers.clear()
+                self._active_session_modes.clear()
                 self._active_adapters_snapshot = ()
             self._portfolio = None
             self._active_round_id = None
