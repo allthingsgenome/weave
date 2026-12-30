@@ -191,7 +191,7 @@ pixi run weave run \
   --web
 ```
 
-In portfolio mode, `--portfolio-schedule async` refills freed slots immediately without waiting for slow siblings (optionally add `--coordinator-wake-every N`, `--min-evals-before-prune N`, and repeatable `--branch-model-tier tier=model` for heterogeneous frontier + sprint branches), and the Coordinator can fork multi-parent crossovers via `weave portfolio create-branch --parents primary,secondary` (mounting secondary parents read-only at `/lab/parents/<id>/`). For multi-island cluster runs on `local_gpu` or `slurm`, combine top models across labs with `weave ensemble --labs island-a,island-b` (see [Remote Compute & HPC Setup](remote-compute.md)).
+In portfolio mode, `--portfolio-schedule async` refills freed slots immediately without waiting for slow siblings (optionally add `--coordinator-wake-every N`, `--min-evals-before-prune N`, and repeatable `--branch-model-tier tier=model` for heterogeneous frontier + sprint branches). The Coordinator can also bound sprint rounds with `--max-turns` / `--time-limit-s` and fork multi-parent crossovers via `weave portfolio create-branch --parents primary,secondary` (mounting secondary parents read-only at `/lab/parents/<id>/`). For multi-island cluster runs on `local_gpu` or `slurm`, combine top models across labs with `weave ensemble --labs island-a,island-b` (see [Remote Compute & HPC Setup](remote-compute.md)).
 
 ---
 
@@ -232,6 +232,6 @@ pixi run weave distill-label \
   --lab-id demo-student
 ```
 
-*(For GPU teacher inference during Stage 2 init, pass `--teacher-backend colab --teacher-gpu L4` or `--teacher-backend ssh`.)*
+*(For GPU teacher inference during Stage 2 init, pass `--teacher-backend local_gpu|slurm|colab|ssh --teacher-gpu <SHAPE>`—plus `--teacher-parallel-workers N` on `local_gpu`/`slurm` and `--teacher-prefer-oof` when teachers archived `oof_train_preds.*`.)*
 
-See [Remote Compute & HPC Setup](remote-compute.md) to add Colab or SSH GPUs, or [Authoring Custom Tasks](custom-tasks.md) to plug in your own benchmark.
+See [Remote Compute & HPC Setup](remote-compute.md) to add local multi-GPU, Slurm HPC, Colab, or SSH GPUs, or [Authoring Custom Tasks](custom-tasks.md) to plug in your own benchmark.

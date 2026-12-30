@@ -2342,7 +2342,8 @@ def exec_cmd(
         str | None, typer.Option("--job-id", help="Detached job ID for status/logs/cancel.")
     ] = None,
     backend: Annotated[
-        str, typer.Option("--backend", help="Compute backend (local|colab|ssh).")
+        str,
+        typer.Option("--backend", help="Compute backend (local|local_gpu|slurm|colab|ssh)."),
     ] = "local",
     gpu: Annotated[
         str | None,
@@ -2603,7 +2604,8 @@ def eval_cmd(
         str | None, typer.Option("--phase", help="Evaluation phase (research|baseline).")
     ] = None,
     backend: Annotated[
-        str, typer.Option("--backend", help="Evaluation backend (local|colab|ssh).")
+        str,
+        typer.Option("--backend", help="Evaluation backend (local|local_gpu|slurm|colab|ssh)."),
     ] = "local",
     gpu: Annotated[
         str | None,

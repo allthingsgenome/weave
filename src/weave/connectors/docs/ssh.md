@@ -4,7 +4,7 @@ Runs remote GPU/CPU jobs over OpenSSH (`SshTarget`) with multiplexed `ControlMas
 
 ## Transport & Lifecycle
 
-- **Configuration:** Configured via `WEAVE_SSH_HOST` (required), optional `WEAVE_SSH_USER`, `WEAVE_SSH_PORT`, `WEAVE_SSH_IDENTITY_FILE`, `WEAVE_SSH_CONTROL_DIR`, and `WEAVE_SSH_REMOTE_ROOT`. When `WEAVE_SSH_REMOTE_ROOT` is unset, Weave defaults to a user-private `~/.weave_remote` directory (`0o700`) resolved on the remote host to avoid multi-user `/tmp` collisions.
+- **Configuration:** Configured via `WEAVE_SSH_HOST` (required), optional `WEAVE_SSH_USER`, `WEAVE_SSH_PORT` (default `22`), `WEAVE_SSH_IDENTITY_FILE`, `WEAVE_SSH_CONTROL_DIR` (default `$WEAVE_HOME/ssh_ctrl`), `WEAVE_SSH_CONNECT_TIMEOUT_S` (default `15`), and `WEAVE_SSH_REMOTE_ROOT`. When `WEAVE_SSH_REMOTE_ROOT` is unset, Weave defaults to a user-private `~/.weave_remote` directory (`0o700`) resolved on the remote host to avoid multi-user `/tmp` collisions.
 - **Connection Multiplexing:** All `ssh` and `rsync` commands pass `-o ControlMaster=auto`, `-o ControlPersist=120`, `-o ServerAliveInterval=30`, `-o BatchMode=yes`, plus configured port and identity key.
 - **Process-Group Cleanup:** Host `ssh` and `rsync` calls run via `ProcessRegistry` (`Popen(start_new_session=True)`). `terminate()` kills lingering remote PGIDs and exits the `ControlMaster` socket.
 

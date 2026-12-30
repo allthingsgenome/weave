@@ -18,6 +18,7 @@ Submits GPU and CPU jobs to a Slurm HPC cluster using `sbatch`, `squeue`, `sacct
 | `WEAVE_SLURM_GRES_MAP` | *(unset)* | JSON object or `K=V,K2=V2` mapping normalized GPU shapes to `--gres` strings (e.g. `H100=gpu:h100:1,2xH100=gpu:h100:2`). |
 | `WEAVE_SLURM_REQUEUE` | `true` | Passes `--requeue` to `sbatch` for preemptible partitions. |
 | `WEAVE_SLURM_EXTRA_ARGS` | *(unset)* | Optional validated extra `sbatch` flags (`--wrap`, `--output`, `--error`, `--export`, `--export-file`, `--get-user-env`, `-o`, `-e`, clustered variants, and shell metacharacters are rejected). |
+| `WEAVE_SLURM_BIN_DIR` | *(unset)* | Optional directory override for Slurm client binaries (`sbatch`, `squeue`, `sacct`, `scancel`, `sinfo`). |
 
 ## GPU Shapes & Multi-GPU Requests
 

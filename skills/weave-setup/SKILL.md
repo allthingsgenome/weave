@@ -19,7 +19,7 @@ Before asking, inspect:
 
 ## 2. Select Mode & Interview Step-by-Step
 
-- **Mode 1 (`seq2function`, etc.):** Fits a registered task.
+- **Mode 1 (`seq2function`, `seq2initiation`, etc.):** Fits a registered task.
 - **Mode 2 (New `TaskSpec`):** New modalities/audits/metrics (Perturb-seq, protein fitness, ADMET); read `references/taskspec-scaffolding.md` first.
 
 Resolve all **5 mandatory areas** interactively:
@@ -32,8 +32,8 @@ Resolve all **5 mandatory areas** interactively:
 | :--- | :--- |
 | **Splits & OOD** | Scale/subset, group axis (chrom, locus, homology, donor/rep, perturbation), col map, dup/`NaN`/`±inf` policy, `--test`, `--ism`, `--motif-grammar`, `--synthetic`, `--ood name=path`. |
 | **Lab Paths** | Zone 1 (`--labs-root`/`--lab-home`), Zone 2 (`--workspace` or `--attach <repo> --base-ref <ref>`), disk quota. Never `/tmp` or `/var/tmp`. |
-| **Connectors** | `--allowed-backends` (`local`,`colab`,`ssh`), `--allowed-gpus`, `--max-compute-budget`, `--reserve-budget`, `--checkpoint-sync-min`, `--idle-reap-min`. Report Colab balance; `ssh` needs `SshTarget`. |
-| **Metrics & Policy** | `--primary-metric` + direction, `--reference-score`, `--max-val-evals`, `--feedback-mode` (`full`\|`ladder`\|`thresholdout`), `--eval-isolation-mode` (`strict-blind`\|`public-val-inputs`), `--egress-profile` (`offline`\|`packages-only`\|`packages+literature`\|`packages+literature+hf`\|`open`), `--agent`/provider. |
+| **Connectors** | `--allowed-backends` (`local`,`local_gpu`,`slurm`,`colab`,`ssh`), `--allowed-gpus`, `--allow-high-burn`, `--max-compute-budget`, `--reserve-budget`, `--budget-unit`, `--checkpoint-sync-min`, `--idle-reap-min`. Report Colab balance; `local_gpu` uses `nvidia-smi`/`WEAVE_LOCAL_GPUS`; `slurm` needs `WEAVE_SLURM_*` + `WEAVE_SLURM_SIF`/`WEAVE_SANDBOX_SIF` for blinded eval; `ssh` needs `SshTarget` (`WEAVE_SSH_HOST`). |
+| **Metrics & Policy** | `--primary-metric` + direction, `--reference-score`, `--max-val-evals`, `eval_limits` (`--max-infer-s`, `--max-ckpt-mb`, `--metric-floor`, `--metric-ceiling`), portfolio (`--branches >= 2`, `--portfolio-schedule sync|async`, `--coordinator-wake-every`, `--min-evals-before-prune`, `--branch-model-tier`), optional `--teachers`/`--catalog-priors`, `--feedback-mode` (`full`\|`ladder`\|`thresholdout`), `--eval-isolation-mode` (`strict-blind`\|`public-val-inputs`), `--egress-profile` (`offline`\|`packages-only`\|`packages+literature`\|`packages+literature+hf`\|`open`), `--agent`/provider. |
 | **Phase 0 & Brief** | Run CPU-only `weave baseline` first? Scope (`--user-prompt`). (Mode 2: gotchas for `<4 KB` `brief.md`.) |
 
 ## 3. Stage, Scaffold & Verify
@@ -42,7 +42,7 @@ Resolve all **5 mandatory areas** interactively:
 2. **Minimal starter:** Never pre-bake a ConvNet, transformer, or tuned `train.py`; leave modeling to `weave baseline`/`weave run`.
 3. **Mode 2 only:** Build `src/weave/tasks/<name>/` per `references/taskspec-scaffolding.md` (never edit `src/weave/lab/`), register `weave.tasks` entry point, run `pixi install` (never `pip`), pass `test_import_dag.py` + task tests.
 4. For `--attach`, verify `git ls-tree -r --name-only <base-ref>` has zero raw tables, val labels, or test files.
-5. Run `pixi run weave init ...` (omit unset optional cols), verify intact SHA-256 chain via `pixi run weave status --lab-id <id> --labs-root <root>`, and hand off `weave baseline`, `weave run --web`, `weave eval-test`, and `weave reap`.
+5. Run `pixi run weave init ...` (omit unset optional cols), verify intact SHA-256 chain via `pixi run weave status --lab-id <id> --labs-root <root>`, and hand off `weave baseline`, `weave run --web`, `weave ensemble`, `weave eval-test`, and `weave reap`.
 
 ## Red Flags (Refuse & Correct)
 

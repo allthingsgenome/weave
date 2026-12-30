@@ -6,6 +6,8 @@ Weave executes commands via `weave exec` across configured compute backends (`lo
 
 ```bash
 weave exec --backend local -- python train.py
+weave exec --backend local_gpu --gpu L4 --detach -- python train.py
+weave exec --backend slurm --gpu H100 --detach -- python train.py
 weave exec --backend colab --gpu T4 -- python train.py
 weave exec --backend colab --gpu T4+hm,L4 --detach -- python train.py
 weave exec --backend colab --min-vram-gb 80 --acquire-timeout 600 --detach -- python train_large.py

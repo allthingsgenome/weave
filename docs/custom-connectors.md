@@ -1,8 +1,8 @@
 # Authoring Custom Compute Connectors (`ComputeConnector`)
 
-Weave discovers compute backends lazily via standard Python `importlib.metadata` entry points (`weave.connectors`). You can add a cloud or cluster backend—such as **Google Cloud (GCP)**, **AWS EC2**, **Slurm**, **Modal**, or **RunPod**—as an external Python package without modifying Weave's core `lab`, `cli`, or `leases` modules.
+Weave discovers compute backends lazily via standard Python `importlib.metadata` entry points (`weave.connectors`). You can add a cloud or cluster backend—such as **Google Cloud (GCP)**, **AWS EC2**, **Modal**, or **RunPod**—as an external Python package without modifying Weave's core `lab`, `cli`, or `leases` modules.
 
-> **Shortcut for static cloud VMs:** If you already have a running GCP Compute Engine or AWS EC2 GPU VM with SSH access, you can use it immediately with zero new code via the built-in `ssh` backend (see [Remote Compute & HPC Setup](remote-compute.md#2-remote-ssh-gpu-servers-ssh-backend)). Build a custom connector when you want **on-demand VM/job provisioning, spot preemption handling, cloud-native billing (`--budget-unit usd`), or custom cluster schedulers**.
+> **Shortcut for built-in clusters & static VMs:** Weave already ships built-in connectors for `local`, `local_gpu` (exclusive multi-GPU workstations), `slurm` (native Slurm HPC clusters), `colab`, and `ssh` (any static GCP/AWS/university GPU VM with SSH access—see [Remote Compute & HPC Setup](remote-compute.md)). Build a custom connector when you want **on-demand cloud VM/job provisioning, cloud spot preemption handling, cloud-native billing (`--budget-unit usd`), or custom schedulers (PBS/LSF/Kubernetes)**.
 
 ---
 
@@ -21,7 +21,7 @@ Your connector class must satisfy `weave.connectors.base.ComputeConnector` (veri
 | `submit(handle, job: JobSpec) -> JobRef` | Launch a synchronous or detached (`job.detach=True`) remote command and return an opaque `JobRef`. |
 | `poll(ref: JobRef) -> JobStatus` | Return current `JobState` (`PENDING`, `RUNNING`, `SUCCEEDED`, `FAILED`, `PREEMPTED`, `CANCELLED`), `exit_code`, and `preempted` flag. |
 | `tail_logs(ref: JobRef, *, offset=0, max_bytes=65536) -> tuple[bytes, int]` | Incrementally read remote job logs starting at byte `offset`, returning `(chunk_bytes, next_offset)`. |
-| `stage_out(handle, remote_src, local_dst, *, anchor_root=None) -> VerifiedManifest` | Download and SHA-256 verify artifacts back to the host (honoring optional `anchor_root` symlink containment). |
+| `stage_out(handle, remote_src, local_dst) -> VerifiedManifest` | Download and SHA-256 verify artifacts back to the host (optionally accepting `*, anchor_root=None` for symlink-safe containment). |
 | `heartbeat(handle) -> HeartbeatStatus` | Check whether the worker is still alive or was preempted (`alive`, `preempted`, optional `remaining_budget`). |
 | `terminate(handle) -> None` | Unconditionally tear down the worker/VM—even if called mid-provision after cancellation. |
 | `list_leases() -> list[WorkerHandle]` | Return all currently tracked live handles for orphan reconciliation (`weave reap`). |
@@ -47,6 +47,14 @@ Weave resolves these optional hooks dynamically via `getattr`, so minimal connec
   - `policy.allow_high_burn=False` enforcement in both `LabDaemon` and `BlindedGrader`.
 - **`docs_path` attribute or `docs_path() -> Path | None`**
   Path to a concise Markdown file (e.g. `gcp.md`) or directory of `*.md` files describing your backend's GPU shapes, pricing, and caveats. Weave stages it read-only (`0o444`, symlink-safe) into Zone 2 `/lab/compute/<backend>.md` alongside `/lab/compute/README.md` so the agent discovers your backend automatically.
+- **`supports_parallel_replay: bool` (default `False`)**
+  Set `supports_parallel_replay = True` on multi-GPU or cluster backends (such as `local_gpu` and `slurm`) that can safely fan out concurrent isolated workers. Automatically enables parallel `K`-worker ensemble replay (`weave eval-test --ensemble ... --parallel-workers K`) and parallel Stage 2 teacher distillation (`weave init --teachers ... --teacher-parallel-workers K` / `weave distill-label --teacher-parallel-workers K`).
+- **`cancel_job(ref: JobRef) -> None`**
+  Enables targeted per-job cancellation (`weave exec cancel <job_id>`, e.g., `scancel` on Slurm or PGID termination on `local_gpu`) without terminating the entire worker lease.
+- **`recommended_poll_interval_s: float`**
+  Optional polling interval hint (in seconds, e.g. `5.0`) used by `LabDaemon` and `BlindedGrader` to avoid hammering batch schedulers or remote endpoints during `poll()`.
+- **`configure_acquisition(*, acquire_retries=..., acquire_interval_s=...)`**
+  Receives runtime `--acquire-retries` and `--acquire-interval-s` overrides from `LabDaemon`.
 - **`request_stop(*, grace_s: float = 3.0) -> int` and `is_stop_requested: bool`**
   Enables instant PGID abort of in-flight CLI/SDK calls when the operator sends `Ctrl-C`, cancels a capacity wait, or trips a budget limit (use `weave.connectors.base.ProcessRegistry`).
 - **`configure_callbacks(*, on_budget_trip=..., prior_spend_fn=...)`**
@@ -102,6 +110,7 @@ class GcpConnector:
     """Example dynamic GCP Compute Engine GPU connector."""
 
     docs_path: Path = Path(__file__).resolve().parent / "gcp.md"
+    supports_parallel_replay: bool = False  # Set True if each worker uses an isolated VM/slot
 
     def __init__(self, *, project: str | None = None, zone: str = "us-central1-a") -> None:
         self._project = project or os.environ.get("GOOGLE_CLOUD_PROJECT", "").strip()
@@ -200,5 +209,6 @@ pixi run weave init \
 1. **Keep cloud credentials strictly in Zone 1:** Never forward `GOOGLE_APPLICATION_CREDENTIALS`, `AWS_SECRET_ACCESS_KEY`, or cloud metadata access into the Zone 2 agent sandbox.
 2. **Idempotent, zero-leak teardown:** `terminate(handle)` must cleanly destroy remote instances even if `provision()` was cancelled mid-boot; label remote VMs with `lease_id` so `weave reap` can reconcile orphans.
 3. **PGID process cleanup:** Spawn host CLI subprocesses through `weave.connectors.base.ProcessRegistry` (`start_new_session=True`) so `request_stop()` tears down child trees cleanly.
-4. **Symlink-safe transfers & private staging:** Reject symlinks with `weave.paths.assert_no_symlinks()`, honor `anchor_root` in `stage_out()` via `atomic_replace_file_nofollow()` / `atomic_replace_dir_nofollow()`, and create local staging directories with `0o700` permissions.
-5. **Test contract compliance:** Verify `isinstance(conn, ComputeConnector)`, `resolve_connector_gpu_catalog(conn)`, `resolve_connector_docs_path(conn)`, fail-fast auth/SKU error classification, and mid-provision cancellation teardown.
+4. **Symlink-safe transfers & private staging:** Reject symlinks with `weave.paths.assert_no_symlinks()`, honor optional `anchor_root` in `stage_out()` via `atomic_replace_file_nofollow()` / `atomic_replace_dir_nofollow()`, and create local staging directories with `0o700` permissions.
+5. **Shared-filesystem Zone 1 isolation (HPC clusters):** If compute nodes share NFS/Lustre/GPFS with `$WEAVE_HOME/labs/<id>/sealed/`, fail closed (`ConnectorPolicyError`) on blinded evaluation unless container isolation (e.g., hardened Apptainer `--containall --no-home --net --network=none` with `/workspace:ro`, as implemented by `SlurmConnector`) prevents `predict.py` from reading Zone 1 sealed labels.
+6. **Test contract compliance:** Verify `isinstance(conn, ComputeConnector)`, `resolve_connector_gpu_catalog(conn)`, `resolve_connector_docs_path(conn)`, fail-fast auth/SKU error classification, and mid-provision cancellation teardown.

@@ -108,11 +108,13 @@ How `SshConnector` operates:
 
 ## 3. Local Multi-GPU Workstations (`local_gpu` backend)
 
-Use `local_gpu` to run concurrent portfolio branches or independent multi-island labs on a single multi-GPU host with exclusive cross-process `fcntl.flock` GPU slot locking and pinned `CUDA_VISIBLE_DEVICES` inside Zone 3 (`bwrap` / `apptainer`).
+Use `local_gpu` to run concurrent portfolio branches, parallel ensemble replays, or independent multi-island labs on a single multi-GPU host with exclusive cross-process `fcntl.flock` GPU slot locking (`0.00` burn rate).
 
 ```bash
 # Optional: restrict visible GPU pool (otherwise auto-discovered via nvidia-smi)
 # export WEAVE_LOCAL_GPUS="0:H100:81920,1:H100:81920,2:H100:81920,3:H100:81920"
+# Optional: override lock/lease state root (default: $WEAVE_HOME/local_gpu)
+# export WEAVE_LOCAL_GPU_STATE_ROOT="$HOME/.weave/local_gpu"
 
 pixi run weave init \
   --lab-id mgpu-island-a \
@@ -130,21 +132,32 @@ pixi run weave init \
   --allowed-gpus H100,2xH100
 ```
 
+How `LocalMultiGpuConnector` isolates GPUs:
+- **Exclusive `flock` slot locks:** Guards each GPU index with a non-blocking exclusive `fcntl.flock` file (`gpu_<idx>.lock` under `WEAVE_LOCAL_GPU_STATE_ROOT/gpu_locks/`) plus in-process tracking, supporting multi-GPU atomic reservations (`2xH100`, `H100:2`).
+- **Sandbox GPU pinning:** Runs jobs inside `bwrap` (mounting only the lease's reserved `/dev/nvidia<idx>` and shared NVIDIA control nodes via `--dev-bind`) or `Apptainer` (`--nv`) with `CUDA_VISIBLE_DEVICES`, `NVIDIA_VISIBLE_DEVICES`, and `CUDA_DEVICE_ORDER=PCI_BUS_ID` pinned and host `WEAVE_*` secrets scrubbed.
+- **Offline Zone 3 eval & parallel replay:** Blinded evaluations (`weave eval`, `weave eval-test --parallel-workers`, `weave init --teachers --teacher-parallel-workers`) enforce `--network=none` with `/workspace` mounted read-only and fan out across free GPUs (`supports_parallel_replay = true`).
+
 ---
 
 ## 4. Native Slurm HPC Clusters (`slurm` backend)
 
-Use `slurm` to scale parallel branches, parallel `K`-GPU ensemble sealed replay, and parallel teacher distillation across Slurm partitions with Apptainer `.sif` Zone 3 isolation, multi-partition/QoS fallback, and preemption `--requeue`.
+Use `slurm` to scale parallel branches, parallel `K`-GPU ensemble sealed replay, and parallel teacher distillation across Slurm partitions with `sbatch --export=NONE`, Apptainer `.sif` Zone 3 isolation, multi-partition/QoS fallback, and preemption `--requeue`.
 
-> **Shared-NFS Zone 1 Isolation Requirement (Apptainer SIF):** On Slurm clusters, compute nodes almost always mount the same shared NFS/Lustre/GPFS home or scratch filesystems where Zone 1 sealed labels (`$WEAVE_HOME/labs/<id>/sealed/`) reside. To prevent untrusted `predict.py` code from reading Zone 1 sealed splits over the shared filesystem, `SlurmConnector` **fails closed (`ConnectorPolicyError`)** for blinded evaluation (`weave eval`, sealed `eval-test`, and teacher replay) unless `WEAVE_SLURM_SIF` or `WEAVE_SANDBOX_SIF` points to an Apptainer `.sif` image (enforcing hardened `--containall --cleanenv --no-eval --no-home --no-mount bind-paths --no-mount cwd --no-mount tmp --no-mount hostfs --net --network=none` isolation with `/workspace:ro` and only the single eval directory `:rw`). `WEAVE_SLURM_ALLOW_UNSAFE_BARE_EVAL=1` exists strictly for local mock testing and must never be set on real clusters.
+> **Shared-NFS Zone 1 Isolation Requirement (Apptainer SIF):** On Slurm clusters, compute nodes almost always mount the same shared NFS/Lustre/GPFS home or scratch filesystems where Zone 1 sealed labels (`$WEAVE_HOME/labs/<id>/sealed/`) reside. To prevent untrusted `predict.py` code from reading Zone 1 sealed splits over the shared filesystem, `SlurmConnector` **fails closed (`ConnectorPolicyError`)** for blinded evaluation (`weave eval`, sealed `eval-test`, and teacher replay) unless `WEAVE_SLURM_SIF` or `WEAVE_SANDBOX_SIF` points to an Apptainer `.sif` image (enforcing hardened `--cleanenv --containall --no-eval --no-home --home :<home> --no-mount bind-paths --no-mount cwd --no-mount tmp --no-mount hostfs -W <job_tmp> --net --network=none --writable-tmpfs` isolation with `/workspace:ro` and only the single eval directory `:rw`). `WEAVE_SLURM_ALLOW_UNSAFE_BARE_EVAL=1` exists strictly for local mock testing and must never be set on real clusters.
 
 ```bash
 export WEAVE_SLURM_PARTITIONS="gpu-h100,gpu-a100,gpu"
 export WEAVE_SLURM_QOS="normal,preempt"              # optional CSV fallback order
 export WEAVE_SLURM_ACCOUNT="genomics-alloc"          # optional
-export WEAVE_SLURM_WORK_ROOT="/scratch/$USER/weave"  # shared cluster filesystem
+export WEAVE_SLURM_WORK_ROOT="/scratch/$USER/weave"  # shared cluster filesystem (default: $WEAVE_HOME/slurm_runs)
 export WEAVE_SLURM_SIF="/path/to/weave_sandbox_base.sif"
+# export WEAVE_SLURM_TIME_LIMIT="04:00:00"           # optional (default: 04:00:00)
+# export WEAVE_SLURM_CPUS_PER_TASK="8"               # optional (default: 8)
+# export WEAVE_SLURM_MEM="32G"                       # optional (default: 32G)
+# export WEAVE_SLURM_REQUEUE="true"                  # optional (default: true; passes --requeue)
 # export WEAVE_SLURM_GRES_MAP="H100=gpu:h100:1,2xH100=gpu:h100:2,A100=gpu:a100:1"
+# export WEAVE_SLURM_EXTRA_ARGS="--constraint=h100"  # optional validated sbatch flags
+# export WEAVE_SLURM_BIN_DIR="/opt/slurm/bin"        # optional Slurm client binary directory
 
 pixi run weave init \
   --lab-id slurm-cluster-v1 \
@@ -159,6 +172,8 @@ pixi run weave init \
   --allowed-backends local,slurm \
   --allowed-gpus H100,A100,2xH100
 ```
+
+See [`src/weave/connectors/docs/slurm.md`](../src/weave/connectors/docs/slurm.md) for the complete `WEAVE_SLURM_*` reference and GRES / fallback details.
 
 Multi-island ensembling & parallel cluster replay:
 

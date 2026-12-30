@@ -34,7 +34,7 @@ Built on Microsoft's [FreeHand](https://github.com/microsoft/FreeHand) thesis, *
 | :--- | :--- |
 | Hypotheses, architectures, code, and self-managed context | 3-Zone OS mount-namespace isolation (`bubblewrap` / `Apptainer`) |
 | General shell access inside an isolated git worktree | Blinded evaluation with sealed validation/test labels (`python -I`) |
-| Compute escalation within policy caps (`local`, `colab`, `ssh`) | Unconditional host `/tmp` & `/var/tmp` protection (never touches `tmux`) |
+| Compute escalation within policy caps (`local`, `local_gpu`, `slurm`, `colab`, `ssh`) | Unconditional host `/tmp` & `/var/tmp` protection (never touches `tmux`) |
 | Experiment decisions (`keep`, `pivot`, `discard`, `stop`) | Immutable SHA-256 hash-chained ledger and hard eval/budget ceilings |
 | Optional Phase 0 simple baselines (`auto_baseline` anchor) | Write-ahead global lease tracking and periodic checkpoint mirroring |
 
@@ -52,15 +52,15 @@ Built on Microsoft's [FreeHand](https://github.com/microsoft/FreeHand) thesis, *
 
 Weave integrates five modular components connected via lazy Python entry points:
 
-- **Compute Connectors (`weave.connectors`)** — Uniform 7-verb protocol across `local`, `colab`, and `ssh` (`SshTarget.from_env()`, defaulting to user-private `~/.weave_remote`) with warm GPU workers, single-container Colab batch GPU pool probing, detached remote supervision, chunked SHA-256 sync, periodic checkpoint mirroring with preemption recovery, native `colab usage` budget watchdogs, write-ahead global lease accounting (`~/.weave/global_leases.db`), and plugin hooks (`gpu_catalog`, Zone 2 `docs_path`) for custom backends.
+- **Compute Connectors (`weave.connectors`)** — Uniform 7-verb protocol across `local`, `local_gpu` (exclusive `flock` GPU pinning), `slurm` (multi-partition/QoS fallback + hardened Apptainer eval), `colab`, and `ssh` (`SshTarget.from_env()`, defaulting to user-private `~/.weave_remote`), with warm GPU workers, parallel cluster replay, single-container Colab batch GPU pool probing, detached supervision, chunked SHA-256 sync, checkpoint mirroring with preemption recovery, native `colab usage` budget watchdogs, write-ahead global leases (`~/.weave/global_leases.db`), and plugin hooks (`gpu_catalog`, Zone 2 `docs_path`, `supports_parallel_replay`).
 
-- **Agent Layer (`weave.agents`)** — Built-in FreeHand direct-API runtime (`freehand_api` for OpenAI, Anthropic, and Gemini) plus external CLI adapters (`agy`, `claude`, `codex`, `freehand`) supporting single-branch research and Coordinator-directed **portfolio exploration** (`--branches >= 2`, `--portfolio-schedule sync|async`, multi-parent `--parents` crossover forks, host-verified `verified_evidence.md`, Zone 1 behavioral diversity metrics, and honest isolation-tier stamping).
+- **Agent Layer (`weave.agents`)** — Built-in FreeHand direct-API runtime (`freehand_api` for OpenAI, Anthropic, and Gemini) plus external CLI adapters (`agy`, `claude`, `codex`, `freehand`) supporting single-branch research and Coordinator-directed **portfolio exploration** (`--branches >= 2`, `--portfolio-schedule sync|async`, `--min-evals-before-prune`, heterogeneous `--branch-model-tier`, multi-parent `--parents` crossover forks, host-verified `verified_evidence.md`, Zone 1 behavioral diversity metrics, and honest isolation-tier stamping).
 
 - **Tasks (`weave.tasks`)** — Pluggable `TaskSpec` contract (`seq2function`, `seq2initiation`) pairing host-side split audits, clustered paired bootstrap, Scaled Benchmark Score (`SBS`), hard `eval_limits` (`metric_floors`/`metric_ceilings`/latency/checkpoint size), and Ladder/Thresholdout feedback gating with concise `<4 KB` agent briefs.
 
 - **3-Zone Sandbox (`weave.sandbox`)** — Fail-closed `bubblewrap` and `Apptainer` (`--sandbox-sif` / `WEAVE_SANDBOX_SIF`) isolation with private `/tmp`, `systemd-run` cgroup caps, read-only overmounted `/workspace/.git`, a domain-allowlisted host egress proxy, and a Zone 1 LLM credential relay.
 
-- **Research Lab (`weave.lab`)** — Per-campaign `LabDaemon` and `CampaignEngine` coordinating the UDS JSON-RPC broker, SQLite WAL state, dual raw/sanitized hash-chained ledgers, Zone 1 isolated git worktrees, live steering inbox (`weave steer` / `weave note`), host-only OOF-CV diversity ensembling (`weave ensemble`), Stage 2 teacher→student distillation (`weave init --teachers`), opt-in local prior architecture catalog (`weave catalog`), and blinded Zone 3 / remote GPU grading.
+- **Research Lab (`weave.lab`)** — Per-campaign `LabDaemon` and `CampaignEngine` coordinating the UDS JSON-RPC broker, SQLite WAL state, dual raw/sanitized hash-chained ledgers, Zone 1 isolated git worktrees, live steering inbox (`weave steer` / `weave note`), host-only OOF-CV diversity ensembling (`weave ensemble`, including cross-island `--labs`), Stage 2 teacher→student distillation (`weave init --teachers` / `weave distill-label`), opt-in local prior architecture catalog (`weave catalog`), and blinded Zone 3 / remote GPU grading.
 
 ---
 
@@ -69,7 +69,7 @@ Weave integrates five modular components connected via lazy Python entry points:
 Weave targets **Linux (`x86_64` / `pixi` `linux-64`)** with **Python `>=3.12,<3.13`** and **[Pixi](https://pixi.sh)**:
 
 - **Sandbox isolation (required):** [`bubblewrap`](https://github.com/containers/bubblewrap) (`bwrap`) with unprivileged user namespaces enabled, **or** [`Apptainer`](https://apptainer.org/) / Singularity with a `.sif` image (`--sandbox-sif` or `WEAVE_SANDBOX_SIF`; see [`containers/weave_sandbox_base.def`](containers/weave_sandbox_base.def)).
-- **Optional host tools:** `systemd-run` (per-run cgroup memory/CPU limits), `rsync` + `ssh` (for `ssh` backend via `WEAVE_SSH_HOST`, `WEAVE_SSH_USER`, `WEAVE_SSH_PORT`, `WEAVE_SSH_IDENTITY_FILE`, and `WEAVE_SSH_REMOTE_ROOT`, which defaults to user-private `~/.weave_remote`), and `colab` CLI or `WEAVE_COLAB_SIF` (for `colab` backend).
+- **Optional host tools:** `systemd-run` (per-run cgroup memory/CPU limits), `nvidia-smi` / `WEAVE_LOCAL_GPUS` (for `local_gpu`), Slurm `sbatch`/`squeue`/`sacct`/`scancel` + `WEAVE_SLURM_SIF` or `WEAVE_SANDBOX_SIF` (for `slurm`), `rsync` + `ssh` (for `ssh` via `WEAVE_SSH_*`, defaulting to `~/.weave_remote`), and `colab` CLI or `WEAVE_COLAB_SIF` (for `colab`).
 - **LLM credentials (`freehand_api`):** Export `OPENAI_API_KEY`, `ANTHROPIC_API_KEY`, or `GEMINI_API_KEY` (`GOOGLE_API_KEY`) on the host; keys are resolved strictly in Zone 1 and relayed over UDS so secrets never enter Zone 2.
 
 ```bash
@@ -172,9 +172,9 @@ pixi run weave reap
 ## Guides
 
 - **[End-to-End Quickstart (`docs/quickstart.md`)](docs/quickstart.md)** — 5-minute local walkthrough generating a synthetic `seq2function` dataset, running `weave init` → `weave baseline` → `weave run --web` → `weave eval-test`, and launching multi-branch Portfolio Mode.
-- **[Remote Compute & HPC Setup (`docs/remote-compute.md`)](docs/remote-compute.md)** — Configuring Google Colab GPUs (`WEAVE_COLAB_SIF`, native `colab usage` watchdogs, GPU pools), remote SSH GPU servers (`WEAVE_SSH_*`), Apptainer sandboxing on HPC/Ubuntu 24.04 (`WEAVE_SANDBOX_SIF`), and `weave reap`.
+- **[Remote Compute & HPC Setup (`docs/remote-compute.md`)](docs/remote-compute.md)** — Configuring Google Colab GPUs (`WEAVE_COLAB_SIF`, native `colab usage` watchdogs, GPU pools), remote SSH GPU servers (`WEAVE_SSH_*`), local multi-GPU workstations (`local_gpu`), native Slurm HPC clusters (`slurm`, `WEAVE_SLURM_*`), Apptainer sandboxing on HPC/Ubuntu 24.04 (`WEAVE_SANDBOX_SIF`), and `weave reap`.
 - **[Authoring Custom Tasks (`docs/custom-tasks.md`)](docs/custom-tasks.md)** — Implementing and registering a new `TaskSpec` domain pack, optional Portfolio Mode diversity hooks, `<4 KB` agent briefs, and anti-leakage checks.
-- **[Authoring Custom Connectors (`docs/custom-connectors.md`)](docs/custom-connectors.md)** — Adding a new cloud or cluster backend (GCP, AWS, Slurm, Modal) via `ComputeConnector`, custom `gpu_catalog()`, and Zone 2 `/lab/compute/` `docs_path`.
+- **[Authoring Custom Connectors (`docs/custom-connectors.md`)](docs/custom-connectors.md)** — Adding a new cloud or cluster backend (GCP, AWS, Modal, RunPod) via `ComputeConnector`, custom `gpu_catalog()`, `supports_parallel_replay`, and Zone 2 `/lab/compute/` `docs_path`.
 
 ---
 
