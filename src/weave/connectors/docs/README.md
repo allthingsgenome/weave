@@ -1,6 +1,6 @@
 # Weave Compute Connectors (`/lab/compute/`)
 
-Weave executes commands via `weave exec` across configured compute backends (`local`, `colab`, `ssh`, or any installed third-party `weave.connectors` plugin) within `policy.json` bounds. Run `weave status` (or `weave status --json`) first to check `allowed_backends`, `allowed_gpus`, `allow_high_burn`, remaining compute budget, and any active warm leases. Backend-specific guides live alongside this file in `/lab/compute/<backend>.md`.
+Weave executes commands via `weave exec` across configured compute backends (`local`, `local_gpu`, `slurm`, `colab`, `ssh`, or any installed third-party `weave.connectors` plugin) within `policy.json` bounds. Run `weave status` (or `weave status --json`) first to check `allowed_backends`, `allowed_gpus`, `allow_high_burn`, remaining compute budget, and any active warm leases. Backend-specific guides live alongside this file in `/lab/compute/<backend>.md` (including `local_gpu.md` for exclusive local multi-GPU slot allocation and `slurm.md` for HPC Slurm + Apptainer clusters).
 
 ## Selecting & Escalating Compute
 

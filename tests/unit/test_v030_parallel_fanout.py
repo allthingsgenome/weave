@@ -1016,13 +1016,11 @@ def test_cross_island_sealed_ensemble_replay_tamper_and_isolated_blend(
         recorded_calls = _spy_grade_worker(monkeypatch, fx_a.grader)
 
         m_a1 = _CrossIslandMemberSpec(
-            **fx_a.member_specs[1].model_dump(),
-            source_lab_id="island-a",
-        ).model_copy(update={"weight": 0.5})
+            **{**fx_a.member_specs[1].model_dump(), "source_lab_id": "island-a", "weight": 0.5}
+        )
         m_b1 = _CrossIslandMemberSpec(
-            **fx_b.member_specs[1].model_dump(),
-            source_lab_id="island-b",
-        ).model_copy(update={"weight": 0.5})
+            **{**fx_b.member_specs[1].model_dump(), "source_lab_id": "island-b", "weight": 0.5}
+        )
 
         spec = _make_signed_cross_island_spec(
             ensemble_id="cross-island-ens",
@@ -1513,13 +1511,19 @@ def test_distill_augmented_parallel_remote_fanout_and_cross_island(
                 lab_id="aug-fanout-src",
                 members=[
                     _CrossIslandMemberSpec(
-                        **src_fx.member_specs[1].model_dump(),
-                        source_lab_id="aug-fanout-src",
-                    ).model_copy(update={"weight": 0.5}),
+                        **{
+                            **src_fx.member_specs[1].model_dump(),
+                            "source_lab_id": "aug-fanout-src",
+                            "weight": 0.5,
+                        }
+                    ),
                     _CrossIslandMemberSpec(
-                        **fx_island_b.member_specs[1].model_dump(),
-                        source_lab_id="aug-island-b",
-                    ).model_copy(update={"weight": 0.5}),
+                        **{
+                            **fx_island_b.member_specs[1].model_dump(),
+                            "source_lab_id": "aug-island-b",
+                            "weight": 0.5,
+                        }
+                    ),
                 ],
                 best_single_eval_id=1,
                 best_single_source_lab_id="aug-island-b",

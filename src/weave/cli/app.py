@@ -75,7 +75,11 @@ from weave.lab.distill import (
     materialize_teacher_targets,
 )
 from weave.lab.engine import CampaignEngine, LabDaemon, amend_lab_budget
-from weave.lab.ensemble import build_diversity_ensemble, load_ensemble_spec
+from weave.lab.ensemble import (
+    build_diversity_ensemble,
+    build_multi_lab_diversity_ensemble,
+    load_ensemble_spec,
+)
 from weave.lab.leases import LeaseManager
 from weave.lab.ledger import LedgerStore, verify_lab_integrity
 from weave.lab.workspace import WorkspaceManager
@@ -958,6 +962,28 @@ def init_cmd(
             ),
         ),
     ] = None,
+    min_evals_before_prune: Annotated[
+        int,
+        typer.Option(
+            "--min-evals-before-prune",
+            min=0,
+            max=64,
+            help=(
+                "Protected trial window: minimum completed research evals per branch "
+                "before Coordinator may prune it (default: 0)."
+            ),
+        ),
+    ] = 0,
+    branch_model_tier: Annotated[
+        list[str] | None,
+        typer.Option(
+            "--branch-model-tier",
+            help=(
+                "Optional named branch model tier '<tier>=<model>' (repeatable, e.g. "
+                "deep=claude-opus-4-6, sprint=gemini-2.5-flash) for heterogeneous portfolios."
+            ),
+        ),
+    ] = None,
     branch_spec: Annotated[
         list[str] | None,
         typer.Option(
@@ -1005,7 +1031,7 @@ def init_cmd(
         str,
         typer.Option(
             "--teacher-backend",
-            help="Backend for Stage 2 teacher inference (local|colab|ssh).",
+            help="Backend for Stage 2 teacher inference (local|local_gpu|slurm|colab|ssh).",
         ),
     ] = "local",
     teacher_gpu: Annotated[
@@ -1035,6 +1061,24 @@ def init_cmd(
             ),
         ),
     ] = True,
+    teacher_parallel_workers: Annotated[
+        int | None,
+        typer.Option(
+            "--teacher-parallel-workers",
+            min=1,
+            help="Max concurrent GPU workers for cluster teacher inference (slurm|local_gpu).",
+        ),
+    ] = None,
+    teacher_prefer_oof: Annotated[
+        bool,
+        typer.Option(
+            "--teacher-prefer-oof",
+            help=(
+                "Prefer verified archived out-of-fold train predictions (oof_train_preds.*) "
+                "when present to avoid in-sample teacher overfitting."
+            ),
+        ),
+    ] = False,
     teacher_timeout_s: Annotated[
         float,
         typer.Option(
@@ -1150,6 +1194,18 @@ def init_cmd(
         raise _fail("--teacher-extra-inputs requires --teachers")
     if coordinator_wake_every is not None and branches == 1:
         raise _fail("--coordinator-wake-every requires --branches >= 2")
+    if min_evals_before_prune > 0 and branches == 1:
+        raise _fail("--min-evals-before-prune requires --branches >= 2")
+    parsed_branch_model_tiers: dict[str, str] = {}
+    if branch_model_tier:
+        if branches == 1:
+            raise _fail("--branch-model-tier requires --branches >= 2")
+        try:
+            parsed_branch_model_tiers = _parse_kv_mappings(
+                branch_model_tier, flag_name="--branch-model-tier"
+            )
+        except Exception as exc:
+            raise _fail(str(exc)) from exc
 
     norm_sandbox_backend = sandbox_backend.strip().lower()
     if norm_sandbox_backend not in {"auto", "bwrap", "apptainer"}:
@@ -1423,6 +1479,8 @@ def init_cmd(
             max_parallel_branches=resolved_max_parallel,
             portfolio_schedule=resolved_portfolio_schedule,
             coordinator_wake_every=coordinator_wake_every,
+            min_evals_before_prune=min_evals_before_prune,
+            branch_model_tiers=parsed_branch_model_tiers,
             portfolio_branch_specs=cleaned_branch_specs,
             shared_eda_enabled=shared_eda_enabled,
             eval_limits=eval_limits,
@@ -1458,6 +1516,8 @@ def init_cmd(
                 allow_over_budget=teacher_allow_over_budget,
                 sandbox_sif=eff_sif,
                 predict_timeout_s=teacher_timeout_s,
+                parallel_workers=teacher_parallel_workers,
+                prefer_oof_train_preds=teacher_prefer_oof,
             )
             teacher_manifest_payload = distill_manifest.model_dump(mode="json")
             if teacher_extra_inputs is not None:
@@ -1481,6 +1541,7 @@ def init_cmd(
                     allow_over_budget=teacher_allow_over_budget,
                     sandbox_sif=eff_sif,
                     predict_timeout_s=teacher_timeout_s,
+                    parallel_workers=teacher_parallel_workers,
                 )
                 teacher_aug_manifest_payload = aug_manifest.model_dump(mode="json")
             # Refresh dataset_sha256 so Stage 2 remote dataset cache never collides with Stage 1.
@@ -2790,6 +2851,28 @@ def portfolio_create_branch_cmd(
         str,
         typer.Option("--directives", help="Optional directives for the branch researcher."),
     ] = "",
+    model: Annotated[
+        str | None,
+        typer.Option("--model", help="Optional explicit LLM model override for this branch."),
+    ] = None,
+    model_tier: Annotated[
+        str | None,
+        typer.Option(
+            "--model-tier",
+            help="Optional configured branch model tier name (from policy.branch_model_tiers).",
+        ),
+    ] = None,
+    max_turns: Annotated[
+        int | None,
+        typer.Option("--max-turns", min=1, max=500, help="Optional sprint turn cap for the round."),
+    ] = None,
+    time_limit_s: Annotated[
+        float | None,
+        typer.Option(
+            "--time-limit-s",
+            help="Optional wall-clock round time limit in seconds (> 0).",
+        ),
+    ] = None,
     broker_sock: Annotated[
         str | None,
         typer.Option("--broker-sock", envvar="WEAVE_BROKER_SOCK", help="Broker UDS socket path."),
@@ -2803,6 +2886,8 @@ def portfolio_create_branch_cmd(
     """Create or fork an isolated portfolio branch worktree (Coordinator-only)."""
     if not math.isfinite(budget_cap):
         raise _fail(f"--budget-cap must be a finite number >= 0, got {budget_cap!r}")
+    if time_limit_s is not None and (not math.isfinite(time_limit_s) or time_limit_s <= 0.0):
+        raise _fail(f"--time-limit-s must be a finite number > 0, got {time_limit_s!r}")
 
     params: dict[str, Any] = {
         "action": "create_branch",
@@ -2814,6 +2899,14 @@ def portfolio_create_branch_cmd(
         "eval_cap": int(eval_cap),
         "directives": directives,
     }
+    if model is not None:
+        params["model"] = model
+    if model_tier is not None:
+        params["model_tier"] = model_tier
+    if max_turns is not None:
+        params["max_turns"] = int(max_turns)
+    if time_limit_s is not None:
+        params["time_limit_s"] = float(time_limit_s)
     if round_id is not None:
         params["round_id"] = int(round_id)
     if parent_branch is not None:
@@ -2885,6 +2978,17 @@ def portfolio_allocate_round_cmd(
         str,
         typer.Option("--directives", help="Optional round directives for the branch researcher."),
     ] = "",
+    max_turns: Annotated[
+        int | None,
+        typer.Option("--max-turns", min=1, max=500, help="Optional sprint turn cap for the round."),
+    ] = None,
+    time_limit_s: Annotated[
+        float | None,
+        typer.Option(
+            "--time-limit-s",
+            help="Optional wall-clock round time limit in seconds (> 0).",
+        ),
+    ] = None,
     broker_sock: Annotated[
         str | None,
         typer.Option("--broker-sock", envvar="WEAVE_BROKER_SOCK", help="Broker UDS socket path."),
@@ -2898,6 +3002,8 @@ def portfolio_allocate_round_cmd(
     """Assign compute budget, eval cap, and directives for a branch round (Coordinator-only)."""
     if not math.isfinite(budget_cap):
         raise _fail(f"--budget-cap must be a finite number >= 0, got {budget_cap!r}")
+    if time_limit_s is not None and (not math.isfinite(time_limit_s) or time_limit_s <= 0.0):
+        raise _fail(f"--time-limit-s must be a finite number > 0, got {time_limit_s!r}")
 
     params: dict[str, Any] = {
         "action": "allocate_round",
@@ -2907,6 +3013,10 @@ def portfolio_allocate_round_cmd(
         "eval_cap": int(eval_cap),
         "directives": directives,
     }
+    if max_turns is not None:
+        params["max_turns"] = int(max_turns)
+    if time_limit_s is not None:
+        params["time_limit_s"] = float(time_limit_s)
     result = _call_portfolio_rpc(params, broker_sock=broker_sock, broker_token=broker_token)
     if json_out:
         typer.echo(json.dumps(result, indent=2, sort_keys=True, allow_nan=False))
@@ -3060,6 +3170,16 @@ def ensemble_cmd(
     lab_home: Annotated[
         Path | None, typer.Option("--lab-home", help="Explicit lab home directory.")
     ] = None,
+    labs: Annotated[
+        list[str] | None,
+        typer.Option(
+            "--labs",
+            help=(
+                "Optional CSV/repeatable multi-island lab IDs or lab home directories "
+                "sharing identical val splits to build a cross-island diversity ensemble."
+            ),
+        ),
+    ] = None,
     labs_root: Annotated[
         Path | None, typer.Option("--labs-root", help="Root Weave directory.")
     ] = None,
@@ -3116,30 +3236,77 @@ def ensemble_cmd(
     norm_method = method.strip().lower()
     if norm_method not in {"caruana", "simplex", "equal"}:
         raise _fail(f"--method must be 'caruana', 'simplex', or 'equal', got {method!r}")
+    parsed_labs = _parse_csv_list(labs)
     try:
         parsed_eval_ids = _parse_positive_int_csv(eval_ids, flag_name="--eval-ids")
-        paths = _resolve_host_lab_paths(lab_id=lab_id, lab_home=lab_home, labs_root=labs_root)
     except Exception as exc:
         raise _fail(str(exc)) from exc
-    if not paths.policy_path.is_file():
-        raise _fail(f"Lab policy not found at {paths.policy_path}")
 
-    try:
-        spec = build_diversity_ensemble(
-            paths,
-            method=cast(Any, norm_method),
-            max_members=max_members,
-            eval_ids=parsed_eval_ids or None,
-            include_baseline=include_baseline,
-            include_limit_violators=include_limit_violators,
-            n_cv_folds=cv_folds,
-            ensemble_id=ensemble_id,
-            seed=seed,
-            persist=True,
-            update_latest=update_latest,
-        )
-    except Exception as exc:
-        raise _fail(str(exc)) from exc
+    if parsed_labs:
+        if parsed_eval_ids:
+            raise _fail("--eval-ids is not supported together with multi-island --labs")
+        wh = _resolve_weave_home(labs_root)
+        island_paths: list[LabPaths] = []
+        for raw_island in parsed_labs:
+            cand = Path(raw_island).expanduser()
+            if (cand / "policy.json").is_file():
+                lp = LabPaths(cand, weave_home=wh)
+            else:
+                lp = LabPaths.for_lab(raw_island, weave_home=wh)
+            if not lp.policy_path.is_file():
+                raise _fail(f"Island lab policy not found at {lp.policy_path}")
+            island_paths.append(lp)
+        if lab_id is not None or lab_home is not None:
+            try:
+                paths = _resolve_host_lab_paths(
+                    lab_id=lab_id, lab_home=lab_home, labs_root=labs_root
+                )
+            except Exception as exc:
+                raise _fail(str(exc)) from exc
+        else:
+            paths = island_paths[0]
+        try:
+            spec = build_multi_lab_diversity_ensemble(
+                island_paths,
+                output_lab_paths=paths,
+                method=cast(Any, norm_method),
+                max_members=max_members,
+                include_baseline=include_baseline,
+                include_limit_violators=include_limit_violators,
+                n_cv_folds=cv_folds,
+                ensemble_id=ensemble_id,
+                seed=seed,
+                persist=True,
+                update_latest=update_latest,
+            )
+        except Exception as exc:
+            raise _fail(str(exc)) from exc
+    else:
+        try:
+            paths = _resolve_host_lab_paths(
+                lab_id=lab_id, lab_home=lab_home, labs_root=labs_root
+            )
+        except Exception as exc:
+            raise _fail(str(exc)) from exc
+        if not paths.policy_path.is_file():
+            raise _fail(f"Lab policy not found at {paths.policy_path}")
+
+        try:
+            spec = build_diversity_ensemble(
+                paths,
+                method=cast(Any, norm_method),
+                max_members=max_members,
+                eval_ids=parsed_eval_ids or None,
+                include_baseline=include_baseline,
+                include_limit_violators=include_limit_violators,
+                n_cv_folds=cv_folds,
+                ensemble_id=ensemble_id,
+                seed=seed,
+                persist=True,
+                update_latest=update_latest,
+            )
+        except Exception as exc:
+            raise _fail(str(exc)) from exc
 
     serialized = spec.model_dump_json(indent=2) + "\n"
     if out is not None:
@@ -3230,7 +3397,7 @@ def distill_label_cmd(
         str,
         typer.Option(
             "--teacher-backend",
-            help="Backend for teacher inference (local|colab|ssh).",
+            help="Backend for teacher inference (local|local_gpu|slurm|colab|ssh).",
         ),
     ] = "local",
     teacher_gpu: Annotated[
@@ -3257,6 +3424,14 @@ def distill_label_cmd(
             ),
         ),
     ] = True,
+    teacher_parallel_workers: Annotated[
+        int | None,
+        typer.Option(
+            "--teacher-parallel-workers",
+            min=1,
+            help="Max concurrent GPU workers for cluster teacher inference (slurm|local_gpu).",
+        ),
+    ] = None,
     teacher_timeout_s: Annotated[
         float,
         typer.Option(
@@ -3411,6 +3586,7 @@ def distill_label_cmd(
                 sandbox_sif=eff_sif,
                 predict_timeout_s=teacher_timeout_s,
                 output_prefix=output_prefix,
+                parallel_workers=teacher_parallel_workers,
                 _preacquired_lock_path=daemon_lock_path,
             )
             if (
@@ -3762,7 +3938,11 @@ def eval_test_cmd(
         ),
     ] = None,
     backend: Annotated[
-        str, typer.Option("--backend", help="Replay backend (local|colab|ssh).")
+        str,
+        typer.Option(
+            "--backend",
+            help="Replay backend (local|local_gpu|slurm|colab|ssh).",
+        ),
     ] = "local",
     gpu: Annotated[
         str | None, typer.Option("--gpu", help="Optional GPU shape for remote replay.")
@@ -3781,6 +3961,17 @@ def eval_test_cmd(
             ),
         ),
     ] = False,
+    parallel_workers: Annotated[
+        int | None,
+        typer.Option(
+            "--parallel-workers",
+            min=1,
+            help=(
+                "Max concurrent GPU workers for parallel ensemble replay on cluster "
+                "backends (slurm|local_gpu)."
+            ),
+        ),
+    ] = None,
     acquire_retries: Annotated[
         int | None,
         typer.Option(
@@ -3843,6 +4034,7 @@ def eval_test_cmd(
                 gpu=gpu,
                 separate_eval_vm=separate_eval_vm,
                 allow_over_budget=allow_over_budget,
+                parallel_replay_workers=parallel_workers,
                 task_config_overrides=task_config_overrides or None,
             )
         else:

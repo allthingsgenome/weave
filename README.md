@@ -203,7 +203,7 @@ Open the printed tokenized `http://127.0.0.1:8765/?token=...` URL in your browse
 | `weave eval` | Agent | Submit a checkpoint or predictions for blinded Zone 1/Zone 3 or remote evaluation |
 | `weave decide` | Agent | Record `keep`, `pivot`, `discard`, or `stop` with git checkpoint/rollback |
 | `weave portfolio` | Coordinator | Create/fork/crossover (`--parents`) or prune branches, allocate rounds, write shared findings |
-| `weave ensemble` | Host | Build SHA-256-verified OOF-CV diversity ensembles (`caruana`, `simplex`, `equal`) over archived val preds |
+| `weave ensemble` | Host | Build SHA-256-verified OOF-CV diversity ensembles (`caruana`, `simplex`, `equal`) within a lab or across islands (`--labs`) |
 | `weave distill-label` | Host | Label an unlabeled augmented sequence pool in Zone 3 using verified teachers (mean + epistemic std) |
 | `weave catalog` | Host | Publish, list, inspect, and remove sanitized local prior architectures (`~/.weave/catalog/`) |
 | `weave note` | Host | Send an audited non-blocking human steering note to a live `LabDaemon` |
@@ -227,7 +227,7 @@ Register new domain tasks (see [Authoring Custom Tasks](docs/custom-tasks.md)), 
 my_domain = "my_pkg.task:TASK"              # implements weave.tasks.base.TaskSpec
 
 [project.entry-points."weave.connectors"]
-slurm = "my_pkg.slurm:SlurmConnector"       # implements weave.connectors.base.ComputeConnector
+my_cloud = "my_pkg.cloud:CloudConnector"    # implements weave.connectors.base.ComputeConnector
 
 [project.entry-points."weave.agents"]
 my_agent = "my_pkg.agent:MyAgentAdapter"    # implements weave.agents.base.AgentAdapter

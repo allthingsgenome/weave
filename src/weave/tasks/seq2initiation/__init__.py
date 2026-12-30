@@ -47,7 +47,10 @@ from weave.tasks.seq2initiation.metrics import (
     resolve_seq2initiation_metric_direction,
 )
 from weave.tasks.seq2initiation.ood import evaluate_seq2initiation_ood
-from weave.tasks.seq2initiation.splits import audit_seq2initiation_splits
+from weave.tasks.seq2initiation.splits import (
+    _load_native_manifest_entries,
+    audit_seq2initiation_splits,
+)
 from weave.tasks.seq2initiation.submission import (
     convert_submission_to_bed,
     validate_epic_submission,
@@ -511,6 +514,12 @@ class Seq2InitiationTask:
             task_config=task_config,
             homology_threshold=homology_threshold,
         )
+
+    def load_native_manifest_entries(
+        self, manifest_path: Path
+    ) -> list[tuple[str, Path, Path, bool]]:
+        """Load `(species, genome_fasta, template_bed, species_explicit)` entries from YAML."""
+        return _load_native_manifest_entries(manifest_path)
 
     def validate_and_unpermute_predictions(
         self,

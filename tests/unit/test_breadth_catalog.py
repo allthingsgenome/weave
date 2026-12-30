@@ -773,7 +773,10 @@ def test_feedback_mode_blinded_allow_raw_scores_flag(tmp_path: Path) -> None:
     notes_blinded = (cat_dir / "entries" / "ladder-blinded" / "notes.md").read_text(
         encoding="utf-8"
     )
-    assert "0.77" not in notes_blinded
+    notes_without_ts = "\n".join(
+        line for line in notes_blinded.splitlines() if "Published" not in line
+    )
+    assert "0.77" not in notes_without_ts
     assert "omitted" in notes_blinded
 
     # allow_raw_scores=True (default for host operator) includes Zone 1 val score

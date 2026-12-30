@@ -1853,10 +1853,11 @@ class BlindedGrader:
             if global_db is not None
             else 0.0
         )
+        zero_burn_backend = resource_spec.backend in {"local", "local_gpu", "slurm"}
         if (
             not allow_over_budget
+            and not zero_burn_backend
             and max_lease_budget is not None
-            and resource_spec.backend != "local"
             and float(max_lease_budget) <= 1e-12
         ):
             raise BudgetExceededError(
@@ -1865,6 +1866,7 @@ class BlindedGrader:
             )
         if (
             not allow_over_budget
+            and not zero_burn_backend
             and spent_evals + committed >= self.policy.max_compute_budget - 1e-12
         ):
             raise BudgetExceededError(
@@ -3294,6 +3296,12 @@ class BlindedGrader:
                             estimated_cost=worker_hr * ephemeral.burn_rate_per_hr,
                         )
 
+            prev_eval_headroom = int(
+                getattr(self.lease_manager, "ephemeral_eval_headroom", 0) or 0
+            )
+            raised_headroom = prev_eval_headroom < n_workers
+            if raised_headroom:
+                self.lease_manager.ephemeral_eval_headroom = n_workers
             try:
                 with concurrent.futures.ThreadPoolExecutor(
                     max_workers=n_workers,
@@ -3313,6 +3321,8 @@ class BlindedGrader:
                         cancel_event.set()
                         raise
             finally:
+                if raised_headroom:
+                    self.lease_manager.ephemeral_eval_headroom = prev_eval_headroom
                 bridge_done.set()
                 if bridge_thread is not None:
                     bridge_thread.join(timeout=1.0)

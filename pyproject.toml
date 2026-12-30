@@ -67,8 +67,10 @@ seq2initiation = "weave.tasks.seq2initiation:TASK"
 
 [project.entry-points."weave.connectors"]
 local = "weave.connectors.local:LocalConnector"
+local_gpu = "weave.connectors.local_gpu:LocalMultiGpuConnector"
 colab = "weave.connectors.colab:ColabConnector"
 ssh = "weave.connectors.ssh:SshConnector"
+slurm = "weave.connectors.slurm:SlurmConnector"
 
 [project.entry-points."weave.agents"]
 freehand_api = "weave.agents.freehand_api:FreehandApiAdapter"

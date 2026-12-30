@@ -81,7 +81,7 @@ from weave.lab.grader import (
     PolicyIntegrityError,
     _validate_optional_timeout,
 )
-from weave.lab.leases import LeaseManager
+from weave.lab.leases import _ZERO_BURN_BACKENDS, LeaseManager
 from weave.lab.ledger import LedgerStore, verify_lab_integrity
 from weave.lab.portfolio import (
     BranchBudgetExceededError,
@@ -1790,6 +1790,20 @@ class LabDaemon(PortfolioBrokerHandler):
                     egress_sock=local_egress,
                     scratch_dir=self.paths.scratch_dir / "local_sandbox",
                 )
+            elif name == "local_gpu":
+                local_egress = (
+                    None
+                    if policy.egress_profile == EgressProfile.OFFLINE
+                    else self.egress_sock
+                )
+                connectors["local_gpu"] = get_connector(
+                    "local_gpu",
+                    self._sandbox,
+                    egress_sock=local_egress,
+                    scratch_dir=self.paths.scratch_dir / "local_gpu_sandbox",
+                    checkpoint_sync_interval_s=float(policy.checkpoint_sync_interval_s),
+                    checkpoint_mirror_keep_last=int(policy.checkpoint_mirror_keep_last),
+                )
             else:
                 conn = get_connector(name, policy=policy)
                 cfg_acq = getattr(conn, "configure_acquisition", None)
@@ -2910,9 +2924,9 @@ class LabDaemon(PortfolioBrokerHandler):
         branch_id: str | None = None,
     ) -> bool:
         """Return True when realized spend (or new-lease committed cap) hits spendable ceiling."""
-        if backend == "local":
+        if backend in _ZERO_BURN_BACKENDS:
             return False
-        if not any(b != "local" for b in self._effective_allowed_backends()):
+        if not any(b not in _ZERO_BURN_BACKENDS for b in self._effective_allowed_backends()):
             return False
         if self._db is None or self._global_db is None:
             return False
@@ -4894,6 +4908,57 @@ class LabDaemon(PortfolioBrokerHandler):
             if raw_cwd is not None and str(raw_cwd).strip()
             else effective_remote_wd
         )
+        if backend == "local_gpu":
+            use_egress = (
+                self.egress_sock.exists()
+                and self.effective_egress_profile != EgressProfile.OFFLINE
+            )
+            relay_python = (
+                "python3"
+                if self._sandbox is not None
+                and getattr(self._sandbox, "name", None) == "apptainer"
+                else None
+            )
+            effective_cmd = (
+                wrap_zone2_relay_command(
+                    cmd,
+                    has_egress=True,
+                    has_llm_relay=False,
+                    python_exe=relay_python,
+                )
+                if use_egress
+                else cmd
+            )
+            gpu_mounts: list[MountSpec] = []
+            if train_dir is not None and train_dir.is_dir():
+                gpu_mounts.append(
+                    MountSpec(
+                        host_path=train_dir,
+                        container_path="/lab/data/train",
+                        read_only=True,
+                    )
+                )
+            gpu_scratch = (
+                self.paths.scratch_dir / f"local_gpu_exec_{branch_id}"
+                if branch_id is not None
+                else self.paths.scratch_dir / "local_gpu_exec"
+            )
+            return JobSpec(
+                job_id=job_id,
+                cmd=effective_cmd,
+                cwd=remote_cwd,
+                env=job_env,
+                detach=detach,
+                heartbeat_s=45,
+                idle_self_destruct_s=self.policy.idle_reap_s,
+                hard_ttl_s=self.policy.hard_ttl_s,
+                checkpoint_dir=remote_ckpt_dir,
+                mounts=gpu_mounts,
+                network_none=True,
+                egress_sock=self.egress_sock if use_egress else None,
+                scratch_dir=gpu_scratch,
+            )
+
         return JobSpec(
             job_id=job_id,
             cmd=cmd,
@@ -5338,24 +5403,27 @@ class LabDaemon(PortfolioBrokerHandler):
             branch_remaining_round_budget = None
             if backend != "local" and effective_branch_id is not None:
                 branch_rec, alloc, _ = self._require_active_branch_scope(effective_branch_id)
-                round_cap = (
-                    alloc.budget_cap if alloc is not None else branch_rec.round_budget_cap
-                )
-                if round_cap is not None:
-                    round_committed = self._branch_round_committed_cost(
-                        effective_branch_id,
-                        alloc,
-                        backend=backend,
-                        allow_warm_reuse=True,
+                if backend not in _ZERO_BURN_BACKENDS:
+                    round_cap = (
+                        alloc.budget_cap if alloc is not None else branch_rec.round_budget_cap
                     )
-                    if round_cap <= 1e-12 or round_committed >= round_cap - 1e-12:
-                        raise BranchBudgetExceededError(
-                            f"Branch {effective_branch_id!r} round compute budget exhausted "
-                            f"({round_committed:.4f}/{round_cap:.4f} {self.policy.budget_unit})"
+                    if round_cap is not None:
+                        round_committed = self._branch_round_committed_cost(
+                            effective_branch_id,
+                            alloc,
+                            backend=backend,
+                            allow_warm_reuse=True,
                         )
-                    branch_remaining_round_budget = max(0.0, float(round_cap) - round_committed)
+                        if round_cap <= 1e-12 or round_committed >= round_cap - 1e-12:
+                            raise BranchBudgetExceededError(
+                                f"Branch {effective_branch_id!r} round compute budget exhausted "
+                                f"({round_committed:.4f}/{round_cap:.4f} {self.policy.budget_unit})"
+                            )
+                        branch_remaining_round_budget = max(
+                            0.0, float(round_cap) - round_committed
+                        )
 
-            if backend != "local" and self.is_compute_budget_exhausted(
+            if backend not in _ZERO_BURN_BACKENDS and self.is_compute_budget_exhausted(
                 backend=backend,
                 gpu=primary_gpu,
                 gpu_pool=target_pool,
@@ -5366,7 +5434,7 @@ class LabDaemon(PortfolioBrokerHandler):
                 raise BudgetExceededError("Compute budget exhausted; refusing remote execution")
 
             max_lease_budget: float | None = None
-            if backend != "local" and branch_remaining_round_budget is not None:
+            if backend not in _ZERO_BURN_BACKENDS and branch_remaining_round_budget is not None:
                 global_committed_eff = self._committed_excluding_reusable_backend(
                     backend, branch_id=effective_branch_id
                 )
@@ -5661,54 +5729,62 @@ class LabDaemon(PortfolioBrokerHandler):
                 branch_rec, branch_alloc, active_round_id = self._require_active_branch_scope(
                     effective_branch_id
                 )
-                round_budget_cap = (
-                    branch_alloc.budget_cap
-                    if branch_alloc is not None
-                    else branch_rec.round_budget_cap
-                )
-                if round_budget_cap is not None:
-                    round_committed = self._branch_round_committed_cost(
-                        effective_branch_id,
-                        branch_alloc,
-                        backend=backend,
-                        allow_warm_reuse=not separate_eval,
+                if backend not in _ZERO_BURN_BACKENDS:
+                    round_budget_cap = (
+                        branch_alloc.budget_cap
+                        if branch_alloc is not None
+                        else branch_rec.round_budget_cap
                     )
-                    if (
-                        separate_eval
-                        and float(round_budget_cap) > 1e-12
-                        and (
-                            round_committed >= float(round_budget_cap) - 1e-12
-                            or (float(round_budget_cap) - round_committed)
-                            < max(0.5, 0.25 * float(round_budget_cap))
+                    if round_budget_cap is not None:
+                        round_committed = self._branch_round_committed_cost(
+                            effective_branch_id,
+                            branch_alloc,
+                            backend=backend,
+                            allow_warm_reuse=not separate_eval,
                         )
-                    ):
-                        round_live = self._branch_round_live_cost(
-                            effective_branch_id, branch_alloc
-                        )
-                        carvable = max(0.0, round_committed - round_live)
-                        if carvable > 1e-12:
-                            freed = self.lease_manager.carve_idle_branch_budget(
-                                effective_branch_id,
-                                needed_budget=carvable,
+                        if (
+                            separate_eval
+                            and float(round_budget_cap) > 1e-12
+                            and (
+                                round_committed >= float(round_budget_cap) - 1e-12
+                                or (float(round_budget_cap) - round_committed)
+                                < max(0.5, 0.25 * float(round_budget_cap))
                             )
-                            if freed > 0.0:
-                                round_committed = self._branch_round_committed_cost(
+                        ):
+                            round_live = self._branch_round_live_cost(
+                                effective_branch_id, branch_alloc
+                            )
+                            carvable = max(0.0, round_committed - round_live)
+                            if carvable > 1e-12:
+                                freed = self.lease_manager.carve_idle_branch_budget(
                                     effective_branch_id,
-                                    branch_alloc,
-                                    backend=backend,
-                                    allow_warm_reuse=False,
+                                    needed_budget=carvable,
                                 )
-                    if round_budget_cap <= 1e-12 or round_committed >= round_budget_cap - 1e-12:
-                        raise BranchBudgetExceededError(
-                            f"Branch {effective_branch_id!r} round compute budget exhausted "
-                            f"({round_committed:.4f}/{round_budget_cap:.4f} "
-                            f"{self.policy.budget_unit})"
+                                if freed > 0.0:
+                                    round_committed = self._branch_round_committed_cost(
+                                        effective_branch_id,
+                                        branch_alloc,
+                                        backend=backend,
+                                        allow_warm_reuse=False,
+                                    )
+                        if (
+                            round_budget_cap <= 1e-12
+                            or round_committed >= round_budget_cap - 1e-12
+                        ):
+                            raise BranchBudgetExceededError(
+                                f"Branch {effective_branch_id!r} round compute budget exhausted "
+                                f"({round_committed:.4f}/{round_budget_cap:.4f} "
+                                f"{self.policy.budget_unit})"
+                            )
+                        branch_remaining_round_budget = max(
+                            0.0, float(round_budget_cap) - round_committed
                         )
-                    branch_remaining_round_budget = max(
-                        0.0, float(round_budget_cap) - round_committed
-                    )
 
-            if separate_eval and backend != "local" and effective_branch_id is not None:
+            if (
+                separate_eval
+                and backend not in _ZERO_BURN_BACKENDS
+                and effective_branch_id is not None
+            ):
                 global_remaining_pre = (
                     float(self.policy.max_compute_budget)
                     - float(self.db.total_unleased_compute_cost())
@@ -5722,7 +5798,7 @@ class LabDaemon(PortfolioBrokerHandler):
                         needed_budget=max(1.0, float(self.policy.max_compute_budget) * 0.25),
                     )
 
-            if backend != "local" and self.is_compute_budget_exhausted(
+            if backend not in _ZERO_BURN_BACKENDS and self.is_compute_budget_exhausted(
                 backend=backend,
                 gpu=primary_gpu,
                 gpu_pool=target_pool,
@@ -5732,7 +5808,7 @@ class LabDaemon(PortfolioBrokerHandler):
             ):
                 raise BudgetExceededError("Compute budget exhausted; refusing remote evaluation")
 
-            if backend != "local":
+            if backend not in _ZERO_BURN_BACKENDS:
                 remaining_budget = float(self.policy.max_compute_budget) - self.compute_live_spent()
                 if remaining_budget < _EVAL_TIGHT_BUDGET_WARN_CCU:
                     overshoot_note = (
@@ -5749,7 +5825,7 @@ class LabDaemon(PortfolioBrokerHandler):
                     )
 
             eval_max_lease_budget: float | None = None
-            if backend != "local" and branch_remaining_round_budget is not None:
+            if backend not in _ZERO_BURN_BACKENDS and branch_remaining_round_budget is not None:
                 global_committed_eff = (
                     self._committed_excluding_reusable_backend(
                         backend, branch_id=effective_branch_id
@@ -7312,6 +7388,7 @@ class CampaignEngine:
         gpu: str | None = None,
         separate_eval_vm: bool = False,
         allow_over_budget: bool = False,
+        parallel_replay_workers: int | None = None,
         task_config_overrides: Mapping[str, Any] | None = None,
     ) -> dict[str, Any]:
         """Replay all archived members of `ensemble` against sealed OOD/test suites."""
@@ -7339,6 +7416,7 @@ class CampaignEngine:
                 gpu=gpu,
                 separate_eval_vm=separate_eval_vm,
                 allow_over_budget=allow_over_budget,
+                parallel_replay_workers=parallel_replay_workers,
                 task_config_overrides=task_config_overrides,
             )
 

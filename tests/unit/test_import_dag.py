@@ -179,6 +179,8 @@ def test_weave_lab_imports_zero_concrete_tasks_connectors_or_agents() -> None:
         "weave.connectors.colab",
         "weave.connectors.ssh",
         "weave.connectors.local",
+        "weave.connectors.local_gpu",
+        "weave.connectors.slurm",
         "weave.agents.freehand_api",
         "weave.agents.cli_harnesses",
         "weave.agents.providers",

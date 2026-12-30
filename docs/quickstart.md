@@ -6,7 +6,7 @@ This guide walks through a complete local end-to-end Weave run on a small synthe
 
 ## 1. Install & Verify Your Environment
 
-Weave targets **Linux (`x86_64`)** with **Python 3.12** and **[Pixi](https://pixi.sh)**. You need either `bubblewrap` (`bwrap`) with unprivileged user namespaces enabled, or `Apptainer` with a sandbox `.sif` image (see [Remote Compute & HPC Setup](remote-compute.md#3-hpc--ubuntu-2404-apptainer-sandboxing)).
+Weave targets **Linux (`x86_64`)** with **Python 3.12** and **[Pixi](https://pixi.sh)**. You need either `bubblewrap` (`bwrap`) with unprivileged user namespaces enabled, or `Apptainer` with a sandbox `.sif` image (see [Remote Compute & HPC Setup](remote-compute.md#5-hpc--ubuntu-2404-apptainer-sandboxing)).
 
 ```bash
 git clone https://github.com/allthingsgenome/weave.git weave
@@ -191,7 +191,7 @@ pixi run weave run \
   --web
 ```
 
-In portfolio mode, `--portfolio-schedule async` refills freed slots immediately without waiting for slow siblings (optionally add `--coordinator-wake-every N` to wake the Coordinator mid-wave without blocking running branches), and the Coordinator can fork multi-parent crossovers via `weave portfolio create-branch --parents primary,secondary` (mounting secondary parents read-only at `/lab/parents/<id>/`).
+In portfolio mode, `--portfolio-schedule async` refills freed slots immediately without waiting for slow siblings (optionally add `--coordinator-wake-every N`, `--min-evals-before-prune N`, and repeatable `--branch-model-tier tier=model` for heterogeneous frontier + sprint branches), and the Coordinator can fork multi-parent crossovers via `weave portfolio create-branch --parents primary,secondary` (mounting secondary parents read-only at `/lab/parents/<id>/`). For multi-island cluster runs on `local_gpu` or `slurm`, combine top models across labs with `weave ensemble --labs island-a,island-b` (see [Remote Compute & HPC Setup](remote-compute.md)).
 
 ---
 

@@ -217,6 +217,8 @@ def test_policy_coordinator_wake_every_canonical_sha256_and_validation(tmp_path:
         "portfolio_branch_specs",
         "portfolio_schedule",
         "coordinator_wake_every",
+        "min_evals_before_prune",
+        "branch_model_tiers",
         "shared_eda_enabled",
         "eval_limits",
     ):

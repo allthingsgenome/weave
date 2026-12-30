@@ -45,6 +45,7 @@ DEFAULT_WAIT_POLL_SCHEDULE_S: tuple[float, ...] = (
     600.0,
 )
 DEFAULT_WAIT_JITTER_FRACTION: float = 0.15
+_ZERO_BURN_BACKENDS: frozenset[str] = frozenset({"local", "local_gpu", "slurm"})
 
 
 def _utc_now() -> datetime:
@@ -885,7 +886,7 @@ class LeaseManager:
                 )
 
             if (
-                backend != "local"
+                backend not in _ZERO_BURN_BACKENDS
                 and max_lease_budget is not None
                 and float(max_lease_budget) <= 1e-12
             ):
@@ -1198,7 +1199,7 @@ class LeaseManager:
 
                 if (
                     not ephemeral
-                    and backend != "local"
+                    and backend not in _ZERO_BURN_BACKENDS
                     and max_lease_budget is not None
                     and float(max_lease_budget) <= 1e-12
                 ):
@@ -1222,7 +1223,7 @@ class LeaseManager:
                 with self._lock:
                     spendable = self.max_budget
                 requires_budget = (not allow_over_budget) and (
-                    backend != "local"
+                    backend not in _ZERO_BURN_BACKENDS
                     or (max_lease_budget is not None and max_lease_budget > 0.0)
                 )
                 if requires_budget and committed >= spendable - 1e-12:
@@ -1283,7 +1284,7 @@ class LeaseManager:
                             round_lease_budget = max(0.0, remaining)
 
                     enforce_round_cap = (not allow_over_budget) and (
-                        round_lease_budget > 0.0 or backend != "local"
+                        round_lease_budget > 0.0 or backend not in _ZERO_BURN_BACKENDS
                     )
                     if enforce_round_cap and (
                         remaining <= 1e-12 or round_lease_budget > remaining + 1e-12
@@ -1715,7 +1716,7 @@ class LeaseManager:
                     enforce_lab_cap = (not allow_over_budget) and (
                         lease_budget > 0.0
                         or quote.estimated_burn_rate_per_hr > 0.0
-                        or backend != "local"
+                        or backend not in _ZERO_BURN_BACKENDS
                     )
                     if enforce_lab_cap and (remaining <= 1e-12 or lease_budget > remaining + 1e-12):
                         msg = (

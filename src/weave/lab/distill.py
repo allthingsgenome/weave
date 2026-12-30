@@ -1370,11 +1370,16 @@ def _audit_native_pair_against_manifest(
     split_desc: str,
 ) -> None:
     """Audit every `(aug_entry, ref_entry)` native pair for cross-species DNA leakage."""
-    from weave.tasks.seq2initiation.splits import _load_native_manifest_entries
+    manifest_loader = getattr(task_spec, "load_native_manifest_entries", None)
+    if not callable(manifest_loader):
+        raise DistillError(
+            f"Task {getattr(task_spec, 'name', task_spec)!r} does not implement "
+            "load_native_manifest_entries for native anti-leakage audit"
+        )
 
     try:
-        aug_entries = _load_native_manifest_entries(aug_yaml)
-        ref_entries = _load_native_manifest_entries(ref_yaml)
+        aug_entries = manifest_loader(aug_yaml)
+        ref_entries = manifest_loader(ref_yaml)
     except Exception as exc:
         raise DistillError(
             f"Failed anti-leakage content audit of augmented inputs against {split_desc}: {exc}"

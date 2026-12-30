@@ -1,6 +1,6 @@
 # Remote Compute & HPC Setup
 
-Weave decouples **where the agent thinks** (local Zone 2 sandbox) from **where models train and evaluate** (`local`, `colab`, `ssh`, or any custom plugin—see [Authoring Custom Connectors](custom-connectors.md)). This guide covers setting up Google Colab GPUs, remote SSH GPU servers, HPC/Ubuntu Apptainer sandboxing, and global lease cleanup.
+Weave decouples **where the agent thinks** (local Zone 2 sandbox) from **where models train and evaluate** (`local`, `local_gpu`, `slurm`, `colab`, `ssh`, or any custom plugin—see [Authoring Custom Connectors](custom-connectors.md)). This guide covers Google Colab GPUs, remote SSH GPU servers, local multi-GPU workstations, native Slurm HPC clusters, Apptainer sandboxing, and global lease cleanup.
 
 ---
 
@@ -106,7 +106,69 @@ How `SshConnector` operates:
 
 ---
 
-## 3. HPC & Ubuntu 24.04 Apptainer Sandboxing
+## 3. Local Multi-GPU Workstations (`local_gpu` backend)
+
+Use `local_gpu` to run concurrent portfolio branches or independent multi-island labs on a single multi-GPU host with exclusive cross-process `fcntl.flock` GPU slot locking and pinned `CUDA_VISIBLE_DEVICES` inside Zone 3 (`bwrap` / `apptainer`).
+
+```bash
+# Optional: restrict visible GPU pool (otherwise auto-discovered via nvidia-smi)
+# export WEAVE_LOCAL_GPUS="0:H100:81920,1:H100:81920,2:H100:81920,3:H100:81920"
+
+pixi run weave init \
+  --lab-id mgpu-island-a \
+  --task seq2function \
+  --train ./train.parquet \
+  --val ./val.parquet \
+  --branches 8 \
+  --max-parallel-branches 4 \
+  --portfolio-schedule async \
+  --coordinator-wake-every 2 \
+  --min-evals-before-prune 2 \
+  --branch-model-tier deep=claude-opus-4-6 \
+  --branch-model-tier sprint=gemini-2.5-flash \
+  --allowed-backends local,local_gpu \
+  --allowed-gpus H100,2xH100
+```
+
+---
+
+## 4. Native Slurm HPC Clusters (`slurm` backend)
+
+Use `slurm` to scale parallel branches, parallel `K`-GPU ensemble sealed replay, and parallel teacher distillation across Slurm partitions with Apptainer `.sif` Zone 3 isolation, multi-partition/QoS fallback, and preemption `--requeue`.
+
+```bash
+export WEAVE_SLURM_PARTITIONS="gpu-h100,gpu-a100,gpu"
+export WEAVE_SLURM_QOS="normal,preempt"              # optional CSV fallback order
+export WEAVE_SLURM_ACCOUNT="genomics-alloc"          # optional
+export WEAVE_SLURM_WORK_ROOT="/scratch/$USER/weave"  # shared cluster filesystem
+export WEAVE_SLURM_SIF="/path/to/weave_sandbox_base.sif"
+# export WEAVE_SLURM_GRES_MAP="H100=gpu:h100:1,2xH100=gpu:h100:2,A100=gpu:a100:1"
+
+pixi run weave init \
+  --lab-id slurm-cluster-v1 \
+  --task seq2function \
+  --train ./train.parquet \
+  --val ./val.parquet \
+  --branches 16 \
+  --max-parallel-branches 8 \
+  --portfolio-schedule async \
+  --coordinator-wake-every 4 \
+  --min-evals-before-prune 2 \
+  --allowed-backends local,slurm \
+  --allowed-gpus H100,A100,2xH100
+```
+
+Multi-island ensembling & parallel cluster replay:
+
+```bash
+# Combine top diverse models across independent island labs sharing identical val splits
+pixi run weave ensemble --labs island-a,island-b --method caruana --max-members 6
+pixi run weave eval-test --lab-id island-a --ensemble latest --backend slurm --gpu H100 --parallel-workers 6
+```
+
+---
+
+## 5. HPC & Ubuntu 24.04 Apptainer Sandboxing
 
 On HPC clusters without `bubblewrap`—or Ubuntu 24.04 systems where AppArmor restricts unprivileged user namespaces (`bwrap --unshare-all` fails)—Weave supports **Apptainer** as a drop-in Zone 2 / Zone 3 sandbox backend.
 
