@@ -596,11 +596,22 @@ def _signal_proc_group(proc: subprocess.Popen[bytes], sig: int) -> None:
     """Send `sig` to `proc`'s process group if alive, falling back to `proc.send_signal`."""
     try:
         pgid = os.getpgid(proc.pid)
+    except ProcessLookupError:
+        return
+    except OSError:
+        with contextlib.suppress(ProcessLookupError, OSError):
+            proc.send_signal(sig)
+        return
+    if pgid <= 0 or pgid == os.getpgrp():
+        with contextlib.suppress(ProcessLookupError, OSError):
+            proc.send_signal(sig)
+        return
+    try:
         os.killpg(pgid, sig)
     except ProcessLookupError:
         return
     except PermissionError:
-        with contextlib.suppress(ProcessLookupError):
+        with contextlib.suppress(ProcessLookupError, OSError):
             proc.send_signal(sig)
 
 

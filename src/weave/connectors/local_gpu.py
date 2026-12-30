@@ -59,11 +59,15 @@ from weave.sandbox import (
     MountSpec,
     ResourceLimits,
     SandboxBackend,
+    SandboxMountError,
     SandboxSpec,
     SandboxUnavailableError,
     select_sandbox_backend,
 )
-from weave.sandbox.base import normalize_container_path
+from weave.sandbox.base import (
+    normalize_container_path,
+    validate_scratch_dir_forbid_host_tmp,
+)
 from weave.types import (
     COLAB_GPU_CATALOG,
     NON_COLAB_GPU_CATALOG,
@@ -840,6 +844,73 @@ class LocalMultiGpuConnector:
             os.close(fd)
             raise
 
+    def _allocate_apptainer_scratch_dir(
+        self,
+        lease_id: str,
+        safe_job_id: str,
+    ) -> Path:
+        """Allocate a dedicated, symlink-free `0o700` per-job Apptainer `-W` scratch dir."""
+        if self._scratch_dir is None:
+            scratch_rel = Path("scratch") / lease_id / safe_job_id
+            scratch_fd = self._open_private_subdir_nofollow(scratch_rel, mode=0o700)
+            os.close(scratch_fd)
+            return self._state_root / scratch_rel
+
+        raw_str = str(self._scratch_dir)
+        if not raw_str or any(ch in raw_str for ch in ("\x00", "\n", "\r")):
+            raise SandboxMountError(
+                f"Invalid local_gpu scratch_dir: {self._scratch_dir!r}"
+            )
+        expanded_base = Path(os.path.expanduser(raw_str))
+        if ".." in expanded_base.parts:
+            raise PathContainmentError(
+                f"Parent traversal '..' disallowed in scratch_dir: {self._scratch_dir}"
+            )
+        if os.path.islink(expanded_base):
+            raise SymlinkViolationError(
+                f"Symlink disallowed at scratch_dir: {self._scratch_dir}"
+            )
+
+        lexical_base = Path(os.path.abspath(str(expanded_base)))
+        try:
+            resolved_base = expanded_base.resolve(strict=False)
+        except (OSError, RuntimeError) as exc:
+            raise SandboxMountError(
+                f"Unable to resolve scratch_dir {self._scratch_dir!r}: {exc}"
+            ) from exc
+        for tmp_root in (Path("/tmp"), Path("/var/tmp")):
+            for cand in (lexical_base, resolved_base):
+                if tmp_root.is_relative_to(cand) or cand.is_relative_to(tmp_root):
+                    raise SandboxMountError(
+                        f"Sandbox scratch_dir {self._scratch_dir} (resolved {cand}) "
+                        f"touches forbidden host tmp root {tmp_root}"
+                    )
+        if resolved_base == Path.home().resolve():
+            raise SandboxMountError(
+                f"Sandbox scratch_dir cannot be user HOME directory: {resolved_base}"
+            )
+
+        lease_dir = lexical_base / lease_id
+        lease_fd = open_dir_nofollow(lease_dir, create=True, mode=0o700)
+        try:
+            os.fchmod(lease_fd, 0o700)
+        finally:
+            os.close(lease_fd)
+
+        target_scratch = lease_dir / safe_job_id
+        scratch_fd = open_dir_nofollow(
+            target_scratch,
+            create=True,
+            mode=0o700,
+            anchor_root=lease_dir,
+        )
+        try:
+            os.fchmod(scratch_fd, 0o700)
+        finally:
+            os.close(scratch_fd)
+
+        return validate_scratch_dir_forbid_host_tmp(target_scratch)
+
     def _open_lock_dir_fd(self) -> int:
         return self._open_private_subdir_nofollow(Path("gpu_locks"), mode=0o700)
 
@@ -1520,16 +1591,21 @@ class LocalMultiGpuConnector:
         effective_egress = (
             None
             if active_eval_dir is not None
-            else (job.egress_sock if job.egress_sock is not None else self._egress_sock)
+            else (
+                job.egress_sock
+                if job.egress_sock is not None
+                else (None if effective_network_none else self._egress_sock)
+            )
         )
-        effective_scratch = (
-            job.scratch_dir if job.scratch_dir is not None else self._scratch_dir
-        )
-        if effective_scratch is None and self._sandbox.name == "apptainer":
-            scratch_rel = Path("scratch") / active_handle.lease_id / safe_job_id
-            scratch_fd = self._open_private_subdir_nofollow(scratch_rel, mode=0o700)
-            os.close(scratch_fd)
-            effective_scratch = self._state_root / scratch_rel
+        effective_scratch: Path | None
+        if job.scratch_dir is not None:
+            effective_scratch = job.scratch_dir
+        elif self._sandbox.name == "apptainer":
+            effective_scratch = self._allocate_apptainer_scratch_dir(
+                active_handle.lease_id, safe_job_id
+            )
+        else:
+            effective_scratch = self._scratch_dir
 
         spec = SandboxSpec(
             cmd=list(job.cmd),

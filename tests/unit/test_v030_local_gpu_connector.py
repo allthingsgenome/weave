@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import signal
 import stat
 import subprocess
 import sys
@@ -20,6 +21,7 @@ from weave.connectors.base import (
     InvalidSkuError,
     JobSpec,
     JobState,
+    _signal_proc_group,
     is_fail_fast_connector_error,
     is_transient_capacity_error,
     resolve_connector_docs_path,
@@ -36,7 +38,7 @@ from weave.connectors.local_gpu import (
     parse_local_gpus_env,
 )
 from weave.paths import PathContainmentError, SymlinkViolationError
-from weave.sandbox import BwrapSandbox, SandboxResult, SandboxSpec
+from weave.sandbox import BwrapSandbox, SandboxMountError, SandboxResult, SandboxSpec
 from weave.types import CampaignPolicy, ResourceSpec
 
 
@@ -1108,7 +1110,10 @@ def test_local_gpu_blinded_eval_forces_network_none_and_dev_bind_nv(
 
         def popen(self, spec: SandboxSpec, **_kwargs: Any) -> Any:
             recorded_specs.append(spec)
-            return subprocess.Popen([sys.executable, "-c", "pass"])
+            return subprocess.Popen(
+                [sys.executable, "-c", "pass"],
+                start_new_session=True,
+            )
 
     fake_egress = sandbox_tmp_dir / "egress.sock"
     fake_egress.write_text("", encoding="utf-8")
@@ -1139,3 +1144,307 @@ def test_local_gpu_blinded_eval_forces_network_none_and_dev_bind_nv(
         assert spec_used.enable_nv is True
     finally:
         conn.terminate(handle)
+
+
+def test_signal_proc_group_never_signals_own_pgid(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """N-C1: `_signal_proc_group` falls back to `send_signal` when child shares our PGID."""
+    own_pgid = os.getpgrp()
+    killpg_calls: list[tuple[int, int]] = []
+    real_killpg = os.killpg
+
+    def _spy_killpg(pgid: int, sig: int) -> None:
+        if pgid <= 0 or pgid == own_pgid:
+            raise AssertionError(
+                f"os.killpg must NEVER be called with caller's own PGID ({pgid})"
+            )
+        killpg_calls.append((pgid, sig))
+        real_killpg(pgid, sig)
+
+    monkeypatch.setattr(os, "killpg", _spy_killpg)
+
+    # 1. Child sharing caller's PGID -> signals ONLY child, never os.killpg(own_pgid, ...)
+    same_pgid_proc = subprocess.Popen(
+        [sys.executable, "-c", "import time; time.sleep(30)"],
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    )
+    try:
+        assert os.getpgid(same_pgid_proc.pid) == own_pgid
+        _signal_proc_group(same_pgid_proc, signal.SIGTERM)
+        rc = same_pgid_proc.wait(timeout=5.0)
+        assert rc == -signal.SIGTERM
+        assert killpg_calls == []
+    finally:
+        if same_pgid_proc.poll() is None:
+            same_pgid_proc.kill()
+            same_pgid_proc.wait(timeout=5.0)
+
+    # Already-exited child is a clean no-op
+    _signal_proc_group(same_pgid_proc, signal.SIGTERM)
+    assert killpg_calls == []
+
+    # 2. Child in its own session -> signals via os.killpg(child_pgid, sig)
+    own_session_proc = subprocess.Popen(
+        [sys.executable, "-c", "import time; time.sleep(30)"],
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        start_new_session=True,
+    )
+    try:
+        child_pgid = os.getpgid(own_session_proc.pid)
+        assert child_pgid != own_pgid
+        _signal_proc_group(own_session_proc, signal.SIGTERM)
+        rc2 = own_session_proc.wait(timeout=5.0)
+        assert rc2 == -signal.SIGTERM
+        assert killpg_calls == [(child_pgid, signal.SIGTERM)]
+    finally:
+        if own_session_proc.poll() is None:
+            own_session_proc.kill()
+            own_session_proc.wait(timeout=5.0)
+
+
+def test_local_gpu_offline_egress_isolation_and_explicit_allowlist(
+    sandbox_tmp_dir: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """N-H1: offline non-eval jobs skip default egress_sock; explicit passes; eval strips."""
+    monkeypatch.setenv(WEAVE_LOCAL_GPUS_ENV, "0:L4:24576")
+    recorded_specs: list[SandboxSpec] = []
+
+    class _SpySandbox:
+        name = "bwrap"
+
+        def is_available(self) -> bool:
+            return True
+
+        def build_argv(self, spec: SandboxSpec) -> list[str]:
+            return [sys.executable, "-c", "pass"]
+
+        def popen(
+            self,
+            spec: SandboxSpec,
+            *,
+            stdin: int | None = subprocess.PIPE,
+            stdout: int | None = subprocess.PIPE,
+            stderr: int | None = subprocess.PIPE,
+        ) -> subprocess.Popen[bytes]:
+            recorded_specs.append(spec)
+            return subprocess.Popen(
+                [sys.executable, "-c", "pass"],
+                stdin=stdin,
+                stdout=stdout,
+                stderr=stderr,
+                start_new_session=True,
+            )
+
+    fake_egress = sandbox_tmp_dir / "egress.sock"
+    fake_egress.write_text("", encoding="utf-8")
+    conn = LocalMultiGpuConnector(
+        _SpySandbox(),  # type: ignore[arg-type]
+        state_root=sandbox_tmp_dir / "nh1_state",
+        egress_sock=fake_egress,
+    )
+    handle = conn.provision(ResourceSpec(backend="local_gpu", gpu="L4"), lease_id="nh1-lease")
+    try:
+        # 1. Offline non-eval job (network_none=True, egress_sock=None) must NOT inherit egress_sock
+        ref_offline = conn.submit(
+            handle,
+            JobSpec(
+                job_id="nh1-offline",
+                cmd=["python3", "train.py"],
+                cwd="/workspace",
+                network_none=True,
+                egress_sock=None,
+            ),
+        )
+        assert _wait_for_job(conn, ref_offline).state == JobState.SUCCEEDED
+        assert recorded_specs[-1].network_none is True
+        assert recorded_specs[-1].egress_sock is None
+
+        # 2. Allowlisted non-eval training with explicit job.egress_sock forwards it
+        ref_allow = conn.submit(
+            handle,
+            JobSpec(
+                job_id="nh1-allowlist",
+                cmd=["python3", "train.py"],
+                cwd="/workspace",
+                network_none=True,
+                egress_sock=fake_egress,
+            ),
+        )
+        assert _wait_for_job(conn, ref_allow).state == JobState.SUCCEEDED
+        assert recorded_specs[-1].network_none is True
+        assert recorded_specs[-1].egress_sock == fake_egress
+
+        # 3. Non-eval job with network_none=False inherits connector default egress_sock
+        ref_online = conn.submit(
+            handle,
+            JobSpec(
+                job_id="nh1-online",
+                cmd=["python3", "train.py"],
+                cwd="/workspace",
+                network_none=False,
+                egress_sock=None,
+            ),
+        )
+        assert _wait_for_job(conn, ref_online).state == JobState.SUCCEEDED
+        assert recorded_specs[-1].network_none is False
+        assert recorded_specs[-1].egress_sock == fake_egress
+
+        # 4. Blinded eval ALWAYS strips egress_sock and forces network_none=True
+        eval_dir = conn.prepare_isolated_eval_dir(handle, eval_id=42)
+        code_dir = Path(eval_dir) / "code"
+        code_dir.mkdir(parents=True, exist_ok=True)
+        ref_eval = conn.submit(
+            handle,
+            JobSpec(
+                job_id="nh1-eval",
+                cmd=["python3", "predict.py"],
+                cwd=str(code_dir),
+                network_none=True,
+                egress_sock=fake_egress,
+            ),
+        )
+        assert _wait_for_job(conn, ref_eval).state == JobState.SUCCEEDED
+        assert recorded_specs[-1].network_none is True
+        assert recorded_specs[-1].egress_sock is None
+    finally:
+        conn.terminate(handle)
+
+
+def test_local_gpu_apptainer_static_scratch_allocates_distinct_per_job_dirs(
+    sandbox_tmp_dir: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """N-H3: Apptainer static scratch_dir allocates distinct 0o700 per-job dirs safely."""
+    monkeypatch.setenv(WEAVE_LOCAL_GPUS_ENV, "0:L4:24576")
+    recorded_specs: list[SandboxSpec] = []
+
+    class _MockApptainerSandbox:
+        @property
+        def name(self) -> str:
+            return "apptainer"
+
+        def is_available(self) -> bool:
+            return True
+
+        def build_argv(self, spec: SandboxSpec) -> list[str]:
+            return list(spec.cmd)
+
+        def run(
+            self,
+            spec: SandboxSpec,
+            *,
+            timeout_s: float | None = None,
+            stdin: bytes | None = None,
+        ) -> SandboxResult:
+            return SandboxResult(returncode=0, stdout=b"", stderr=b"", argv=list(spec.cmd))
+
+        def popen(
+            self,
+            spec: SandboxSpec,
+            *,
+            stdin: int | None = subprocess.PIPE,
+            stdout: int | None = subprocess.PIPE,
+            stderr: int | None = subprocess.PIPE,
+        ) -> subprocess.Popen[bytes]:
+            recorded_specs.append(spec)
+            return subprocess.Popen(
+                [sys.executable, "-c", "pass"],
+                stdin=stdin,
+                stdout=stdout,
+                stderr=stderr,
+                start_new_session=True,
+            )
+
+    static_scratch = sandbox_tmp_dir / "shared_apptainer_scratch"
+    conn = LocalMultiGpuConnector(
+        _MockApptainerSandbox(),
+        state_root=sandbox_tmp_dir / "nh3_state",
+        scratch_dir=static_scratch,
+    )
+    handle = conn.provision(ResourceSpec(backend="local_gpu", gpu="L4"), lease_id="nh3-lease")
+    try:
+        ref_1 = conn.submit(
+            handle,
+            JobSpec(job_id="nh3-job-1", cmd=["python3", "eval.py"], cwd="/workspace"),
+        )
+        assert _wait_for_job(conn, ref_1).state == JobState.SUCCEEDED
+        scratch_1 = recorded_specs[-1].scratch_dir
+        assert scratch_1 is not None
+        assert scratch_1 != static_scratch.resolve()
+        assert scratch_1 == (static_scratch / "nh3-lease" / "nh3-job-1").resolve()
+        assert scratch_1.is_dir()
+        assert stat.S_IMODE(scratch_1.stat().st_mode) == 0o700
+
+        # A sibling job's internal scratch symlink must NOT interfere with submitting job 2.
+        (scratch_1 / "worker_link").symlink_to(sandbox_tmp_dir)
+
+        ref_2 = conn.submit(
+            handle,
+            JobSpec(job_id="nh3-job-2", cmd=["python3", "eval.py"], cwd="/workspace"),
+        )
+        assert _wait_for_job(conn, ref_2).state == JobState.SUCCEEDED
+        scratch_2 = recorded_specs[-1].scratch_dir
+        assert scratch_2 is not None
+        assert scratch_2 != static_scratch.resolve()
+        assert scratch_2 != scratch_1
+        assert scratch_2 == (static_scratch / "nh3-lease" / "nh3-job-2").resolve()
+        assert scratch_2.is_dir()
+        assert stat.S_IMODE(scratch_2.stat().st_mode) == 0o700
+
+        # Pre-planted symlink at the target per-job scratch subdir is rejected fail-closed.
+        decoy = sandbox_tmp_dir / "decoy_scratch"
+        decoy.mkdir()
+        (static_scratch / "nh3-lease" / "nh3-job-sym").symlink_to(decoy)
+        with pytest.raises(SymlinkViolationError):
+            conn.submit(
+                handle,
+                JobSpec(job_id="nh3-job-sym", cmd=["python3", "eval.py"], cwd="/workspace"),
+            )
+    finally:
+        conn.terminate(handle)
+
+    # Host /tmp static scratch_dir is rejected fail-closed.
+    conn_tmp = LocalMultiGpuConnector(
+        _MockApptainerSandbox(),
+        state_root=sandbox_tmp_dir / "nh3_tmp_state",
+        scratch_dir=Path("/tmp/weave_forbidden_apptainer_scratch"),
+    )
+    h_tmp = conn_tmp.provision(
+        ResourceSpec(backend="local_gpu", gpu="L4"), lease_id="nh3-tmp-lease"
+    )
+    try:
+        with pytest.raises(SandboxMountError):
+            conn_tmp.submit(
+                h_tmp,
+                JobSpec(job_id="nh3-tmp-job", cmd=["python3", "eval.py"], cwd="/workspace"),
+            )
+    finally:
+        conn_tmp.terminate(h_tmp)
+
+    # Symlinked static scratch_dir root is rejected fail-closed.
+    real_root = sandbox_tmp_dir / "real_scratch_root"
+    real_root.mkdir()
+    sym_root = sandbox_tmp_dir / "sym_scratch_root"
+    sym_root.symlink_to(real_root)
+    conn_sym = LocalMultiGpuConnector(
+        _MockApptainerSandbox(),
+        state_root=sandbox_tmp_dir / "nh3_sym_state",
+        scratch_dir=sym_root,
+    )
+    h_sym = conn_sym.provision(
+        ResourceSpec(backend="local_gpu", gpu="L4"), lease_id="nh3-sym-lease"
+    )
+    try:
+        with pytest.raises(SymlinkViolationError):
+            conn_sym.submit(
+                h_sym,
+                JobSpec(job_id="nh3-sym-job", cmd=["python3", "eval.py"], cwd="/workspace"),
+            )
+    finally:
+        conn_sym.terminate(h_sym)
