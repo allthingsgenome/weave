@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import concurrent.futures
 import contextlib
+import dataclasses
 import errno
 import hashlib
 import inspect
@@ -20,7 +21,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, Literal
 
-from weave.agents.base import AgentAdapter, SessionMode, SessionResult
+from weave.agents.base import AgentAdapter, AgentContext, SessionMode, SessionResult
 from weave.agents.prompt import build_branch_prompt, build_coordinator_prompt
 from weave.agents.registry import get_agent
 from weave.lab.broker import BrokerTokenContext
@@ -56,6 +57,10 @@ from weave.types import (
 
 MAX_SHARED_FINDINGS_BYTES = 256 * 1024
 MAX_SECONDARY_PARENTS = 4
+_AGENT_CONTEXT_FIELDS: frozenset[str] = frozenset(
+    f.name for f in dataclasses.fields(AgentContext)
+)
+_ROUND_LIMITS_META_KEY = "portfolio_round_limits"
 _TERMINAL_ALLOC_STATUSES: frozenset[str] = frozenset({"completed", "pruned", "failed"})
 _TERMINAL_BRANCH_STATES: frozenset[BranchState] = frozenset(
     {BranchState.PRUNED, BranchState.FAILED}
@@ -397,6 +402,44 @@ def _validate_positive_int(raw: Any, *, name: str) -> int:
     return val
 
 
+def _validate_optional_max_turns(raw: Any) -> int | None:
+    if raw is None:
+        return None
+    val = _validate_positive_int(raw, name="max_turns")
+    if val > 500:
+        raise PortfolioError(f"max_turns must be between 1 and 500, got {raw!r}")
+    return val
+
+
+def _validate_optional_time_limit_s(raw: Any) -> float | None:
+    if raw is None:
+        return None
+    if isinstance(raw, bool):
+        raise PortfolioError(f"time_limit_s must be a positive finite number, got {raw!r}")
+    try:
+        val = float(raw)
+    except (TypeError, ValueError) as exc:
+        raise PortfolioError(
+            f"time_limit_s must be a positive finite number, got {raw!r}"
+        ) from exc
+    if not math.isfinite(val) or val <= 0.0:
+        raise PortfolioError(f"time_limit_s must be a positive finite number, got {raw!r}")
+    return val
+
+
+def _validate_optional_model_str(raw: Any, *, name: str) -> str | None:
+    if raw is None:
+        return None
+    if not isinstance(raw, str):
+        raise PortfolioError(f"{name} must be a string, got {raw!r}")
+    cleaned = raw.strip()
+    if not cleaned:
+        return None
+    if any(ch in cleaned for ch in ("\x00", "\n", "\r")):
+        raise PortfolioError(f"Invalid control character in {name}: {raw!r}")
+    return cleaned
+
+
 def _validate_git_ref(raw_ref: str, *, name: str) -> str:
     cleaned = raw_ref.strip()
     if (
@@ -513,6 +556,90 @@ class PortfolioOrchestrator:
         self._rpc_lock = threading.RLock()
         self._active_schedule: PortfolioSchedule | None = None
         self._in_flight_branch_ids: set[str] = set()
+        self._round_limits_cache: dict[tuple[int, str], tuple[int | None, float | None]] = {}
+
+    def _persist_round_limits(
+        self,
+        round_id: int,
+        branch_id: str,
+        *,
+        max_turns: int | None,
+        time_limit_s: float | None,
+    ) -> None:
+        """Persist optional sprint round limits in SQLite `campaign_meta` and memory cache."""
+        with self._rpc_lock:
+            cache_key = (int(round_id), branch_id)
+            if max_turns is None and time_limit_s is None:
+                self._round_limits_cache.pop(cache_key, None)
+            else:
+                self._round_limits_cache[cache_key] = (max_turns, time_limit_s)
+
+            db = getattr(self.daemon, "db", None)
+            get_meta = getattr(db, "get_meta", None)
+            set_meta = getattr(db, "set_meta", None)
+            if callable(get_meta) and callable(set_meta):
+                raw = get_meta(_ROUND_LIMITS_META_KEY)
+                limits_map = dict(raw) if isinstance(raw, Mapping) else {}
+                meta_key = f"{int(round_id)}:{branch_id}"
+                if max_turns is None and time_limit_s is None:
+                    if meta_key in limits_map:
+                        limits_map.pop(meta_key, None)
+                        set_meta(_ROUND_LIMITS_META_KEY, limits_map)
+                else:
+                    limits_map[meta_key] = {
+                        "max_turns": max_turns,
+                        "time_limit_s": time_limit_s,
+                    }
+                    set_meta(_ROUND_LIMITS_META_KEY, limits_map)
+
+    def _hydrate_round_allocation(
+        self,
+        alloc: RoundAllocation | None,
+        *,
+        fallback_alloc: RoundAllocation | None = None,
+    ) -> RoundAllocation | None:
+        """Hydrate optional sprint limits (`max_turns`, `time_limit_s`) onto a `RoundAllocation`."""
+        if alloc is None:
+            return None
+        eff_max_turns = alloc.max_turns
+        eff_time_limit_s = alloc.time_limit_s
+
+        if eff_max_turns is None or eff_time_limit_s is None:
+            db = getattr(self.daemon, "db", None)
+            get_meta = getattr(db, "get_meta", None)
+            meta_entry: Mapping[str, Any] | None = None
+            if callable(get_meta):
+                raw = get_meta(_ROUND_LIMITS_META_KEY)
+                if isinstance(raw, Mapping):
+                    cand = raw.get(f"{alloc.round_id}:{alloc.branch_id}")
+                    if isinstance(cand, Mapping):
+                        meta_entry = cand
+            if meta_entry is not None:
+                if eff_max_turns is None and isinstance(meta_entry.get("max_turns"), int):
+                    eff_max_turns = int(meta_entry["max_turns"])
+                if eff_time_limit_s is None and isinstance(
+                    meta_entry.get("time_limit_s"), (int, float)
+                ):
+                    eff_time_limit_s = float(meta_entry["time_limit_s"])
+            else:
+                cached = self._round_limits_cache.get((alloc.round_id, alloc.branch_id))
+                if cached is not None:
+                    if eff_max_turns is None:
+                        eff_max_turns = cached[0]
+                    if eff_time_limit_s is None:
+                        eff_time_limit_s = cached[1]
+
+        if fallback_alloc is not None:
+            if eff_max_turns is None:
+                eff_max_turns = fallback_alloc.max_turns
+            if eff_time_limit_s is None:
+                eff_time_limit_s = fallback_alloc.time_limit_s
+
+        if eff_max_turns != alloc.max_turns or eff_time_limit_s != alloc.time_limit_s:
+            return alloc.model_copy(
+                update={"max_turns": eff_max_turns, "time_limit_s": eff_time_limit_s}
+            )
+        return alloc
 
     def _effective_schedule(self) -> PortfolioSchedule:
         active = getattr(self, "_active_schedule", None)
@@ -690,6 +817,41 @@ class PortfolioOrchestrator:
             hypothesis = str(params.get("hypothesis") or "").strip()
             directives = str(params.get("directives") or "").strip()
 
+            model_tier = _validate_optional_model_str(
+                params.get("model_tier"), name="model_tier"
+            )
+            raw_model = _validate_optional_model_str(params.get("model"), name="model")
+            raw_model_override = _validate_optional_model_str(
+                params.get("model_override"), name="model_override"
+            )
+            if (
+                raw_model is not None
+                and raw_model_override is not None
+                and raw_model != raw_model_override
+            ):
+                raise PortfolioError(
+                    "Specify either 'model' or 'model_override', not conflicting values"
+                )
+            model_override = raw_model if raw_model is not None else raw_model_override
+
+            policy_tiers = dict(getattr(self.daemon.policy, "branch_model_tiers", {}) or {})
+            if model_tier is not None:
+                if model_tier not in policy_tiers:
+                    if policy_tiers:
+                        configured = ", ".join(sorted(policy_tiers.keys()))
+                        raise PortfolioError(
+                            f"Unknown model_tier {model_tier!r}; configured tiers: {configured}"
+                        )
+                    raise PortfolioError(
+                        f"Unknown model_tier {model_tier!r}; "
+                        "no branch_model_tiers are configured in policy"
+                    )
+                if model_override is None:
+                    model_override = policy_tiers[model_tier]
+
+            max_turns = _validate_optional_max_turns(params.get("max_turns"))
+            time_limit_s = _validate_optional_time_limit_s(params.get("time_limit_s"))
+
             raw_round = params.get("round_id")
             target_round = (
                 _validate_positive_int(raw_round, name="round_id")
@@ -830,6 +992,8 @@ class PortfolioOrchestrator:
                 evals_used=0,
                 round_budget_cap=budget_cap,
                 round_eval_cap=eval_cap,
+                model_override=model_override,
+                model_tier=model_tier,
                 created_at=now,
                 updated_at=now,
             )
@@ -838,11 +1002,19 @@ class PortfolioOrchestrator:
                 branch_id=safe_branch,
                 budget_cap=budget_cap,
                 eval_cap=eval_cap,
+                max_turns=max_turns,
+                time_limit_s=time_limit_s,
                 directives=directives,
                 status="pending",
             )
             self.daemon.db.upsert_branch(branch_rec)
             self.daemon.db.upsert_round_allocation(alloc)
+            self._persist_round_limits(
+                target_round,
+                safe_branch,
+                max_turns=max_turns,
+                time_limit_s=time_limit_s,
+            )
 
             event_data: dict[str, Any] = {
                 "branch_id": safe_branch,
@@ -860,6 +1032,14 @@ class PortfolioOrchestrator:
                 "budget_cap": budget_cap,
                 "eval_cap": eval_cap,
             }
+            if model_override is not None:
+                event_data["model_override"] = model_override
+            if model_tier is not None:
+                event_data["model_tier"] = model_tier
+            if max_turns is not None:
+                event_data["max_turns"] = max_turns
+            if time_limit_s is not None:
+                event_data["time_limit_s"] = time_limit_s
             self.daemon.ledger.record_portfolio_event(
                 "portfolio_branch_created",
                 event_data,
@@ -969,6 +1149,8 @@ class PortfolioOrchestrator:
                 round_id=round_id,
                 exclude_branch_id=safe_branch,
             )
+            max_turns = _validate_optional_max_turns(params.get("max_turns"))
+            time_limit_s = _validate_optional_time_limit_s(params.get("time_limit_s"))
             directives = str(params.get("directives") or "").strip()
 
             updated_branch = self.daemon.db.update_branch_state(
@@ -982,6 +1164,8 @@ class PortfolioOrchestrator:
                 branch_id=safe_branch,
                 budget_cap=budget_cap,
                 eval_cap=eval_cap,
+                max_turns=max_turns,
+                time_limit_s=time_limit_s,
                 evals_used=existing_alloc.evals_used if existing_alloc is not None else 0,
                 cost_spent=existing_alloc.cost_spent if existing_alloc is not None else 0.0,
                 directives=directives,
@@ -989,6 +1173,12 @@ class PortfolioOrchestrator:
                 started_at=existing_alloc.started_at if existing_alloc is not None else None,
             )
             self.daemon.db.upsert_round_allocation(alloc)
+            self._persist_round_limits(
+                round_id,
+                safe_branch,
+                max_turns=max_turns,
+                time_limit_s=time_limit_s,
+            )
 
             event_data: dict[str, Any] = {
                 "round_id": round_id,
@@ -997,6 +1187,10 @@ class PortfolioOrchestrator:
                 "eval_cap": eval_cap,
                 "directives": directives,
             }
+            if max_turns is not None:
+                event_data["max_turns"] = max_turns
+            if time_limit_s is not None:
+                event_data["time_limit_s"] = time_limit_s
             self.daemon.ledger.record_portfolio_event(
                 "portfolio_round_allocated",
                 event_data,
@@ -1032,6 +1226,18 @@ class PortfolioOrchestrator:
             branch = self.daemon.db.get_branch(safe_branch)
             if branch is None:
                 raise PortfolioError(f"Unknown branch_id: {safe_branch!r}")
+
+            min_evals = int(getattr(self.daemon.policy, "min_evals_before_prune", 0) or 0)
+            if (
+                min_evals > 0
+                and branch.evals_used < min_evals
+                and branch.state not in {BranchState.FAILED, BranchState.PRUNED}
+            ):
+                raise PortfolioError(
+                    f"Cannot prune branch {safe_branch!r}: protected trial window requires "
+                    f"at least {min_evals} eval(s) before pruning "
+                    f"(completed: {branch.evals_used})"
+                )
 
             current_round = max(1, int(self.daemon.db.max_round_id()))
             updated_branch = self.daemon.db.update_branch_state(
@@ -1241,7 +1447,7 @@ class PortfolioOrchestrator:
         for branch in branches:
             b_evals = evals_by_branch.get(branch.branch_id, [])
             b_allocs = allocs_by_branch.get(branch.branch_id, [])
-            latest_alloc = b_allocs[-1] if b_allocs else None
+            latest_alloc = self._hydrate_round_allocation(b_allocs[-1]) if b_allocs else None
 
             best_score: float | None = None
             best_eval_id = branch.best_eval_id
@@ -1284,6 +1490,8 @@ class PortfolioOrchestrator:
                     "cumulative_cost": branch.cumulative_cost,
                     "round_budget_cap": branch.round_budget_cap,
                     "round_eval_cap": branch.round_eval_cap,
+                    "model_override": branch.model_override,
+                    "model_tier": branch.model_tier,
                     "created_round": branch.created_round,
                     "pruned_round": branch.pruned_round,
                     "prune_rationale": branch.prune_rationale,
@@ -1454,6 +1662,14 @@ class PortfolioOrchestrator:
                     extra_prompt_kwargs["portfolio_schedule"] = schedule_str
                 if "in_flight_branches" in prompt_params:
                     extra_prompt_kwargs["in_flight_branches"] = in_flight_tuple
+                if "branch_model_tiers" in prompt_params:
+                    extra_prompt_kwargs["branch_model_tiers"] = (
+                        getattr(policy, "branch_model_tiers", None) or None
+                    )
+                if "min_evals_before_prune" in prompt_params:
+                    extra_prompt_kwargs["min_evals_before_prune"] = int(
+                        getattr(policy, "min_evals_before_prune", 0) or 0
+                    )
                 coord_prompt = build_coordinator_prompt(
                     ctx,
                     round_id=round_id,
@@ -1626,15 +1842,20 @@ class PortfolioOrchestrator:
 
         with self._rpc_lock:
             latest_branch = self.daemon.db.get_branch(branch_id)
-            latest_alloc = self.daemon.db.get_round_allocation(round_id, branch_id)
+            raw_latest_alloc = self.daemon.db.get_round_allocation(round_id, branch_id)
             if (
                 latest_branch is None
                 or latest_branch.state in _TERMINAL_BRANCH_STATES
-                or latest_alloc is None
-                or latest_alloc.status in _TERMINAL_ALLOC_STATUSES
+                or raw_latest_alloc is None
+                or raw_latest_alloc.status in _TERMINAL_ALLOC_STATUSES
             ):
                 self._in_flight_branch_ids.discard(branch_id)
                 return
+
+            latest_alloc = self._hydrate_round_allocation(
+                raw_latest_alloc, fallback_alloc=alloc
+            )
+            assert latest_alloc is not None
 
             branch_wt = self.daemon.paths.branch_worktree_dir(branch_id)
             branch_ws = self.daemon.workspace.for_branch(branch_id)
@@ -1680,8 +1901,25 @@ class PortfolioOrchestrator:
         unhandled_error = False
         staged_parent_code_dirs: dict[str, Path] = {}
         staged_parent_root: Path | None = None
+        round_timer: threading.Timer | None = None
+        round_time_limit_hit = threading.Event()
+        round_time_limit_s: float | None = latest_alloc.time_limit_s
+        round_started_at = time.monotonic()
+        round_turns_used = 0
+
+        def _interrupt_branch() -> None:
+            round_time_limit_hit.set()
+            with contextlib.suppress(Exception):
+                self.daemon.request_branch_stop(branch_id)
+            with contextlib.suppress(Exception):
+                branch_adapter.interrupt()
 
         try:
+            if round_time_limit_s is not None:
+                round_timer = threading.Timer(float(round_time_limit_s), _interrupt_branch)
+                round_timer.daemon = True
+                round_timer.start()
+
             if latest_branch.secondary_parent_ids:
                 staged_parent_code_dirs, staged_parent_root = self._stage_parent_code_dirs(
                     latest_branch
@@ -1692,6 +1930,8 @@ class PortfolioOrchestrator:
                 consecutive_noop_errors = 0
                 consecutive_noops = 0
                 while True:
+                    if round_time_limit_hit.is_set():
+                        break
                     if self.daemon.stop_requested or self.daemon.is_branch_stop_requested(
                         branch_id
                     ):
@@ -1702,8 +1942,23 @@ class PortfolioOrchestrator:
                     if cur_branch is None or cur_branch.state in _TERMINAL_BRANCH_STATES:
                         break
 
-                    cur_alloc = self.daemon.db.get_round_allocation(round_id, branch_id)
-                    if cur_alloc is None or cur_alloc.status in _TERMINAL_ALLOC_STATUSES:
+                    raw_cur_alloc = self.daemon.db.get_round_allocation(round_id, branch_id)
+                    if raw_cur_alloc is None or raw_cur_alloc.status in _TERMINAL_ALLOC_STATUSES:
+                        break
+                    cur_alloc = self._hydrate_round_allocation(
+                        raw_cur_alloc, fallback_alloc=latest_alloc
+                    )
+                    assert cur_alloc is not None
+
+                    if cur_alloc.time_limit_s is not None and round_timer is None:
+                        round_time_limit_s = float(cur_alloc.time_limit_s)
+                        round_timer = threading.Timer(round_time_limit_s, _interrupt_branch)
+                        round_timer.daemon = True
+                        round_timer.start()
+
+                    if cur_alloc.max_turns is not None and round_turns_used >= int(
+                        cur_alloc.max_turns
+                    ):
                         break
 
                     _, blocked = self.engine._check_research_preflight()
@@ -1726,6 +1981,33 @@ class PortfolioOrchestrator:
                     has_evidence = not os.path.islink(evidence_path) and evidence_path.is_file()
 
                     branch_overrides = dict(context_overrides)
+                    eff_model_override = (
+                        cur_branch.model_override or latest_branch.model_override
+                    )
+                    if eff_model_override:
+                        branch_overrides["model"] = eff_model_override
+                    if cur_alloc.max_turns is not None:
+                        remaining_turns = max(1, int(cur_alloc.max_turns) - round_turns_used)
+                        existing_max_turns = branch_overrides.get("max_turns")
+                        if (
+                            isinstance(existing_max_turns, int)
+                            and not isinstance(existing_max_turns, bool)
+                            and existing_max_turns >= 1
+                        ):
+                            branch_overrides["max_turns"] = min(
+                                existing_max_turns, remaining_turns
+                            )
+                        else:
+                            branch_overrides["max_turns"] = remaining_turns
+                    if (
+                        cur_alloc.time_limit_s is not None
+                        and "time_limit_s" in _AGENT_CONTEXT_FIELDS
+                    ):
+                        elapsed_round_s = max(0.0, time.monotonic() - round_started_at)
+                        branch_overrides["time_limit_s"] = max(
+                            0.001, float(cur_alloc.time_limit_s) - elapsed_round_s
+                        )
+
                     lab_env = dict(branch_overrides.get("lab_env") or {})
                     lab_env["WEAVE_PORTFOLIO_ROLE"] = "branch"
                     lab_env["WEAVE_BRANCH_ID"] = branch_id
@@ -1778,6 +2060,11 @@ class PortfolioOrchestrator:
                         use_host_paths=use_host_paths,
                     )
 
+                    if round_time_limit_hit.is_set() or self.daemon.is_branch_stop_requested(
+                        branch_id
+                    ):
+                        break
+
                     decisions_before = len(self.daemon.db.list_decisions(branch_id=branch_id))
                     evals_before = self.daemon.db.count_evals(
                         phases=("research",),
@@ -1803,14 +2090,22 @@ class PortfolioOrchestrator:
                         break
 
                     record_result(res)
+                    round_turns_used += max(0, int(res.turns))
 
                     if self.daemon.stop_requested:
                         interrupted = True
                         break
-                    if self.daemon.is_branch_stop_requested(branch_id):
+                    if round_time_limit_hit.is_set() or self.daemon.is_branch_stop_requested(
+                        branch_id
+                    ):
                         break
                     if res.status == "interrupted":
                         interrupted = True
+                        break
+                    if cur_alloc.max_turns is not None and (
+                        res.status == "max_turns"
+                        or round_turns_used >= int(cur_alloc.max_turns)
+                    ):
                         break
                     if branch_mode == "continuous":
                         break
@@ -1892,6 +2187,24 @@ class PortfolioOrchestrator:
             unhandled_error = True
             raise
         finally:
+            if round_timer is not None:
+                round_timer.cancel()
+            if round_time_limit_hit.is_set() and round_time_limit_s is not None:
+                with contextlib.suppress(Exception):
+                    self.daemon._publish_event(
+                        "portfolio_branch_time_limit",
+                        message=(
+                            f"Branch {branch_id} round {round_id} reached "
+                            f"time_limit_s={round_time_limit_s:g}s"
+                        ),
+                        data={
+                            "branch_id": branch_id,
+                            "round_id": round_id,
+                            "time_limit_s": round_time_limit_s,
+                        },
+                        branch_id=branch_id,
+                        round_id=round_id,
+                    )
             if staged_parent_root is not None and not os.path.islink(staged_parent_root):
                 shutil.rmtree(staged_parent_root, ignore_errors=True)
             self.daemon._clear_branch_round_base_cost(branch_id)

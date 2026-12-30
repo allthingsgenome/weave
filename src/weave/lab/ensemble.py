@@ -22,11 +22,16 @@ from scipy.optimize import minimize
 
 from weave.lab.db import LabDB
 from weave.lab.diversity import compute_signature_error_corr, load_error_signature
+from weave.lab.ledger import verify_lab_integrity
+from weave.lab.workspace import EvalArchiveManifest
 from weave.paths import (
     LabPaths,
+    PathContainmentError,
     SymlinkViolationError,
+    assert_contained_within,
     assert_no_symlinks,
     atomic_write_text,
+    hash_directory_tree,
 )
 from weave.tasks.base import (
     PreparedSplitFiles,
@@ -92,6 +97,7 @@ class EnsembleMemberSpec(BaseModel):
     model_config = ConfigDict(extra="forbid", allow_inf_nan=False)
 
     eval_id: int = Field(ge=1)
+    source_lab_id: str | None = None
     branch_id: str | None = None
     weight: float = Field(gt=0.0)
     val_primary_score: float | None = None
@@ -101,6 +107,29 @@ class EnsembleMemberSpec(BaseModel):
     archive_dir: str = Field(min_length=1)
     infer_s: float = Field(default=0.0, ge=0.0)
     ckpt_mb: float = Field(default=0.0, ge=0.0)
+
+
+def _canonical_ensemble_payload(payload: Mapping[str, Any]) -> dict[str, Any]:
+    """Normalize an `EnsembleSpec` dict for SHA-256 while preserving pre-v0.3.0 digests."""
+    dumped = dict(payload)
+    dumped.pop("spec_sha256", None)
+    if dumped.get("best_single_source_lab_id") is None:
+        dumped.pop("best_single_source_lab_id", None)
+    if not dumped.get("source_lab_ids"):
+        dumped.pop("source_lab_ids", None)
+    raw_members = dumped.get("members")
+    if isinstance(raw_members, list):
+        cleaned_members: list[Any] = []
+        for member in raw_members:
+            if isinstance(member, Mapping):
+                member_copy = dict(member)
+                if member_copy.get("source_lab_id") is None:
+                    member_copy.pop("source_lab_id", None)
+                cleaned_members.append(member_copy)
+            else:
+                cleaned_members.append(member)
+        dumped["members"] = cleaned_members
+    return dumped
 
 
 class EnsembleSpec(BaseModel):
@@ -120,6 +149,8 @@ class EnsembleSpec(BaseModel):
     val_cv_score: float | None = None
     val_in_sample_score: float | None = None
     best_single_eval_id: int = Field(ge=1)
+    best_single_source_lab_id: str | None = None
+    source_lab_ids: list[str] = Field(default_factory=list)
     best_single_val_score: float | None = None
     val_gain_over_best_single: float | None = None
     mean_pairwise_error_corr: float | None = None
@@ -135,8 +166,7 @@ class EnsembleSpec(BaseModel):
 
     def compute_spec_sha256(self) -> str:
         """Compute canonical SHA-256 digest over all spec fields excluding `spec_sha256`."""
-        dumped = self.model_dump(mode="json")
-        dumped.pop("spec_sha256", None)
+        dumped = _canonical_ensemble_payload(self.model_dump(mode="json"))
         return hashlib.sha256(canonical_json(dumped).encode("utf-8")).hexdigest()
 
 
@@ -144,8 +174,7 @@ def compute_ensemble_spec_sha256(payload: Mapping[str, Any] | EnsembleSpec) -> s
     """Compute canonical SHA-256 digest for an `EnsembleSpec` or serialized mapping."""
     if isinstance(payload, EnsembleSpec):
         return payload.compute_spec_sha256()
-    dumped = dict(payload)
-    dumped.pop("spec_sha256", None)
+    dumped = _canonical_ensemble_payload(payload)
     return hashlib.sha256(canonical_json(dumped).encode("utf-8")).hexdigest()
 
 
@@ -500,6 +529,107 @@ class _CandidateEval:
     archive_dir: Path
     preds_path: Path
     signature_path: Path | None
+    source_lab_id: str | None = None
+
+
+_CandidateKey = tuple[str | None, int]
+
+
+def _candidate_key(cand: _CandidateEval) -> _CandidateKey:
+    return (cand.source_lab_id, cand.receipt.eval_id)
+
+
+def _candidate_label(cand: _CandidateEval) -> str:
+    if cand.source_lab_id:
+        return f"{cand.source_lab_id}#{cand.receipt.eval_id}"
+    return f"eval_id={cand.receipt.eval_id}"
+
+
+def _sha256_regular_file_nofollow(path: Path) -> str:
+    """Compute SHA-256 hex digest of a regular file without following any symlinks."""
+    assert_no_symlinks(path)
+    digest = hashlib.sha256()
+    with open_regular_nofollow(path) as handle:
+        while chunk := handle.read(1024 * 1024):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def _verify_optional_eval_archive_manifest(
+    eval_dir: Path,
+    receipt: EvalReceipt,
+    preds_path: Path,
+    *,
+    source_lab_id: str | None = None,
+) -> None:
+    """Verify archive `manifest.json` (and optional preds `.sha256`) whenever present."""
+    label = f"{source_lab_id}#{receipt.eval_id}" if source_lab_id else f"eval_id={receipt.eval_id}"
+    preds_sha_sidecar = eval_dir / f"{preds_path.name}.sha256"
+    if os.path.islink(preds_sha_sidecar):
+        raise SymlinkViolationError(f"Symlink disallowed at preds sha256: {preds_sha_sidecar}")
+    if preds_sha_sidecar.exists():
+        with open_regular_nofollow(preds_sha_sidecar) as sh:
+            expected_preds_sha = sh.read().decode("utf-8").strip().split()[0]
+        actual_preds_sha = _sha256_regular_file_nofollow(preds_path)
+        if actual_preds_sha != expected_preds_sha:
+            raise EnsembleError(
+                f"Archived val predictions SHA-256 mismatch for {label}: "
+                f"{actual_preds_sha} != {expected_preds_sha}"
+            )
+
+    manifest_path = eval_dir / "manifest.json"
+    if os.path.islink(manifest_path):
+        raise SymlinkViolationError(f"Symlink disallowed at archive manifest: {manifest_path}")
+    if not manifest_path.exists():
+        return
+    with open_regular_nofollow(manifest_path) as handle:
+        raw_manifest = handle.read().decode("utf-8")
+    try:
+        manifest = EvalArchiveManifest.model_validate_json(raw_manifest)
+    except Exception as exc:
+        raise EnsembleError(f"Malformed archive manifest for {label}: {exc}") from exc
+    if manifest.eval_id != receipt.eval_id:
+        raise EnsembleError(
+            f"Archive manifest eval_id mismatch for {label}: "
+            f"expected {receipt.eval_id}, got {manifest.eval_id}"
+        )
+
+    assert_contained_within(manifest.code_snapshot_dir, eval_dir)
+    assert_no_symlinks(manifest.code_snapshot_dir)
+    actual_code_sha = hash_directory_tree(manifest.code_snapshot_dir)
+    if actual_code_sha != manifest.code_tree_sha256:
+        raise EnsembleError(
+            f"Archived code_snapshot SHA-256 mismatch for {label}: "
+            f"{actual_code_sha} != {manifest.code_tree_sha256}"
+        )
+    if receipt.code_tree_sha256 and receipt.code_tree_sha256 != manifest.code_tree_sha256:
+        raise EnsembleError(f"Ledger vs manifest code_tree_sha256 mismatch for {label}")
+
+    if manifest.checkpoint_dir is not None:
+        assert_contained_within(manifest.checkpoint_dir, eval_dir)
+        assert_no_symlinks(manifest.checkpoint_dir)
+        actual_ckpt_sha = hash_directory_tree(manifest.checkpoint_dir)
+        if manifest.checkpoint_sha256 and actual_ckpt_sha != manifest.checkpoint_sha256:
+            raise EnsembleError(
+                f"Archived checkpoint SHA-256 mismatch for {label}: "
+                f"{actual_ckpt_sha} != {manifest.checkpoint_sha256}"
+            )
+        if (
+            receipt.checkpoint_sha256
+            and manifest.checkpoint_sha256
+            and receipt.checkpoint_sha256 != manifest.checkpoint_sha256
+        ):
+            raise EnsembleError(f"Ledger vs manifest checkpoint_sha256 mismatch for {label}")
+
+    if manifest.env_sha256 is not None and manifest.env_dir.exists():
+        assert_contained_within(manifest.env_dir, eval_dir)
+        assert_no_symlinks(manifest.env_dir)
+        actual_env_sha = hash_directory_tree(manifest.env_dir)
+        if actual_env_sha != manifest.env_sha256:
+            raise EnsembleError(
+                f"Archived env lockfiles SHA-256 mismatch for {label}: "
+                f"{actual_env_sha} != {manifest.env_sha256}"
+            )
 
 
 def _is_better_score(
@@ -548,6 +678,104 @@ def _find_archived_val_preds(eval_dir: Path, preferred_ext: str) -> Path | None:
     return None
 
 
+def _select_diverse_candidate_pool(
+    eligible: Sequence[_CandidateEval],
+    *,
+    higher_is_better: bool,
+    max_members: int,
+) -> tuple[list[_CandidateEval], dict[_CandidateKey, dict[str, Any]]]:
+    """Select up to `pool_cap` diverse candidates keyed by `(source_lab_id, eval_id)`."""
+
+    def _sort_key(c: _CandidateEval) -> tuple[float, str, int]:
+        sc = float(c.receipt.primary_score) if c.receipt.primary_score is not None else 0.0
+        return (-sc if higher_is_better else sc, c.source_lab_id or "", c.receipt.eval_id)
+
+    sigs_cache: dict[_CandidateKey, dict[str, Any]] = {}
+
+    def _get_sig(cand: _CandidateEval) -> dict[str, Any] | None:
+        ckey = _candidate_key(cand)
+        if ckey in sigs_cache:
+            return sigs_cache[ckey]
+        if cand.signature_path is None:
+            return None
+        with contextlib.suppress(ValueError):
+            loaded = load_error_signature(cand.signature_path)
+            sigs_cache[ckey] = loaded
+            return loaded
+        return None
+
+    ordered = sorted(eligible, key=_sort_key)
+    pool_cap = max(_DEFAULT_CANDIDATE_POOL, max_members * 4)
+    if len(ordered) <= pool_cap:
+        for cand in ordered:
+            _get_sig(cand)
+        return ordered, sigs_cache
+
+    selected: list[_CandidateEval] = []
+    selected_keys: set[_CandidateKey] = set()
+
+    def _add(cand: _CandidateEval) -> None:
+        ckey = _candidate_key(cand)
+        if ckey not in selected_keys and len(selected) < pool_cap:
+            selected_keys.add(ckey)
+            selected.append(cand)
+            _get_sig(cand)
+
+    # 1. Best valid eval per distinct island lab (sorted by score)
+    best_by_lab: dict[str | None, _CandidateEval] = {}
+    for cand in ordered:
+        if cand.source_lab_id not in best_by_lab:
+            best_by_lab[cand.source_lab_id] = cand
+    for cand in sorted(best_by_lab.values(), key=_sort_key):
+        _add(cand)
+
+    # 2. Best valid eval per `(source_lab_id, branch_id)` (sorted by score)
+    best_by_branch: dict[tuple[str | None, str | None], _CandidateEval] = {}
+    for cand in ordered:
+        b_key = (cand.source_lab_id, cand.receipt.branch_id)
+        if b_key not in best_by_branch:
+            best_by_branch[b_key] = cand
+    for cand in sorted(best_by_branch.values(), key=_sort_key):
+        _add(cand)
+
+    # 3. Top-scoring evals overall up to half the pool
+    for cand in ordered:
+        if len(selected) >= max(max_members * 2, pool_cap // 2):
+            break
+        _add(cand)
+
+    # 4. Greedily add diverse low-error-correlation evals using archived signatures
+    remaining = [c for c in ordered if _candidate_key(c) not in selected_keys]
+    for cand in remaining:
+        _get_sig(cand)
+
+    while remaining and len(selected) < pool_cap:
+        best_div_idx: int | None = None
+        best_div_key: tuple[float, float, str, int] | None = None
+        for idx, cand in enumerate(remaining):
+            sig_c = sigs_cache.get(_candidate_key(cand))
+            corrs: list[float] = []
+            if sig_c is not None:
+                for sel in selected:
+                    sig_s = sigs_cache.get(_candidate_key(sel))
+                    if sig_s is not None:
+                        r = compute_signature_error_corr(sig_c, sig_s)
+                        if r is not None:
+                            corrs.append(r)
+            max_corr = max(corrs) if corrs else 2.0
+            sc = float(cand.receipt.primary_score or 0.0)
+            score_rank = -sc if higher_is_better else sc
+            key = (max_corr, score_rank, cand.source_lab_id or "", cand.receipt.eval_id)
+            if best_div_key is None or key < best_div_key:
+                best_div_key = key
+                best_div_idx = idx
+        assert best_div_idx is not None
+        picked = remaining.pop(best_div_idx)
+        _add(picked)
+
+    return selected, sigs_cache
+
+
 def _resolve_eligible_candidates(
     paths: LabPaths,
     evals: Sequence[EvalReceipt],
@@ -559,7 +787,9 @@ def _resolve_eligible_candidates(
     include_baseline: bool,
     include_limit_violators: bool,
     max_members: int,
-) -> tuple[list[_CandidateEval], dict[int, dict[str, Any]]]:
+    source_lab_id: str | None = None,
+    verify_manifests: bool = False,
+) -> tuple[list[_CandidateEval], dict[_CandidateKey, dict[str, Any]]]:
     by_id: dict[int, EvalReceipt] = {ev.eval_id: ev for ev in evals}
 
     def _to_candidate(ev: EvalReceipt, *, strict: bool) -> _CandidateEval | None:
@@ -606,6 +836,13 @@ def _resolve_eligible_candidates(
                     f"in {ev_dir}"
                 )
             return None
+        if verify_manifests:
+            _verify_optional_eval_archive_manifest(
+                ev_dir,
+                ev,
+                preds_path,
+                source_lab_id=source_lab_id,
+            )
         sig_cand = ev_dir / "error_signature.npz"
         if os.path.islink(sig_cand):
             raise SymlinkViolationError(f"Symlink disallowed at error signature: {sig_cand}")
@@ -615,25 +852,8 @@ def _resolve_eligible_candidates(
             archive_dir=ev_dir,
             preds_path=preds_path,
             signature_path=sig_path,
+            source_lab_id=source_lab_id,
         )
-
-    def _sort_key(c: _CandidateEval) -> tuple[float, int]:
-        sc = float(c.receipt.primary_score) if c.receipt.primary_score is not None else 0.0
-        return (-sc if higher_is_better else sc, c.receipt.eval_id)
-
-    sigs_cache: dict[int, dict[str, Any]] = {}
-
-    def _get_sig(cand: _CandidateEval) -> dict[str, Any] | None:
-        eid = cand.receipt.eval_id
-        if eid in sigs_cache:
-            return sigs_cache[eid]
-        if cand.signature_path is None:
-            return None
-        with contextlib.suppress(ValueError):
-            loaded = load_error_signature(cand.signature_path)
-            sigs_cache[eid] = loaded
-            return loaded
-        return None
 
     if eval_ids is not None:
         dedup_ids: list[int] = []
@@ -646,6 +866,7 @@ def _resolve_eligible_candidates(
                 dedup_ids.append(raw_id)
         if not dedup_ids:
             raise ValueError("eval_ids cannot be empty when explicitly provided")
+        sigs_cache: dict[_CandidateKey, dict[str, Any]] = {}
         explicit_cands: list[_CandidateEval] = []
         for eid in dedup_ids:
             rec = by_id.get(eid)
@@ -653,7 +874,9 @@ def _resolve_eligible_candidates(
                 raise EnsembleError(f"Requested eval_id={eid} not found in LabDB")
             cand = _to_candidate(rec, strict=True)
             assert cand is not None
-            _get_sig(cand)
+            if cand.signature_path is not None:
+                with contextlib.suppress(ValueError):
+                    sigs_cache[_candidate_key(cand)] = load_error_signature(cand.signature_path)
             explicit_cands.append(cand)
         return explicit_cands, sigs_cache
 
@@ -667,69 +890,11 @@ def _resolve_eligible_candidates(
             f"No eligible archived evaluations found for primary_metric={primary_metric!r}"
         )
 
-    eligible.sort(key=_sort_key)
-    pool_cap = max(_DEFAULT_CANDIDATE_POOL, max_members * 4)
-    if len(eligible) <= pool_cap:
-        for cand in eligible:
-            _get_sig(cand)
-        return eligible, sigs_cache
-
-    # Prioritize: overall best, best per distinct branch, top-scoring, and lowest error-corr.
-    selected: list[_CandidateEval] = []
-    selected_ids: set[int] = set()
-
-    def _add(cand: _CandidateEval) -> None:
-        eid = cand.receipt.eval_id
-        if eid not in selected_ids and len(selected) < pool_cap:
-            selected_ids.add(eid)
-            selected.append(cand)
-            _get_sig(cand)
-
-    # 1. Best valid eval per branch (sorted by score)
-    best_by_branch: dict[str | None, _CandidateEval] = {}
-    for cand in eligible:
-        b_key = cand.receipt.branch_id
-        if b_key not in best_by_branch:
-            best_by_branch[b_key] = cand
-    for cand in sorted(best_by_branch.values(), key=_sort_key):
-        _add(cand)
-
-    # 2. Top-scoring evals overall up to half the pool
-    for cand in eligible:
-        if len(selected) >= max(max_members * 2, pool_cap // 2):
-            break
-        _add(cand)
-
-    # 3. Greedily add diverse low-error-correlation evals using archived signatures
-    remaining = [c for c in eligible if c.receipt.eval_id not in selected_ids]
-    for cand in remaining:
-        _get_sig(cand)
-
-    while remaining and len(selected) < pool_cap:
-        best_div_idx: int | None = None
-        best_div_key: tuple[float, float, int] | None = None
-        for idx, cand in enumerate(remaining):
-            sig_c = sigs_cache.get(cand.receipt.eval_id)
-            corrs: list[float] = []
-            if sig_c is not None:
-                for sel in selected:
-                    sig_s = sigs_cache.get(sel.receipt.eval_id)
-                    if sig_s is not None:
-                        r = compute_signature_error_corr(sig_c, sig_s)
-                        if r is not None:
-                            corrs.append(r)
-            max_corr = max(corrs) if corrs else 2.0
-            sc = float(cand.receipt.primary_score or 0.0)
-            score_rank = -sc if higher_is_better else sc
-            key = (max_corr, score_rank, cand.receipt.eval_id)
-            if best_div_key is None or key < best_div_key:
-                best_div_key = key
-                best_div_idx = idx
-        assert best_div_idx is not None
-        picked = remaining.pop(best_div_idx)
-        _add(picked)
-
-    return selected, sigs_cache
+    return _select_diverse_candidate_pool(
+        eligible,
+        higher_is_better=higher_is_better,
+        max_members=max_members,
+    )
 
 
 def _build_grouped_or_block_folds(
@@ -1075,7 +1240,7 @@ def _aggregate_fold_weights(
 
 def _compute_pairwise_corr_matrix(
     candidates: Sequence[_CandidateEval],
-    sigs_cache: Mapping[int, Mapping[str, Any]],
+    sigs_cache: Mapping[_CandidateKey, Mapping[str, Any]],
     preds_stack: np.ndarray,
     y_true: np.ndarray,
 ) -> np.ndarray:
@@ -1085,9 +1250,9 @@ def _compute_pairwise_corr_matrix(
 
     for i in range(n):
         mat[i, i] = 1.0
-        sig_i = sigs_cache.get(candidates[i].receipt.eval_id)
+        sig_i = sigs_cache.get(_candidate_key(candidates[i]))
         for j in range(i + 1, n):
-            sig_j = sigs_cache.get(candidates[j].receipt.eval_id)
+            sig_j = sigs_cache.get(_candidate_key(candidates[j]))
             corr: float | None = None
             if sig_i is not None and sig_j is not None:
                 corr = compute_signature_error_corr(sig_i, sig_j)
@@ -1388,89 +1553,37 @@ def _fit_method_on_stack(
     raise ValueError(f"Unsupported ensemble method: {method!r}")
 
 
-# ------------------------------------------------------------------
-# Public API: build_diversity_ensemble
-# ------------------------------------------------------------------
-
-
-def build_diversity_ensemble(
-    paths: LabPaths,
-    *,
-    method: Literal["caruana", "simplex", "equal"] = "caruana",
-    max_members: int = 5,
-    eval_ids: Sequence[int] | None = None,
-    include_baseline: bool = False,
-    include_limit_violators: bool = False,
-    n_cv_folds: int = 5,
-    ensemble_id: str | None = None,
-    seed: int = 42,
-    persist: bool = True,
-    update_latest: bool = True,
-) -> EnsembleSpec:
-    """Build a Zone 1 host-only diversity ensemble via out-of-fold K-fold CV blending."""
-    if method not in {"caruana", "simplex", "equal"}:
-        raise ValueError(f"Unsupported ensemble method {method!r}; expected caruana|simplex|equal")
-    if isinstance(max_members, bool) or max_members < 1:
-        raise ValueError(f"max_members must be >= 1, got {max_members!r}")
-    if isinstance(n_cv_folds, bool) or n_cv_folds < 2:
-        raise ValueError(f"n_cv_folds must be >= 2, got {n_cv_folds!r}")
-
-    eff_ensemble_id = (
-        _validate_ensemble_id(ensemble_id)
-        if ensemble_id is not None
-        else f"ens-{method}-{datetime.now(UTC).strftime('%Y%m%dT%H%M%SZ')}-{uuid.uuid4().hex[:6]}"
-    )
-
-    with open_regular_nofollow(paths.policy_path) as handle:
-        policy = CampaignPolicy.model_validate_json(handle.read().decode("utf-8"))
-    if os.path.islink(paths.policy_sha256_path):
-        raise SymlinkViolationError(f"Symlink disallowed at {paths.policy_sha256_path}")
-    if not paths.policy_sha256_path.is_file():
-        raise EnsembleError(f"Missing Zone 1 policy.sha256 at {paths.policy_sha256_path}")
-    with open_regular_nofollow(paths.policy_sha256_path) as sha_handle:
-        expected_policy_sha = sha_handle.read().decode("utf-8").strip().split()[0]
-    actual_policy_sha = policy.canonical_sha256()
-    if actual_policy_sha != expected_policy_sha:
-        raise EnsembleError(
-            f"Policy SHA-256 verification failed for {paths.policy_path}: "
-            f"{actual_policy_sha} != {expected_policy_sha}"
-        )
-
-    db = LabDB(paths.db_path)
-    try:
-        all_evals = db.list_evals()
-        meta_prepared = db.get_meta("prepared_splits")
-    finally:
-        db.close()
-
+def _load_prepared_splits_for_lab(paths: LabPaths, db: LabDB) -> PreparedSplitFiles:
+    meta_prepared = db.get_meta("prepared_splits")
     if isinstance(meta_prepared, dict):
-        prepared = PreparedSplitFiles.model_validate(meta_prepared)
-    else:
-        sealed_json = paths.sealed_dir / "prepared_splits.json"
-        with open_regular_nofollow(sealed_json) as handle:
-            prepared = PreparedSplitFiles.model_validate_json(handle.read().decode("utf-8"))
+        return PreparedSplitFiles.model_validate(meta_prepared)
+    sealed_json = paths.sealed_dir / "prepared_splits.json"
+    with open_regular_nofollow(sealed_json) as handle:
+        return PreparedSplitFiles.model_validate_json(handle.read().decode("utf-8"))
 
-    task = get_task(policy.task_name)
-    primary_metric = policy.primary_metric
-    if task.metric_directions:
-        higher_is_better = resolve_metric_direction(primary_metric, task.metric_directions)
-    else:
-        matching = [ev for ev in all_evals if ev.primary_metric == primary_metric]
-        higher_is_better = matching[0].higher_is_better if matching else True
 
-    candidates, sigs_cache = _resolve_eligible_candidates(
-        paths,
-        all_evals,
-        primary_metric=primary_metric,
-        higher_is_better=higher_is_better,
-        preferred_ext=prepared.prediction_file_ext,
-        eval_ids=eval_ids,
-        include_baseline=include_baseline,
-        include_limit_violators=include_limit_violators,
-        max_members=max_members,
-    )
-
-    # Resolve clip_unit_interval for EPIC / unit-interval profile tasks
+def _fit_and_build_ensemble(
+    *,
+    output_paths: LabPaths,
+    output_lab_id: str,
+    policy: CampaignPolicy,
+    prepared: PreparedSplitFiles,
+    task: TaskSpec,
+    primary_metric: str,
+    higher_is_better: bool,
+    candidates: Sequence[_CandidateEval],
+    sigs_cache: Mapping[_CandidateKey, Mapping[str, Any]],
+    method: Literal["caruana", "simplex", "equal"],
+    max_members: int,
+    n_cv_folds: int,
+    ensemble_id: str,
+    seed: int,
+    min_gain: float | None,
+    source_lab_ids: Sequence[str],
+    record_source_labs: bool,
+    persist: bool,
+    update_latest: bool,
+) -> EnsembleSpec:
     merged_task_cfg: dict[str, Any] = {}
     if isinstance(prepared.metadata.get("config"), Mapping):
         merged_task_cfg.update(dict(prepared.metadata["config"]))
@@ -1482,12 +1595,15 @@ def build_diversity_ensemble(
         or primary_metric.startswith("epic.")
     )
 
-    # Load ground truth + aligned predictions for all candidates (O_NOFOLLOW + allow_pickle=False)
     assert_no_symlinks(prepared.val_labels_path)
     target_kind = prepared.target_kind
-    paths.scratch_dir.mkdir(parents=True, exist_ok=True)
+    if os.path.islink(output_paths.lab_home) or os.path.islink(output_paths.scratch_dir):
+        raise SymlinkViolationError(
+            f"Symlink disallowed at output scratch path: {output_paths.scratch_dir}"
+        )
+    output_paths.scratch_dir.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(
-        prefix="weave_ensemble_", dir=str(paths.scratch_dir)
+        prefix="weave_ensemble_", dir=str(output_paths.scratch_dir)
     ) as tmp_str:
         scratch_dir = Path(tmp_str)
 
@@ -1509,7 +1625,7 @@ def build_diversity_ensemble(
                     or set(p_ids) != canon_set
                 ):
                     raise EnsembleError(
-                        f"Archived predictions for eval_id={cand.receipt.eval_id} do not align "
+                        f"Archived predictions for {_candidate_label(cand)} do not align "
                         "with val_labels row_id"
                     )
                 if p_ids == canon_ids:
@@ -1519,7 +1635,7 @@ def build_diversity_ensemble(
                     arr = indexed.loc[canon_ids, target_cols].to_numpy(dtype=np.float64)
                 if not bool(np.all(np.isfinite(arr))):
                     raise EnsembleError(
-                        f"Archived predictions for eval_id={cand.receipt.eval_id} contain NaN/Inf"
+                        f"Archived predictions for {_candidate_label(cand)} contain NaN/Inf"
                     )
                 pred_arrays.append(arr)
 
@@ -1570,7 +1686,7 @@ def build_diversity_ensemble(
                 arr, rid_arr, _ = _load_profile_pred_array(cand.preds_path)
                 if arr.shape != y_shape:
                     raise EnsembleError(
-                        f"Archived predictions for eval_id={cand.receipt.eval_id} shape "
+                        f"Archived predictions for {_candidate_label(cand)} shape "
                         f"{arr.shape} != expected {y_shape}"
                     )
                 if label_row_ids is not None and rid_arr is not None:
@@ -1582,7 +1698,7 @@ def build_diversity_ensemble(
                         or set(p_rids) != label_row_set
                     ):
                         raise EnsembleError(
-                            f"Archived windowed row_id mismatch for eval_id={cand.receipt.eval_id}"
+                            f"Archived windowed row_id mismatch for {_candidate_label(cand)}"
                         )
                     if p_rids != label_row_ids:
                         idx_by_id = {rid: i for i, rid in enumerate(p_rids)}
@@ -1610,10 +1726,8 @@ def build_diversity_ensemble(
                 scratch_dir=scratch_dir,
             )
 
-        # Pairwise error correlation matrix across candidates
         corr_matrix = _compute_pairwise_corr_matrix(candidates, sigs_cache, preds_stack, y_true)
 
-        # Identify best single candidate on exact full validation metric
         best_single_idx = 0
         best_single_score: float | None = None
         for idx, cand in enumerate(candidates):
@@ -1623,9 +1737,9 @@ def build_diversity_ensemble(
             if _is_better_score(sc, best_single_score, higher_is_better=higher_is_better):
                 best_single_score = sc
                 best_single_idx = idx
-        best_single_eval_id = candidates[best_single_idx].receipt.eval_id
+        best_single_cand = candidates[best_single_idx]
+        best_single_eval_id = best_single_cand.receipt.eval_id
 
-        # Out-of-fold K-fold CV weight fitting
         n_candidates = len(candidates)
         if n_candidates == 1 or len(folds) < 2:
             final_weights = _fit_method_on_stack(
@@ -1654,7 +1768,6 @@ def build_diversity_ensemble(
                 train_idx.sort()
 
                 if native_profile:
-                    # For native profile, pass full arrays to scorer while mask1 restricts train_idx
                     def _fold_score_native(
                         pred_full: np.ndarray,
                         t_idx: np.ndarray = train_idx,
@@ -1702,7 +1815,6 @@ def build_diversity_ensemble(
             val_cv_score = eval_full_fn(oof_preds)
 
             if method == "equal":
-                # Greedily select equal-weight members maximizing mean CV-fold score & diversity
                 def _mean_fold_score(pred_full: np.ndarray) -> float | None:
                     f_scores: list[float] = []
                     for v_idx in folds:
@@ -1723,7 +1835,6 @@ def build_diversity_ensemble(
                     pairwise_corr=corr_matrix,
                 )
             else:
-                # CV-regularized mean fold weights (pruned to <= max_members, normalized to 1.0)
                 final_weights = _aggregate_fold_weights(
                     fold_weights_list,
                     max_members=max_members,
@@ -1735,9 +1846,29 @@ def build_diversity_ensemble(
                 full_blend = np.clip(full_blend, 0.0, 1.0)
             val_in_sample_score = eval_full_fn(full_blend)
 
-    # Assemble EnsembleMemberSpec list ordered by descending weight, then eval_id
     selected_indices = [i for i, w in enumerate(final_weights.tolist()) if w > 0.0]
-    selected_indices.sort(key=lambda i: (-float(final_weights[i]), candidates[i].receipt.eval_id))
+    ref_ens_score = val_cv_score if val_cv_score is not None else val_in_sample_score
+    val_gain = _score_gain(ref_ens_score, best_single_score, higher_is_better=higher_is_better)
+
+    if (
+        min_gain is not None
+        and len(selected_indices) > 1
+        and (val_gain is None or val_gain < float(min_gain) - 1e-12)
+    ):
+        final_weights = np.zeros(len(candidates), dtype=np.float64)
+        final_weights[best_single_idx] = 1.0
+        selected_indices = [best_single_idx]
+        val_cv_score = best_single_score
+        val_in_sample_score = best_single_score
+        val_gain = 0.0
+
+    selected_indices.sort(
+        key=lambda i: (
+            -float(final_weights[i]),
+            candidates[i].source_lab_id or "",
+            candidates[i].receipt.eval_id,
+        )
+    )
 
     members: list[EnsembleMemberSpec] = []
     for idx in selected_indices:
@@ -1746,6 +1877,7 @@ def build_diversity_ensemble(
         members.append(
             EnsembleMemberSpec(
                 eval_id=ev.eval_id,
+                source_lab_id=cand.source_lab_id if record_source_labs else None,
                 branch_id=ev.branch_id,
                 weight=float(final_weights[idx]),
                 val_primary_score=safe_finite_float(ev.primary_score),
@@ -1759,13 +1891,11 @@ def build_diversity_ensemble(
         )
 
     mean_pair_corr = _mean_pairwise_corr_for_subset(corr_matrix, selected_indices)
-    ref_ens_score = val_cv_score if val_cv_score is not None else val_in_sample_score
-    val_gain = _score_gain(ref_ens_score, best_single_score, higher_is_better=higher_is_better)
 
     draft = EnsembleSpec(
         schema_version=1,
-        ensemble_id=eff_ensemble_id,
-        lab_id=policy.lab_id,
+        ensemble_id=ensemble_id,
+        lab_id=output_lab_id,
         task_name=policy.task_name,
         primary_metric=primary_metric,
         higher_is_better=higher_is_better,
@@ -1775,6 +1905,10 @@ def build_diversity_ensemble(
         val_cv_score=safe_finite_float(val_cv_score),
         val_in_sample_score=safe_finite_float(val_in_sample_score),
         best_single_eval_id=best_single_eval_id,
+        best_single_source_lab_id=(
+            best_single_cand.source_lab_id if record_source_labs else None
+        ),
+        source_lab_ids=list(source_lab_ids) if record_source_labs else [],
         best_single_val_score=safe_finite_float(best_single_score),
         val_gain_over_best_single=safe_finite_float(val_gain),
         mean_pairwise_error_corr=safe_finite_float(mean_pair_corr),
@@ -1786,8 +1920,404 @@ def build_diversity_ensemble(
     spec = draft.model_copy(update={"spec_sha256": draft.compute_spec_sha256()})
 
     if persist:
-        save_ensemble_spec(spec, paths, update_latest=update_latest)
+        save_ensemble_spec(spec, output_paths, update_latest=update_latest)
     return spec
+
+
+# ------------------------------------------------------------------
+# Public API: build_diversity_ensemble & build_multi_lab_diversity_ensemble
+# ------------------------------------------------------------------
+
+
+def build_diversity_ensemble(
+    paths: LabPaths,
+    *,
+    method: Literal["caruana", "simplex", "equal"] = "caruana",
+    max_members: int = 5,
+    eval_ids: Sequence[int] | None = None,
+    include_baseline: bool = False,
+    include_limit_violators: bool = False,
+    n_cv_folds: int = 5,
+    ensemble_id: str | None = None,
+    seed: int = 42,
+    persist: bool = True,
+    update_latest: bool = True,
+) -> EnsembleSpec:
+    """Build a Zone 1 host-only diversity ensemble via out-of-fold K-fold CV blending."""
+    if method not in {"caruana", "simplex", "equal"}:
+        raise ValueError(f"Unsupported ensemble method {method!r}; expected caruana|simplex|equal")
+    if isinstance(max_members, bool) or max_members < 1:
+        raise ValueError(f"max_members must be >= 1, got {max_members!r}")
+    if isinstance(n_cv_folds, bool) or n_cv_folds < 2:
+        raise ValueError(f"n_cv_folds must be >= 2, got {n_cv_folds!r}")
+
+    eff_ensemble_id = (
+        _validate_ensemble_id(ensemble_id)
+        if ensemble_id is not None
+        else f"ens-{method}-{datetime.now(UTC).strftime('%Y%m%dT%H%M%SZ')}-{uuid.uuid4().hex[:6]}"
+    )
+
+    with open_regular_nofollow(paths.policy_path) as handle:
+        policy = CampaignPolicy.model_validate_json(handle.read().decode("utf-8"))
+    if os.path.islink(paths.policy_sha256_path):
+        raise SymlinkViolationError(f"Symlink disallowed at {paths.policy_sha256_path}")
+    if not paths.policy_sha256_path.is_file():
+        raise EnsembleError(f"Missing Zone 1 policy.sha256 at {paths.policy_sha256_path}")
+    with open_regular_nofollow(paths.policy_sha256_path) as sha_handle:
+        expected_policy_sha = sha_handle.read().decode("utf-8").strip().split()[0]
+    actual_policy_sha = policy.canonical_sha256()
+    if actual_policy_sha != expected_policy_sha:
+        raise EnsembleError(
+            f"Policy SHA-256 verification failed for {paths.policy_path}: "
+            f"{actual_policy_sha} != {expected_policy_sha}"
+        )
+
+    db = LabDB(paths.db_path)
+    try:
+        all_evals = db.list_evals()
+        prepared = _load_prepared_splits_for_lab(paths, db)
+    finally:
+        db.close()
+
+    task = get_task(policy.task_name)
+    primary_metric = policy.primary_metric
+    if task.metric_directions:
+        higher_is_better = resolve_metric_direction(primary_metric, task.metric_directions)
+    else:
+        matching = [ev for ev in all_evals if ev.primary_metric == primary_metric]
+        higher_is_better = matching[0].higher_is_better if matching else True
+
+    candidates, sigs_cache = _resolve_eligible_candidates(
+        paths,
+        all_evals,
+        primary_metric=primary_metric,
+        higher_is_better=higher_is_better,
+        preferred_ext=prepared.prediction_file_ext,
+        eval_ids=eval_ids,
+        include_baseline=include_baseline,
+        include_limit_violators=include_limit_violators,
+        max_members=max_members,
+    )
+
+    return _fit_and_build_ensemble(
+        output_paths=paths,
+        output_lab_id=policy.lab_id,
+        policy=policy,
+        prepared=prepared,
+        task=task,
+        primary_metric=primary_metric,
+        higher_is_better=higher_is_better,
+        candidates=candidates,
+        sigs_cache=sigs_cache,
+        method=method,
+        max_members=max_members,
+        n_cv_folds=n_cv_folds,
+        ensemble_id=eff_ensemble_id,
+        seed=seed,
+        min_gain=None,
+        source_lab_ids=(),
+        record_source_labs=False,
+        persist=persist,
+        update_latest=update_latest,
+    )
+
+
+@dataclass(frozen=True)
+class _VerifiedIsland:
+    paths: LabPaths
+    policy: CampaignPolicy
+    prepared: PreparedSplitFiles
+    evals: list[EvalReceipt]
+    higher_is_better: bool
+    val_labels_sha256: str
+
+
+def build_multi_lab_diversity_ensemble(
+    lab_paths_list: Sequence[LabPaths],
+    output_lab_paths: LabPaths | None = None,
+    *,
+    method: Literal["caruana", "simplex", "equal"] = "caruana",
+    max_members: int = 5,
+    include_baseline: bool = False,
+    include_limit_violators: bool = False,
+    n_cv_folds: int = 5,
+    ensemble_id: str | None = None,
+    seed: int = 42,
+    min_gain: float = 0.0,
+    persist: bool = True,
+    update_latest: bool = True,
+) -> EnsembleSpec:
+    """Build a signed Zone 1 multi-island diversity ensemble spanning multiple verified labs."""
+    if not lab_paths_list:
+        raise ValueError("lab_paths_list must contain at least one LabPaths")
+    if method not in {"caruana", "simplex", "equal"}:
+        raise ValueError(f"Unsupported ensemble method {method!r}; expected caruana|simplex|equal")
+    if isinstance(max_members, bool) or max_members < 1:
+        raise ValueError(f"max_members must be >= 1, got {max_members!r}")
+    if isinstance(n_cv_folds, bool) or n_cv_folds < 2:
+        raise ValueError(f"n_cv_folds must be >= 2, got {n_cv_folds!r}")
+    if (
+        isinstance(min_gain, bool)
+        or not isinstance(min_gain, (int, float))
+        or not math.isfinite(float(min_gain))
+        or float(min_gain) < 0.0
+    ):
+        raise ValueError(f"min_gain must be a finite number >= 0.0, got {min_gain!r}")
+
+    eff_ensemble_id = (
+        _validate_ensemble_id(ensemble_id)
+        if ensemble_id is not None
+        else f"multi-ens-{method}-{datetime.now(UTC).strftime('%Y%m%dT%H%M%SZ')}-"
+        f"{uuid.uuid4().hex[:6]}"
+    )
+
+    islands: list[_VerifiedIsland] = []
+    seen_lab_ids: set[str] = set()
+
+    for island_paths in lab_paths_list:
+        try:
+            for check_p in (
+                island_paths.lab_home,
+                island_paths.policy_path,
+                island_paths.policy_sha256_path,
+                island_paths.db_path,
+                island_paths.sealed_dir,
+                island_paths.archive_dir,
+            ):
+                if os.path.islink(check_p):
+                    raise SymlinkViolationError(
+                        f"Symlink disallowed in island lab path: {check_p}"
+                    )
+
+            policy, integrity = verify_lab_integrity(island_paths)
+            if policy is None or not integrity.get("policy_ok"):
+                raise EnsembleError(
+                    f"Island lab integrity check failed (policy) for {island_paths.lab_home}: "
+                    f"{integrity.get('policy_error')}"
+                )
+            if not integrity.get("ledger_ok"):
+                raise EnsembleError(
+                    f"Island lab integrity check failed (ledger) for {policy.lab_id!r}: "
+                    f"{integrity.get('ledger_error')}"
+                )
+            if integrity.get("sanitized_ledger_ok") is False:
+                raise EnsembleError(
+                    f"Island lab integrity check failed (sanitized ledger) for {policy.lab_id!r}: "
+                    f"{integrity.get('sanitized_ledger_error')}"
+                )
+            if policy.lab_id in seen_lab_ids:
+                raise EnsembleError(
+                    f"Duplicate island lab_id {policy.lab_id!r} in lab_paths_list"
+                )
+            seen_lab_ids.add(policy.lab_id)
+
+            if islands:
+                ref_pol = islands[0].policy
+                if policy.task_name != ref_pol.task_name:
+                    raise EnsembleError(
+                        f"Island task_name mismatch: {ref_pol.lab_id!r} has "
+                        f"{ref_pol.task_name!r}, {policy.lab_id!r} has {policy.task_name!r}"
+                    )
+                if policy.primary_metric != ref_pol.primary_metric:
+                    raise EnsembleError(
+                        f"Island primary_metric mismatch: {ref_pol.lab_id!r} has "
+                        f"{ref_pol.primary_metric!r}, {policy.lab_id!r} has "
+                        f"{policy.primary_metric!r}"
+                    )
+                if policy.higher_is_better != ref_pol.higher_is_better:
+                    raise EnsembleError(
+                        f"Island higher_is_better mismatch between {ref_pol.lab_id!r} and "
+                        f"{policy.lab_id!r}"
+                    )
+
+            db = LabDB(island_paths.db_path)
+            try:
+                all_evals = db.list_evals()
+                prepared = _load_prepared_splits_for_lab(island_paths, db)
+            finally:
+                db.close()
+
+            task = get_task(policy.task_name)
+            if task.metric_directions:
+                eff_hib = resolve_metric_direction(
+                    policy.primary_metric, task.metric_directions
+                )
+            else:
+                matching = [ev for ev in all_evals if ev.primary_metric == policy.primary_metric]
+                eff_hib = (
+                    matching[0].higher_is_better if matching else bool(policy.higher_is_better)
+                )
+
+            val_labels_sha = _sha256_regular_file_nofollow(prepared.val_labels_path)
+            islands.append(
+                _VerifiedIsland(
+                    paths=island_paths,
+                    policy=policy,
+                    prepared=prepared,
+                    evals=all_evals,
+                    higher_is_better=eff_hib,
+                    val_labels_sha256=val_labels_sha,
+                )
+            )
+        except EnsembleError:
+            raise
+        except (
+            SymlinkViolationError,
+            PathContainmentError,
+            FileNotFoundError,
+            OSError,
+            KeyError,
+            ValueError,
+        ) as exc:
+            raise EnsembleError(
+                f"Island lab verification failed for {island_paths.lab_home}: {exc}"
+            ) from exc
+
+    ref = islands[0]
+    ref_task = get_task(ref.policy.task_name)
+    for other in islands[1:]:
+        if other.policy.task_name != ref.policy.task_name:
+            raise EnsembleError(
+                f"Island task_name mismatch: {ref.policy.lab_id!r} has "
+                f"{ref.policy.task_name!r}, {other.policy.lab_id!r} has "
+                f"{other.policy.task_name!r}"
+            )
+        if other.policy.primary_metric != ref.policy.primary_metric:
+            raise EnsembleError(
+                f"Island primary_metric mismatch: {ref.policy.lab_id!r} has "
+                f"{ref.policy.primary_metric!r}, {other.policy.lab_id!r} has "
+                f"{other.policy.primary_metric!r}"
+            )
+        if (
+            other.higher_is_better != ref.higher_is_better
+            or other.policy.higher_is_better != ref.policy.higher_is_better
+        ):
+            raise EnsembleError(
+                f"Island higher_is_better mismatch between {ref.policy.lab_id!r} and "
+                f"{other.policy.lab_id!r}"
+            )
+        if (
+            other.prepared.target_kind != ref.prepared.target_kind
+            or other.prepared.id_column != ref.prepared.id_column
+            or list(other.prepared.target_columns) != list(ref.prepared.target_columns)
+        ):
+            raise EnsembleError(
+                f"Island target schema mismatch between {ref.policy.lab_id!r} and "
+                f"{other.policy.lab_id!r}"
+            )
+        if other.val_labels_sha256 != ref.val_labels_sha256:
+            raise EnsembleError(
+                f"Island val_labels SHA-256 mismatch: {ref.policy.lab_id!r} "
+                f"({ref.val_labels_sha256}) != {other.policy.lab_id!r} "
+                f"({other.val_labels_sha256})"
+            )
+
+    all_eligible: list[_CandidateEval] = []
+    for island in islands:
+        try:
+            island_cands, _ = _resolve_eligible_candidates(
+                island.paths,
+                island.evals,
+                primary_metric=ref.policy.primary_metric,
+                higher_is_better=ref.higher_is_better,
+                preferred_ext=island.prepared.prediction_file_ext,
+                eval_ids=None,
+                include_baseline=include_baseline,
+                include_limit_violators=include_limit_violators,
+                max_members=max_members,
+                source_lab_id=island.policy.lab_id,
+                verify_manifests=True,
+            )
+        except EnsembleError as exc:
+            if "No eligible archived evaluations found" in str(exc):
+                continue
+            raise
+        except (SymlinkViolationError, PathContainmentError, FileNotFoundError, OSError) as exc:
+            raise EnsembleError(
+                f"Archived candidate verification failed for island {island.policy.lab_id!r}: "
+                f"{exc}"
+            ) from exc
+        all_eligible.extend(island_cands)
+
+    if not all_eligible:
+        raise EnsembleError(
+            f"No eligible archived evaluations found across islands "
+            f"{[isl.policy.lab_id for isl in islands]!r} for "
+            f"primary_metric={ref.policy.primary_metric!r}"
+        )
+
+    candidates, sigs_cache = _select_diverse_candidate_pool(
+        all_eligible,
+        higher_is_better=ref.higher_is_better,
+        max_members=max_members,
+    )
+
+    if output_lab_paths is None:
+        out_paths = ref.paths
+        out_lab_id = ref.policy.lab_id
+    else:
+        out_paths = output_lab_paths
+        try:
+            if os.path.islink(out_paths.lab_home) or os.path.islink(out_paths.ensembles_dir):
+                raise SymlinkViolationError(
+                    f"Symlink disallowed on output_lab_paths: {out_paths.lab_home}"
+                )
+            resolved_out = out_paths.lab_home.expanduser().resolve()
+            matched_id = next(
+                (
+                    isl.policy.lab_id
+                    for isl in islands
+                    if isl.paths.lab_home.expanduser().resolve() == resolved_out
+                ),
+                None,
+            )
+            if matched_id is not None:
+                out_lab_id = matched_id
+            elif os.path.islink(out_paths.policy_path):
+                raise SymlinkViolationError(
+                    f"Symlink disallowed at output policy: {out_paths.policy_path}"
+                )
+            elif out_paths.policy_path.is_file():
+                with open_regular_nofollow(out_paths.policy_path) as ph:
+                    out_lab_id = CampaignPolicy.model_validate_json(
+                        ph.read().decode("utf-8")
+                    ).lab_id
+            else:
+                out_lab_id = out_paths.lab_home.name or ref.policy.lab_id
+        except EnsembleError:
+            raise
+        except (SymlinkViolationError, PathContainmentError, OSError) as exc:
+            raise EnsembleError(
+                f"Invalid output_lab_paths {out_paths.lab_home}: {exc}"
+            ) from exc
+
+    source_lab_ids = [isl.policy.lab_id for isl in islands]
+    try:
+        return _fit_and_build_ensemble(
+            output_paths=out_paths,
+            output_lab_id=out_lab_id,
+            policy=ref.policy,
+            prepared=ref.prepared,
+            task=ref_task,
+            primary_metric=ref.policy.primary_metric,
+            higher_is_better=ref.higher_is_better,
+            candidates=candidates,
+            sigs_cache=sigs_cache,
+            method=method,
+            max_members=max_members,
+            n_cv_folds=n_cv_folds,
+            ensemble_id=eff_ensemble_id,
+            seed=seed,
+            min_gain=float(min_gain),
+            source_lab_ids=source_lab_ids,
+            record_source_labs=True,
+            persist=persist,
+            update_latest=update_latest,
+        )
+    except EnsembleError:
+        raise
+    except (SymlinkViolationError, PathContainmentError, FileNotFoundError, OSError) as exc:
+        raise EnsembleError(f"Multi-lab ensemble failed: {exc}") from exc
 
 
 __all__ = [
@@ -1795,6 +2325,7 @@ __all__ = [
     "EnsembleMemberSpec",
     "EnsembleSpec",
     "build_diversity_ensemble",
+    "build_multi_lab_diversity_ensemble",
     "compute_ensemble_spec_sha256",
     "compute_weighted_predictions",
     "load_ensemble_spec",

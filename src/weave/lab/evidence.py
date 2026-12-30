@@ -82,6 +82,23 @@ def _fmt_num(value: Any, *, precision: int = 5, fallback: str = "-") -> str:
     return str(value)
 
 
+def _sanitize_md_cell(value: str) -> str:
+    """Escape pipes and collapse newlines/control spacing for safe Markdown table cells."""
+    return " ".join(value.replace("\r", " ").replace("\n", " ").split()).replace("|", "\\|")
+
+
+def _format_branch_model(branch: BranchRecord) -> str:
+    tier = _sanitize_md_cell(branch.model_tier) if branch.model_tier else ""
+    model = _sanitize_md_cell(branch.model_override) if branch.model_override else ""
+    if tier and model:
+        return f"`{tier}` (`{model}`)"
+    if tier:
+        return f"`{tier}`"
+    if model:
+        return f"`{model}`"
+    return "-"
+
+
 def _fmt_score(receipt: EvalReceipt) -> str:
     if receipt.primary_score is None:
         return "REDACTED" if receipt.redacted else "-"
@@ -175,41 +192,85 @@ def render_verified_evidence_markdown(
             evals_by_branch.setdefault(ev.branch_id, []).append(ev)
 
     pareto_redacted = bool(isinstance(pareto, Mapping) and pareto.get("redacted"))
+    pareto_section_redacted = pareto_redacted or policy.feedback_mode in (
+        FeedbackMode.LADDER,
+        FeedbackMode.THRESHOLDOUT,
+    )
     pareto_branch_ids = (
         set(str(b) for b in (pareto.get("pareto_branch_ids") or []))
-        if isinstance(pareto, Mapping) and not pareto_redacted
+        if isinstance(pareto, Mapping) and not pareto_section_redacted
         else set()
     )
     pareto_eval_ids = (
         set(int(e) for e in (pareto.get("pareto_eval_ids") or []) if isinstance(e, int))
-        if isinstance(pareto, Mapping) and not pareto_redacted
+        if isinstance(pareto, Mapping) and not pareto_section_redacted
         else set()
     )
+    if isinstance(pareto, Mapping) and not pareto_section_redacted:
+        for axis_key in ("score_vs_infer_s", "score_vs_ckpt_mb"):
+            raw_items = pareto.get(axis_key)
+            if isinstance(raw_items, Sequence) and not isinstance(raw_items, (str, bytes)):
+                for item in raw_items:
+                    if isinstance(item, Mapping):
+                        raw_eid = item.get("eval_id")
+                        if isinstance(raw_eid, int) and not isinstance(raw_eid, bool):
+                            pareto_eval_ids.add(raw_eid)
+
+    branches_by_id = {br.branch_id: br for br in branches}
 
     lines.extend(["", "## Branch Standings", ""])
     if branches:
+        has_any_model = any(
+            bool(br.model_tier) or bool(br.model_override) for br in branches
+        )
         has_any_parents = any(
             br.parent_branch_id is not None or bool(br.secondary_parent_ids)
             for br in branches
         )
+        headers: list[str] = ["Branch", "Family"]
+        aligns: list[str] = [":---", ":---"]
+        if has_any_model:
+            headers.append("Model")
+            aligns.append(":---")
         if has_any_parents:
-            lines.extend(
-                [
-                    "| Branch | Family | Parents | State | Best Eval | Score | 95% CI vs Base "
-                    "| Infer (s) | Ckpt (MiB) | Pareto | Commit | Evals | Cost | Flags |",
-                    "| :--- | :--- | :--- | :--- | ---: | ---: | :--- | ---: | ---: | :--- | :--- "
-                    "| ---: | ---: | :--- |",
-                ]
-            )
-        else:
-            lines.extend(
-                [
-                    "| Branch | Family | State | Best Eval | Score | 95% CI vs Base | Infer (s) "
-                    "| Ckpt (MiB) | Pareto | Commit | Evals | Cost | Flags |",
-                    "| :--- | :--- | :--- | ---: | ---: | :--- | ---: | ---: | :--- | :--- "
-                    "| ---: | ---: | :--- |",
-                ]
-            )
+            headers.append("Parents")
+            aligns.append(":---")
+        headers.extend(
+            [
+                "State",
+                "Best Eval",
+                "Score",
+                "95% CI vs Base",
+                "Infer (s)",
+                "Ckpt (MiB)",
+                "Pareto",
+                "Commit",
+                "Evals",
+                "Cost",
+                "Flags",
+            ]
+        )
+        aligns.extend(
+            [
+                ":---",
+                "---:",
+                "---:",
+                ":---",
+                "---:",
+                "---:",
+                ":---",
+                ":---",
+                "---:",
+                "---:",
+                ":---",
+            ]
+        )
+        lines.extend(
+            [
+                "| " + " | ".join(headers) + " |",
+                "| " + " | ".join(aligns) + " |",
+            ]
+        )
         for br in branches:
             b_evals = evals_by_branch.get(br.branch_id, [])
             best_ev: EvalReceipt | None = (
@@ -226,7 +287,7 @@ def render_verified_evidence_markdown(
             ci_txt = _fmt_ci(best_ev.bootstrap_ci) if best_ev is not None else "-"
             infer_txt = _fmt_num(best_ev.infer_s, precision=4) if best_ev is not None else "-"
             ckpt_txt = _fmt_num(best_ev.ckpt_mb, precision=4) if best_ev is not None else "-"
-            if pareto_redacted:
+            if pareto_section_redacted:
                 pareto_txt = "REDACTED"
             elif br.branch_id in pareto_branch_ids:
                 pareto_txt = "yes"
@@ -234,33 +295,143 @@ def render_verified_evidence_markdown(
                 pareto_txt = "-"
             commit_txt = f"`{(br.head_commit or '-')[:10]}`" if br.head_commit else "-"
             flags_txt = (
-                ", ".join(best_ev.audit_flags)
+                ", ".join(_sanitize_md_cell(f) for f in best_ev.audit_flags)
                 if (best_ev is not None and best_ev.audit_flags)
                 else "-"
             )
-            bid = br.branch_id.replace("|", "\\|")
-            fam = br.architecture_family.replace("|", "\\|")
+            bid = _sanitize_md_cell(br.branch_id)
+            fam = _sanitize_md_cell(br.architecture_family)
             cost_txt = _fmt_num(br.cumulative_cost, precision=4)
+            row_cells: list[str] = [f"`{bid}`", f"`{fam}`"]
+            if has_any_model:
+                row_cells.append(_format_branch_model(br))
             if has_any_parents:
                 parent_parts: list[str] = []
                 if br.parent_branch_id:
-                    parent_parts.append(f"`{br.parent_branch_id.replace('|', '\\|')}`")
+                    parent_parts.append(f"`{_sanitize_md_cell(br.parent_branch_id)}`")
                 for sp in br.secondary_parent_ids:
-                    parent_parts.append(f"+`{sp.replace('|', '\\|')}`")
-                parents_txt = " ".join(parent_parts) if parent_parts else "-"
-                lines.append(
-                    f"| `{bid}` | `{fam}` | {parents_txt} | `{br.state.value}` | {best_id_txt} "
-                    f"| {score_txt} | {ci_txt} | {infer_txt} | {ckpt_txt} | {pareto_txt} "
-                    f"| {commit_txt} | {br.evals_used} | {cost_txt} | {flags_txt} |"
-                )
-            else:
-                lines.append(
-                    f"| `{bid}` | `{fam}` | `{br.state.value}` | {best_id_txt} | {score_txt} "
-                    f"| {ci_txt} | {infer_txt} | {ckpt_txt} | {pareto_txt} | {commit_txt} "
-                    f"| {br.evals_used} | {cost_txt} | {flags_txt} |"
-                )
+                    parent_parts.append(f"+`{_sanitize_md_cell(sp)}`")
+                row_cells.append(" ".join(parent_parts) if parent_parts else "-")
+            row_cells.extend(
+                [
+                    f"`{br.state.value}`",
+                    best_id_txt,
+                    score_txt,
+                    ci_txt,
+                    infer_txt,
+                    ckpt_txt,
+                    pareto_txt,
+                    commit_txt,
+                    str(br.evals_used),
+                    cost_txt,
+                    flags_txt,
+                ]
+            )
+            lines.append("| " + " | ".join(row_cells) + " |")
     else:
         lines.append("_No branches created yet._")
+
+    lines.extend(["", "## Pareto Frontier (Score vs. Speed & Size)", ""])
+    if pareto_section_redacted:
+        reason = (
+            str(pareto.get("reason"))
+            if isinstance(pareto, Mapping) and pareto.get("reason")
+            else f"{policy.feedback_mode.value} feedback mode"
+        )
+        lines.append(f"_Redacted ({_sanitize_md_cell(reason)})._")
+    else:
+        pareto_entries_by_id: dict[int, Mapping[str, Any]] = {}
+        if isinstance(pareto, Mapping):
+            for axis_key in ("score_vs_infer_s", "score_vs_ckpt_mb"):
+                raw_items = pareto.get(axis_key)
+                if isinstance(raw_items, Sequence) and not isinstance(raw_items, (str, bytes)):
+                    for item in raw_items:
+                        if isinstance(item, Mapping):
+                            raw_eid = item.get("eval_id")
+                            if (
+                                isinstance(raw_eid, int)
+                                and not isinstance(raw_eid, bool)
+                                and raw_eid not in pareto_entries_by_id
+                            ):
+                                pareto_entries_by_id[raw_eid] = item
+
+        pareto_rows: list[tuple[str, str, int, float, float, float]] = []
+        for eid in sorted(pareto_eval_ids):
+            pareto_ev = evals_by_id.get(eid)
+            if pareto_ev is not None:
+                if (
+                    pareto_ev.redacted
+                    or pareto_ev.primary_score is None
+                    or not math.isfinite(pareto_ev.primary_score)
+                ):
+                    continue
+                b_id = pareto_ev.branch_id or "-"
+                br_rec = (
+                    branches_by_id.get(pareto_ev.branch_id)
+                    if pareto_ev.branch_id is not None
+                    else None
+                )
+                fam_val = br_rec.architecture_family if br_rec is not None else "-"
+                score_val = float(pareto_ev.primary_score)
+                infer_val = float(pareto_ev.infer_s)
+                ckpt_val = float(pareto_ev.ckpt_mb)
+            else:
+                item = pareto_entries_by_id.get(eid)
+                if item is None:
+                    continue
+                raw_score = item.get("primary_score")
+                if (
+                    isinstance(raw_score, bool)
+                    or not isinstance(raw_score, (int, float))
+                    or not math.isfinite(float(raw_score))
+                ):
+                    continue
+                raw_branch = item.get("branch_id")
+                b_id = str(raw_branch) if raw_branch else "-"
+                br_rec = branches_by_id.get(b_id) if raw_branch else None
+                fam_val = br_rec.architecture_family if br_rec is not None else "-"
+                score_val = float(raw_score)
+                raw_infer = item.get("infer_s")
+                raw_ckpt = item.get("ckpt_mb")
+                infer_val = (
+                    float(raw_infer)
+                    if isinstance(raw_infer, (int, float))
+                    and not isinstance(raw_infer, bool)
+                    and math.isfinite(float(raw_infer))
+                    else 0.0
+                )
+                ckpt_val = (
+                    float(raw_ckpt)
+                    if isinstance(raw_ckpt, (int, float))
+                    and not isinstance(raw_ckpt, bool)
+                    and math.isfinite(float(raw_ckpt))
+                    else 0.0
+                )
+            pareto_rows.append((b_id, fam_val, eid, score_val, infer_val, ckpt_val))
+
+        if pareto_rows:
+            pareto_rows.sort(
+                key=lambda row: (
+                    -row[3] if policy.higher_is_better else row[3],
+                    row[4],
+                    row[5],
+                    row[2],
+                )
+            )
+            lines.extend(
+                [
+                    "| Branch | Family | Eval | Score | Infer (s) | Ckpt (MiB) |",
+                    "| :--- | :--- | ---: | ---: | ---: | ---: |",
+                ]
+            )
+            for b_id, fam_val, eid, score_val, infer_val, ckpt_val in pareto_rows:
+                lines.append(
+                    f"| `{_sanitize_md_cell(b_id)}` | `{_sanitize_md_cell(fam_val)}` "
+                    f"| #{eid} | {_fmt_num(score_val, precision=6)} "
+                    f"| {_fmt_num(infer_val, precision=4)} | {_fmt_num(ckpt_val, precision=4)} |"
+                )
+        else:
+            lines.append("_No Pareto-optimal evaluations recorded yet._")
 
     dec_by_eval = index_decisions_by_eval(decisions)
     lines.extend(["", "## Recorded Sanitized Evaluations", ""])
@@ -275,7 +446,7 @@ def render_verified_evidence_markdown(
         for ev in sanitized_evals[-20:]:
             dec = dec_by_eval.get(ev.eval_id)
             act = dec.action.value if dec is not None else "-"
-            if pareto_redacted:
+            if pareto_section_redacted:
                 p_cell = "REDACTED"
             elif ev.eval_id in pareto_eval_ids:
                 p_cell = "yes"

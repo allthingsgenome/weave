@@ -326,6 +326,10 @@ def _format_branch_summary(branch: BranchRecord) -> str:
     ]
     if branch.best_eval_id is not None:
         details.append(f"best_eval=#{branch.best_eval_id}")
+    if branch.model_tier:
+        details.append(f"tier={branch.model_tier}")
+    if branch.model_override:
+        details.append(f"model={branch.model_override}")
     if branch.parent_branch_id:
         details.append(f"parent={branch.parent_branch_id}")
     if branch.secondary_parent_ids:
@@ -357,6 +361,8 @@ def build_coordinator_prompt(
     portfolio_schedule: PortfolioSchedule | str = "sync",
     in_flight_branches: Sequence[str] = (),
     steering_notes: Sequence[SteeringNoteRecord] = (),
+    branch_model_tiers: Mapping[str, str] | None = None,
+    min_evals_before_prune: int = 0,
     include_user_prompt: bool = True,
     use_host_paths: bool = False,
 ) -> str:
@@ -367,6 +373,10 @@ def build_coordinator_prompt(
         raise ValueError(f"target_branches must be >= 1, got {target_branches}")
     if max_parallel_branches < 1:
         raise ValueError(f"max_parallel_branches must be >= 1, got {max_parallel_branches}")
+    if isinstance(min_evals_before_prune, bool) or min_evals_before_prune < 0:
+        raise ValueError(
+            f"min_evals_before_prune must be >= 0, got {min_evals_before_prune!r}"
+        )
     if remaining_budget is not None and not math.isfinite(remaining_budget):
         raise ValueError(f"remaining_budget must be finite, got {remaining_budget!r}")
     schedule_mode = (
@@ -509,10 +519,12 @@ def build_coordinator_prompt(
             "- `weave portfolio create-branch --id ID --name NAME --family FAMILY "
             "--hypothesis TEXT --budget-cap CAP --eval-cap N "
             "[--parent-branch ID] [--parent-commit SHA] [--secondary-parents ID1,ID2] "
+            "[--model-tier TIER] [--model MODEL] [--max-turns N] [--time-limit-s S] "
             "[--directives TEXT]`: "
             "create, fork, or multi-parent crossover a branch worktree.",
             "- `weave portfolio allocate-round --round R --branch ID "
-            "--budget-cap CAP --eval-cap N [--directives TEXT]`: "
+            "--budget-cap CAP --eval-cap N [--max-turns N] [--time-limit-s S] "
+            "[--directives TEXT]`: "
             "set branch caps for the next round.",
             '- `weave portfolio prune-branch --branch ID --rationale "..."`: '
             "prune a branch and release its leases.",
@@ -536,6 +548,22 @@ def build_coordinator_prompt(
         budget_parts.append(f"val_evals={remaining_evals}")
     if budget_parts:
         portfolio_lines.append(f"- Remaining global limits: {', '.join(budget_parts)}.")
+    if branch_model_tiers:
+        cleaned_tiers = [
+            (str(k).strip(), str(v).strip())
+            for k, v in sorted(branch_model_tiers.items(), key=lambda kv: str(kv[0]))
+            if str(k).strip() and str(v).strip()
+        ]
+        if cleaned_tiers:
+            tiers_text = ", ".join(f"`{k}`=`{v}`" for k, v in cleaned_tiers)
+            portfolio_lines.append(
+                f"- Model tiers (`--model-tier` / `--model`): {tiers_text}."
+            )
+    if min_evals_before_prune > 0:
+        portfolio_lines.append(
+            f"- Prune guard: branches require at least {min_evals_before_prune} "
+            "completed eval(s) before pruning (unless failed)."
+        )
     if schedule_mode == "async":
         cleaned_in_flight = [b.strip() for b in in_flight_branches if b and b.strip()]
         in_flight_suffix = (
@@ -660,11 +688,15 @@ def build_branch_prompt(
         )
 
     unit_suffix = _budget_unit_suffix(ctx)
-    scope_lines.append(
-        f"- Round {allocation.round_id} limits: "
-        f"budget_cap={allocation.budget_cap:.2f}{unit_suffix}, "
-        f"eval_cap={allocation.eval_cap}."
-    )
+    limit_parts = [
+        f"budget_cap={allocation.budget_cap:.2f}{unit_suffix}",
+        f"eval_cap={allocation.eval_cap}",
+    ]
+    if allocation.max_turns is not None:
+        limit_parts.append(f"max_turns={allocation.max_turns}")
+    if allocation.time_limit_s is not None:
+        limit_parts.append(f"time_limit_s={allocation.time_limit_s:g}s")
+    scope_lines.append(f"- Round {allocation.round_id} limits: {', '.join(limit_parts)}.")
     if allocation.directives.strip():
         scope_lines.append(f"- Round directives: {allocation.directives.strip()}")
     if shared_findings_path is not None:

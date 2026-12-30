@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import json
 import math
+import re
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime
@@ -425,6 +426,7 @@ class ResourceSpec(BaseModel):
 
 LIMIT_EXCEEDED_PREFIX = "limit_exceeded:"
 _METRIC_LIMIT_PREFIXES = ("limit_exceeded:metric_floor:", "limit_exceeded:metric_ceiling:")
+_MODEL_TIER_KEY_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,31}$")
 
 
 class EvalLimits(BaseModel):
@@ -590,6 +592,37 @@ class CampaignPolicy(BaseModel):
     coordinator_wake_every: int | None = Field(default=None, ge=1, le=64)
     shared_eda_enabled: bool = True
     eval_limits: EvalLimits = Field(default_factory=EvalLimits)
+    min_evals_before_prune: int = Field(default=0, ge=0, le=64)
+    branch_model_tiers: dict[str, str] = Field(default_factory=dict)
+
+    @field_validator("min_evals_before_prune", mode="before")
+    @classmethod
+    def _reject_bool_min_evals_before_prune(cls, value: Any) -> Any:
+        if isinstance(value, bool):
+            raise ValueError("min_evals_before_prune must be an integer, not bool")
+        return value
+
+    @field_validator("branch_model_tiers", mode="after")
+    @classmethod
+    def _validate_branch_model_tiers(cls, mapping: dict[str, str]) -> dict[str, str]:
+        cleaned: dict[str, str] = {}
+        for raw_key, raw_model in mapping.items():
+            if not isinstance(raw_key, str) or not _MODEL_TIER_KEY_RE.fullmatch(raw_key):
+                raise ValueError(
+                    f"Invalid branch_model_tiers key {raw_key!r}: must match "
+                    f"{_MODEL_TIER_KEY_RE.pattern}"
+                )
+            if not isinstance(raw_model, str):
+                raise ValueError(
+                    f"Invalid model for tier {raw_key!r}: expected non-empty string"
+                )
+            model = raw_model.strip()
+            if not model or any(ch in model for ch in ("\x00", "\n", "\r")):
+                raise ValueError(
+                    f"Invalid model for tier {raw_key!r}: must be a non-empty single-line string"
+                )
+            cleaned[raw_key] = model
+        return cleaned
 
     @field_validator("allowed_gpus", mode="before")
     @classmethod
@@ -646,6 +679,10 @@ class CampaignPolicy(BaseModel):
             dumped.pop("coordinator_wake_every", None)
         if self.eval_limits.is_empty():
             dumped.pop("eval_limits", None)
+        if self.min_evals_before_prune == 0:
+            dumped.pop("min_evals_before_prune", None)
+        if not self.branch_model_tiers:
+            dumped.pop("branch_model_tiers", None)
         return canonical_json(dumped)
 
     def canonical_sha256(self) -> str:
@@ -679,8 +716,24 @@ class BranchRecord(BaseModel):
     evals_used: int = Field(default=0, ge=0)
     round_budget_cap: float | None = Field(default=None, ge=0.0)
     round_eval_cap: int | None = Field(default=None, ge=0)
+    model_override: str | None = None
+    model_tier: str | None = None
     created_at: datetime = Field(default_factory=lambda: datetime.now(UTC))
     updated_at: datetime = Field(default_factory=lambda: datetime.now(UTC))
+
+    @field_validator("model_override", "model_tier", mode="before")
+    @classmethod
+    def _clean_optional_model_fields(cls, value: Any) -> Any:
+        if value is None:
+            return None
+        if isinstance(value, str):
+            cleaned = value.strip()
+            if not cleaned:
+                return None
+            if any(ch in cleaned for ch in ("\x00", "\n", "\r")):
+                raise ValueError(f"Invalid control character in model field: {value!r}")
+            return cleaned
+        return value
 
 
 class RoundAllocation(BaseModel):
@@ -692,12 +745,28 @@ class RoundAllocation(BaseModel):
     branch_id: str = Field(min_length=1)
     budget_cap: float = Field(ge=0.0)
     eval_cap: int = Field(ge=0)
+    max_turns: int | None = Field(default=None, ge=1, le=500)
+    time_limit_s: float | None = Field(default=None, gt=0.0)
     directives: str = ""
     status: Literal["pending", "running", "completed", "pruned", "failed"] = "pending"
     cost_spent: float = Field(default=0.0, ge=0.0)
     evals_used: int = Field(default=0, ge=0)
     started_at: datetime | None = None
     finished_at: datetime | None = None
+
+    @field_validator("max_turns", mode="before")
+    @classmethod
+    def _reject_bool_max_turns(cls, value: Any) -> Any:
+        if isinstance(value, bool):
+            raise ValueError("max_turns must be an integer, not bool")
+        return value
+
+    @field_validator("time_limit_s", mode="before")
+    @classmethod
+    def _reject_bool_time_limit_s(cls, value: Any) -> Any:
+        if isinstance(value, bool):
+            raise ValueError("time_limit_s must be a positive finite number, not bool")
+        return value
 
 
 class LeaseRecord(BaseModel):
