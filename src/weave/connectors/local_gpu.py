@@ -625,6 +625,7 @@ def _collect_nvidia_device_mounts(
                     container_path=dev_str,
                     read_only=False,
                     forbid_symlinks=False,
+                    dev_bind=True,
                 )
             )
             existing_targets.add(dev_str)
@@ -699,7 +700,12 @@ class LocalMultiGpuConnector:
         checkpoint_sync_interval_s: float = 600.0,
         checkpoint_mirror_keep_last: int = 2,
     ) -> None:
-        self._sandbox = sandbox if sandbox is not None else select_sandbox_backend("auto")
+        if sandbox is not None:
+            self._sandbox = sandbox
+        else:
+            env_sif = os.environ.get("WEAVE_SANDBOX_SIF", "").strip()
+            sif_path = Path(env_sif) if env_sif else None
+            self._sandbox = select_sandbox_backend("auto", sif_path=sif_path)
         if state_root is not None:
             raw_root = state_root.expanduser()
         else:
@@ -965,8 +971,9 @@ class LocalMultiGpuConnector:
                     with contextlib.suppress(OSError):
                         fcntl.flock(fd, fcntl.LOCK_UN)
                 os.close(fd)
-            if not locked:
+            if fd is not None or not locked:
                 with self._lock:
+                    self._held_slots.pop(dev.index, None)
                     self._held_gpu_indices.discard(dev.index)
                     with _PROCESS_SLOT_LOCK:
                         _PROCESS_HELD_SLOTS.discard(proc_key)
@@ -1509,10 +1516,11 @@ class LocalMultiGpuConnector:
         mounts.extend(_collect_nvidia_device_mounts(gpu_indices, existing_targets=mount_targets))
 
         sanitized_env = _sanitize_job_env(job.env, cuda_visible_devices=cuda_visible)
+        effective_network_none = True if active_eval_dir is not None else job.network_none
         effective_egress = (
-            job.egress_sock
-            if job.egress_sock is not None
-            else (None if job.network_none else self._egress_sock)
+            None
+            if active_eval_dir is not None
+            else (job.egress_sock if job.egress_sock is not None else self._egress_sock)
         )
         effective_scratch = (
             job.scratch_dir if job.scratch_dir is not None else self._scratch_dir
@@ -1528,10 +1536,11 @@ class LocalMultiGpuConnector:
             cwd=norm_cwd,
             mounts=mounts,
             env=sanitized_env,
-            network_none=job.network_none,
+            network_none=effective_network_none,
             egress_sock=effective_egress,
             scratch_dir=effective_scratch,
             limits=job.limits if job.limits is not None else self._limits,
+            enable_nv=True,
         )
 
         job_rel = Path("jobs") / safe_job_id

@@ -3175,7 +3175,7 @@ def ensemble_cmd(
         typer.Option(
             "--labs",
             help=(
-                "Optional CSV/repeatable multi-island lab IDs or lab home directories "
+                "Optional CSV/repeatable multi-island lab IDs under --labs-root/labs "
                 "sharing identical val splits to build a cross-island diversity ensemble."
             ),
         ),
@@ -3237,6 +3237,8 @@ def ensemble_cmd(
     if norm_method not in {"caruana", "simplex", "equal"}:
         raise _fail(f"--method must be 'caruana', 'simplex', or 'equal', got {method!r}")
     parsed_labs = _parse_csv_list(labs)
+    if labs is not None and not parsed_labs:
+        raise _fail("--labs requires at least one non-empty lab ID")
     try:
         parsed_eval_ids = _parse_positive_int_csv(eval_ids, flag_name="--eval-ids")
     except Exception as exc:
@@ -3246,13 +3248,29 @@ def ensemble_cmd(
         if parsed_eval_ids:
             raise _fail("--eval-ids is not supported together with multi-island --labs")
         wh = _resolve_weave_home(labs_root)
+        labs_parent = (wh / "labs").resolve()
         island_paths: list[LabPaths] = []
         for raw_island in parsed_labs:
-            cand = Path(raw_island).expanduser()
-            if (cand / "policy.json").is_file():
-                lp = LabPaths(cand, weave_home=wh)
-            else:
-                lp = LabPaths.for_lab(raw_island, weave_home=wh)
+            try:
+                cand = Path(raw_island).expanduser()
+                if os.path.islink(cand):
+                    raise SymlinkViolationError(f"Symlink disallowed for island lab: {cand}")
+                if (cand / "policy.json").is_file():
+                    resolved_cand = cand.resolve()
+                    if resolved_cand.parent != labs_parent:
+                        raise ValueError(
+                            f"Island lab path {cand} must reside directly under {labs_parent} "
+                            "for cross-island sealed replay containment"
+                        )
+                    lp = LabPaths(cand, weave_home=wh)
+                else:
+                    lp = LabPaths.for_lab(raw_island, weave_home=wh)
+                if os.path.islink(lp.lab_home):
+                    raise SymlinkViolationError(
+                        f"Symlink disallowed at island lab_home: {lp.lab_home}"
+                    )
+            except Exception as exc:
+                raise _fail(f"Invalid --labs entry {raw_island!r}: {exc}") from exc
             if not lp.policy_path.is_file():
                 raise _fail(f"Island lab policy not found at {lp.policy_path}")
             island_paths.append(lp)
@@ -4501,19 +4519,25 @@ def _build_reap_connectors(
     connectors: dict[str, ComputeConnector] = {}
     err_map = errors if errors is not None else {}
     for backend in sorted(backends):
-        if backend == "local":
+        if backend in {"local", "local_gpu"}:
             sandbox, sandbox_err = _select_reap_local_sandbox()
             if sandbox is None:
-                err_map["local"] = sandbox_err or "No local sandbox backend available"
+                err_map[backend] = sandbox_err or "No local sandbox backend available"
                 continue
             try:
-                connectors["local"] = get_connector(
-                    "local",
-                    sandbox,
-                    state_root=weave_home / "reap_scratch",
-                )
+                if backend == "local":
+                    connectors["local"] = get_connector(
+                        "local",
+                        sandbox,
+                        state_root=weave_home / "reap_scratch",
+                    )
+                else:
+                    connectors["local_gpu"] = get_connector(
+                        "local_gpu",
+                        sandbox,
+                    )
             except Exception as exc:
-                err_map["local"] = str(exc)
+                err_map[backend] = str(exc)
             continue
         try:
             connectors[backend] = get_connector(backend)

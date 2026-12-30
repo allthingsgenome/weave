@@ -13,6 +13,7 @@ from pathlib import Path
 
 from weave.sandbox.base import (
     ResourceLimits,
+    SandboxMountError,
     SandboxResult,
     SandboxSpec,
     SandboxUnavailableError,
@@ -168,7 +169,14 @@ class BwrapSandbox:
         for mount in spec.mounts:
             host_resolved = mount.host_path.expanduser().resolve(strict=False)
             target = normalize_container_path(mount.container_path)
-            flag = "--ro-bind" if mount.read_only else "--bind"
+            if mount.dev_bind:
+                if not target.startswith("/dev/"):
+                    raise SandboxMountError(
+                        f"dev_bind mount target must reside under /dev/: {target!r}"
+                    )
+                flag = "--dev-bind"
+            else:
+                flag = "--ro-bind" if mount.read_only else "--bind"
             prefix.extend([flag, str(host_resolved), target])
 
         # Optional host egress proxy Unix domain socket.

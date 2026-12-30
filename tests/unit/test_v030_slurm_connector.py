@@ -1020,3 +1020,99 @@ def test_parallel_replay_fanout_cancel_job_and_heartbeat_rehydration(tmp_path: P
     slurm_src = Path(__file__).resolve().parents[2] / "src" / "weave" / "connectors" / "slurm.py"
     assert "shell=True" not in slurm_src.read_text(encoding="utf-8")
 
+
+def test_slurm_audit_hardening_c2_h1_h2_m1_l3(tmp_path: Path) -> None:
+    """Verify C2 isolation/export/scrub, H1 transient squeue & crash reap, H2, M1, L3."""
+    from weave.connectors.base import is_fail_fast_connector_error
+
+    mock = _MockSlurmBin(tmp_path)
+    sif_file = tmp_path / "ml.sif"
+    sif_file.write_bytes(b"sif")
+    work_root = tmp_path / "runs"
+
+    # L3: clustered short flags containing -o/-e and --export are rejected.
+    for bad_args in (("-Qo/tmp/out",), ("-He/tmp/err",), ("--export=ALL",)):
+        with pytest.raises(ValueError, match="Forbidden sbatch flag"):
+            SlurmConfig(extra_sbatch_args=bad_args, work_root=work_root)
+
+    cfg = SlurmConfig(
+        partitions=("gpu-h100",),
+        work_root=work_root,
+        bin_dir=mock.bin_dir,
+        sif_path=sif_file,
+    )
+    conn = SlurmConnector(cfg)
+    handle = conn.provision(ResourceSpec(backend="slurm", gpu="H100"), lease_id="audit-lease")
+
+    # C2: blinded eval runs with --export=NONE, --containall, --no-home, --net --network=none,
+    # workspace mounted :ro, ONLY the specific eval_dir :rw, and secret/linker env vars stripped.
+    eval_dir = conn.prepare_isolated_eval_dir(handle, eval_id=9)
+    code_dir = Path(eval_dir) / "code"
+    code_dir.mkdir(parents=True, exist_ok=True)
+    ref = conn.submit(
+        handle,
+        JobSpec(
+            job_id="eval-c2",
+            cmd=["python3", "predict.py"],
+            cwd=str(code_dir),
+            env={
+                "LD_PRELOAD": "/tmp/evil.so",
+                "APPTAINER_BIND": "/etc:/etc",
+                "SAFE_KEY": "ok",
+            },
+            network_none=False,
+        ),
+    )
+    sbatch_argv = mock.read_calls("sbatch")[-1]["argv"]
+    assert "--export=NONE" in sbatch_argv
+
+    script_text = Path(ref.metadata["script_path"]).read_text(encoding="utf-8")
+    assert "--containall" in script_text
+    assert "--no-home" in script_text
+    assert "--no-mount bind-paths" in script_text
+    assert "--net --network=none" in script_text
+    lease_dir = Path(handle.metadata["lease_dir"])
+    assert f"--bind {lease_dir / 'workspace'}:/workspace:ro" in script_text
+    assert f"--bind {eval_dir}:{eval_dir}:rw" in script_text
+    assert f"--bind {lease_dir / 'eval_runs'}:" not in script_text
+    assert "APPTAINERENV_LD_PRELOAD" not in script_text
+    assert "APPTAINERENV_APPTAINER_BIND" not in script_text
+    assert "ANTHROPIC_*" in script_text
+
+    # H1a: transient squeue error while RUNNING keeps job RUNNING and does NOT discard tracking.
+    jid = ref.metadata["slurm_job_id"]
+    mock.state["squeue_map"] = {jid: "RUNNING|None"}
+    mock.save_state()
+    assert conn.poll(ref).state == JobState.RUNNING
+
+    mock._write_shim("squeue", "import sys; sys.exit(1)")
+    mock.state["sacct_map"] = {}
+    mock.save_state()
+    transient_status = conn.poll(ref)
+    assert transient_status.state == JobState.RUNNING
+    assert transient_status.metadata.get("source") == "squeue_transient_error"
+
+    # H1b: crash recovery — a fresh SlurmConnector.terminate() discovers persisted slurm_job_id!
+    conn_reap = SlurmConnector(cfg)
+    conn_reap.terminate(handle)
+    assert jid in mock.read_calls("scancel")[-1]["argv"]
+
+    # M1: symlink inside work_root is rejected by tail_logs without following .resolve().
+    secret_in_root = work_root / "secret_inside_root.txt"
+    secret_in_root.write_text("top-secret", encoding="utf-8")
+    log_p = Path(ref.log_path or "")
+    if log_p.exists():
+        log_p.unlink()
+    log_p.symlink_to(secret_in_root)
+    with pytest.raises(SymlinkViolationError):
+        conn.tail_logs(ref)
+
+    # H2: missing Slurm binaries returns retryable=False and is recognized as fail-fast.
+    mock.remove_bin("sbatch")
+    q_missing = conn.probe(ResourceSpec(backend="slurm", gpu="H100"))
+    assert q_missing.available is False
+    assert q_missing.metadata.get("retryable") is False
+    assert is_fail_fast_connector_error(
+        CapacityUnavailableError(q_missing.reason or ""), reason=q_missing.reason or ""
+    )
+

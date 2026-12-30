@@ -10,7 +10,7 @@ import threading
 import time
 import uuid
 import weakref
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from datetime import UTC, datetime
 from typing import Any
 
@@ -179,6 +179,7 @@ class LeaseManager:
         self.hard_ttl_s = int(hard_ttl_s)
         self.max_concurrent_leases = max_concurrent_leases
         self.ephemeral_eval_headroom = int(ephemeral_eval_headroom)
+        self._ephemeral_headroom_delta: int = 0
         self._reaper_interval_s = (
             float(reaper_interval_s)
             if reaper_interval_s is not None
@@ -272,6 +273,28 @@ class LeaseManager:
                 lock = threading.Lock()
                 self._lease_teardown_locks[lease_id] = lock
             return lock
+
+    @property
+    def effective_ephemeral_eval_headroom(self) -> int:
+        """Return total thread-safe ephemeral eval headroom (base + active additive scopes)."""
+        with self._lock:
+            return max(0, int(self.ephemeral_eval_headroom) + int(self._ephemeral_headroom_delta))
+
+    @contextlib.contextmanager
+    def ephemeral_headroom(self, extra: int) -> Iterator[None]:
+        """Thread-safely grant additive ephemeral eval lease headroom for parallel replay."""
+        if isinstance(extra, bool) or not isinstance(extra, int) or extra < 0:
+            raise ValueError(f"extra headroom must be a non-negative int, got {extra!r}")
+        if extra == 0:
+            yield
+            return
+        with self._lock:
+            self._ephemeral_headroom_delta += extra
+        try:
+            yield
+        finally:
+            with self._lock:
+                self._ephemeral_headroom_delta = max(0, self._ephemeral_headroom_delta - extra)
 
     @property
     def global_db(self) -> GlobalLeaseDB:
@@ -1349,12 +1372,13 @@ class LeaseManager:
                         metadata=round_meta,
                     )
                     effective_round_cap = max(0.0, spendable - eff_prior_unleased)
-                    if self.ephemeral_eval_headroom > 0:
+                    eff_headroom = self.effective_ephemeral_eval_headroom
+                    if eff_headroom > 0:
                         self._global_db.insert_lease(
                             round_lease,
                             lab_budget_cap=effective_round_cap if enforce_round_cap else None,
                             max_concurrent_leases=self.max_concurrent_leases,
-                            ephemeral_eval_headroom=self.ephemeral_eval_headroom,
+                            ephemeral_eval_headroom=eff_headroom,
                         )
                     else:
                         self._global_db.insert_lease(
@@ -1782,12 +1806,13 @@ class LeaseManager:
                     )
                     # Write-ahead PROVISIONING record MUST exist before calling provision().
                     effective_lab_cap = max(0.0, spendable - eff_prior_unleased)
-                    if self.ephemeral_eval_headroom > 0:
+                    eff_headroom = self.effective_ephemeral_eval_headroom
+                    if eff_headroom > 0:
                         self._global_db.insert_lease(
                             lease,
                             lab_budget_cap=effective_lab_cap if enforce_lab_cap else None,
                             max_concurrent_leases=self.max_concurrent_leases,
-                            ephemeral_eval_headroom=self.ephemeral_eval_headroom,
+                            ephemeral_eval_headroom=eff_headroom,
                         )
                     else:
                         self._global_db.insert_lease(

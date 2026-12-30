@@ -172,7 +172,12 @@ def is_fail_fast_connector_error(exc: BaseException, reason: str = "") -> bool:
         return True
     return bool(
         ("unavailable" in text or "no colab apptainer sif" in text)
-        and ("sif" in text or "binary" in text or "sandbox backend" in text)
+        and (
+            "sif" in text
+            or "binary" in text
+            or "binaries" in text
+            or "sandbox backend" in text
+        )
     )
 
 

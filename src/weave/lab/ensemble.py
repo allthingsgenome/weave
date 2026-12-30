@@ -614,12 +614,11 @@ def _verify_optional_eval_archive_manifest(
                 f"Archived checkpoint SHA-256 mismatch for {label}: "
                 f"{actual_ckpt_sha} != {manifest.checkpoint_sha256}"
             )
-        if (
-            receipt.checkpoint_sha256
-            and manifest.checkpoint_sha256
-            and receipt.checkpoint_sha256 != manifest.checkpoint_sha256
-        ):
-            raise EnsembleError(f"Ledger vs manifest checkpoint_sha256 mismatch for {label}")
+    if (
+        receipt.checkpoint_sha256 is not None
+        and manifest.checkpoint_sha256 != receipt.checkpoint_sha256
+    ):
+        raise EnsembleError(f"Ledger vs manifest checkpoint_sha256 mismatch for {label}")
 
     if manifest.env_sha256 is not None and manifest.env_dir.exists():
         assert_contained_within(manifest.env_dir, eval_dir)

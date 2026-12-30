@@ -87,6 +87,7 @@ class MountSpec:
     read_only: bool = True
     forbid_symlinks: bool = False
     exclude_symlink_dirs: frozenset[str] = frozenset()
+    dev_bind: bool = False
 
 
 @dataclass(frozen=True)
@@ -127,6 +128,7 @@ class SandboxSpec:
     egress_sock: Path | None = None
     scratch_dir: Path | None = None
     limits: ResourceLimits | None = None
+    enable_nv: bool = False
 
     def __post_init__(self) -> None:
         if not self.cmd:

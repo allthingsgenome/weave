@@ -173,6 +173,9 @@ class ApptainerSandbox:
         if spec.network_none:
             argv.extend(["--net", "--network=none"])
 
+        if spec.enable_nv:
+            argv.append("--nv")
+
         argv.append("--writable-tmpfs")
         argv.extend(["--pwd", norm_cwd])
 
@@ -184,6 +187,11 @@ class ApptainerSandbox:
         for mount in spec.mounts:
             host_str = str(mount.host_path.expanduser().resolve(strict=False))
             target = normalize_container_path(mount.container_path)
+            if mount.dev_bind and spec.enable_nv and target.startswith("/dev/nvidia"):
+                # Apptainer `--nv` mounts host CUDA driver libs and NVIDIA device nodes;
+                # GPU visibility is pinned via APPTAINERENV_CUDA_VISIBLE_DEVICES /
+                # APPTAINERENV_NVIDIA_VISIBLE_DEVICES.
+                continue
             _assert_safe_apptainer_bind_token(host_str, label="mount source")
             _assert_safe_apptainer_bind_token(target, label="mount target")
             mode = "ro" if mount.read_only else "rw"

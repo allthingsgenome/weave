@@ -212,7 +212,7 @@ pixi run weave run --lab-id hpc-lab-v1 --sandbox-sif "$WEAVE_SANDBOX_SIF"
 
 ---
 
-## 4. Global Lease Accounting & Orphan Cleanup (`weave reap`)
+## 6. Global Lease Accounting & Orphan Cleanup (`weave reap`)
 
 All remote leases across every lab on the host are recorded write-ahead in `$WEAVE_HOME/global_leases.db` (default `~/.weave/global_leases.db`). Idle remote workers auto-reap after `--idle-reap-min` (default `15` minutes).
 

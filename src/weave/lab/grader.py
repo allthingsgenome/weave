@@ -1797,7 +1797,10 @@ class BlindedGrader:
                         cwd=remote_code_dir,
                         env={"PYTHONDONTWRITEBYTECODE": "1"},
                         detach=False,
-                        network_none=False,
+                        network_none=(
+                            getattr(connector, "name", handle.backend)
+                            in {"local", "local_gpu", "slurm"}
+                        ),
                     )
                     _, elapsed = self._poll_remote_job(
                         connector, handle, job, stop_event=stop_event
@@ -3289,24 +3292,29 @@ class BlindedGrader:
                     raise
                 finally:
                     if ephemeral is not None:
-                        worker_hr = max(0.0, (time.monotonic() - t_worker_start) / 3600.0)
+                        worker_hr = (
+                            max(0.0, (time.monotonic() - t_worker_start) / 3600.0)
+                            if t_worker_start > 0.0
+                            else 0.0
+                        )
                         self._terminate_ephemeral_eval_worker(
                             connector,
                             ephemeral,
                             estimated_cost=worker_hr * ephemeral.burn_rate_per_hr,
                         )
 
-            prev_eval_headroom = int(
-                getattr(self.lease_manager, "ephemeral_eval_headroom", 0) or 0
+            headroom_fn = getattr(self.lease_manager, "ephemeral_headroom", None)
+            headroom_ctx: contextlib.AbstractContextManager[Any] = (
+                headroom_fn(n_workers) if callable(headroom_fn) else contextlib.nullcontext()
             )
-            raised_headroom = prev_eval_headroom < n_workers
-            if raised_headroom:
-                self.lease_manager.ephemeral_eval_headroom = n_workers
             try:
-                with concurrent.futures.ThreadPoolExecutor(
-                    max_workers=n_workers,
-                    thread_name_prefix="weave-replay",
-                ) as executor:
+                with (
+                    headroom_ctx,
+                    concurrent.futures.ThreadPoolExecutor(
+                        max_workers=n_workers,
+                        thread_name_prefix="weave-replay",
+                    ) as executor,
+                ):
                     futures = [
                         executor.submit(_run_parallel_worker, w_idx, prepared_runs[w_idx])
                         for w_idx in range(n_workers)
@@ -3321,8 +3329,6 @@ class BlindedGrader:
                         cancel_event.set()
                         raise
             finally:
-                if raised_headroom:
-                    self.lease_manager.ephemeral_eval_headroom = prev_eval_headroom
                 bridge_done.set()
                 if bridge_thread is not None:
                     bridge_thread.join(timeout=1.0)
@@ -3856,7 +3862,6 @@ class BlindedGrader:
                 )
             if (
                 member.checkpoint_sha256 is not None
-                and manifest.checkpoint_sha256 is not None
                 and manifest.checkpoint_sha256 != member.checkpoint_sha256
             ):
                 raise GraderError(

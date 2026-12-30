@@ -427,6 +427,7 @@ class ResourceSpec(BaseModel):
 LIMIT_EXCEEDED_PREFIX = "limit_exceeded:"
 _METRIC_LIMIT_PREFIXES = ("limit_exceeded:metric_floor:", "limit_exceeded:metric_ceiling:")
 _MODEL_TIER_KEY_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,31}$")
+_MODEL_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:/@-]{0,127}$")
 
 
 class EvalLimits(BaseModel):
@@ -617,9 +618,10 @@ class CampaignPolicy(BaseModel):
                     f"Invalid model for tier {raw_key!r}: expected non-empty string"
                 )
             model = raw_model.strip()
-            if not model or any(ch in model for ch in ("\x00", "\n", "\r")):
+            if not model or _MODEL_ID_RE.fullmatch(model) is None:
                 raise ValueError(
-                    f"Invalid model for tier {raw_key!r}: must be a non-empty single-line string"
+                    f"Invalid model identifier for tier {raw_key!r}: {raw_model!r} "
+                    f"(must match {_MODEL_ID_RE.pattern})"
                 )
             cleaned[raw_key] = model
         return cleaned
@@ -721,17 +723,35 @@ class BranchRecord(BaseModel):
     created_at: datetime = Field(default_factory=lambda: datetime.now(UTC))
     updated_at: datetime = Field(default_factory=lambda: datetime.now(UTC))
 
-    @field_validator("model_override", "model_tier", mode="before")
+    @field_validator("model_override", mode="before")
     @classmethod
-    def _clean_optional_model_fields(cls, value: Any) -> Any:
+    def _clean_optional_model_override(cls, value: Any) -> Any:
         if value is None:
             return None
         if isinstance(value, str):
             cleaned = value.strip()
             if not cleaned:
                 return None
-            if any(ch in cleaned for ch in ("\x00", "\n", "\r")):
-                raise ValueError(f"Invalid control character in model field: {value!r}")
+            if _MODEL_ID_RE.fullmatch(cleaned) is None:
+                raise ValueError(
+                    f"Invalid model_override {value!r}: must match {_MODEL_ID_RE.pattern}"
+                )
+            return cleaned
+        return value
+
+    @field_validator("model_tier", mode="before")
+    @classmethod
+    def _clean_optional_model_tier(cls, value: Any) -> Any:
+        if value is None:
+            return None
+        if isinstance(value, str):
+            cleaned = value.strip()
+            if not cleaned:
+                return None
+            if _MODEL_TIER_KEY_RE.fullmatch(cleaned) is None:
+                raise ValueError(
+                    f"Invalid model_tier {value!r}: must match {_MODEL_TIER_KEY_RE.pattern}"
+                )
             return cleaned
         return value
 

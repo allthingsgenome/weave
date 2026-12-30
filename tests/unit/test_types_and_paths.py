@@ -602,6 +602,8 @@ def test_entry_points_registered() -> None:
     }
     assert connectors == {
         "local": "weave.connectors.local:LocalConnector",
+        "local_gpu": "weave.connectors.local_gpu:LocalMultiGpuConnector",
+        "slurm": "weave.connectors.slurm:SlurmConnector",
         "colab": "weave.connectors.colab:ColabConnector",
         "ssh": "weave.connectors.ssh:SshConnector",
     }

@@ -181,7 +181,8 @@ def build_runtime_prompt(ctx: AgentContext, *, use_host_paths: bool = False) -> 
 
     command_lines = [
         "Commands:",
-        "- `weave exec [--backend local|colab|ssh] [--gpu A,B,C | --min-vram-gb N] "
+        "- `weave exec [--backend local|local_gpu|slurm|colab|ssh] "
+        "[--gpu A,B,C | --min-vram-gb N] "
         "[--acquire-timeout S] [--detach] -- <cmd>`: run jobs within policy bounds.",
         f"- `weave eval [--phase baseline|research] [--gpu A,B,C | --min-vram-gb N] "
         f"[--acquire-timeout S] [--checkpoint DIR]`: "

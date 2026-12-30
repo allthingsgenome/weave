@@ -1027,3 +1027,115 @@ def test_lease_manager_multi_branch_isolation_and_unavailable_sandbox(
     q_unavail = conn_unavail.probe(ResourceSpec(backend="local_gpu", gpu="L4"))
     assert q_unavail.available is False
     assert q_unavail.metadata["retryable"] is False
+
+
+def test_local_gpu_blinded_eval_forces_network_none_and_dev_bind_nv(
+    sandbox_tmp_dir: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Audit C1/C3: blinded eval forces network_none; bwrap --dev-bind & apptainer --nv."""
+    from weave.sandbox import ApptainerSandbox, MountSpec, SandboxSpec
+
+    # 1. Verify BwrapSandbox renders --dev-bind for dev_bind=True and rejects non-/dev targets
+    bwrap = BwrapSandbox(binary="/usr/bin/bwrap")
+    bwrap_argv = bwrap.build_argv(
+        SandboxSpec(
+            cmd=["python3", "-c", "pass"],
+            cwd="/workspace",
+            mounts=[
+                MountSpec(
+                    host_path=sandbox_tmp_dir,
+                    container_path="/workspace",
+                    read_only=False,
+                ),
+                MountSpec(
+                    host_path=Path("/dev/urandom"),
+                    container_path="/dev/nvidia0",
+                    read_only=False,
+                    dev_bind=True,
+                ),
+            ],
+            network_none=True,
+        )
+    )
+    assert "--dev-bind" in bwrap_argv
+    idx = bwrap_argv.index("--dev-bind")
+    assert bwrap_argv[idx + 2] == "/dev/nvidia0"
+
+    # 2. Verify ApptainerSandbox passes --nv and omits redundant -B /dev/nvidia*
+    fake_sif = sandbox_tmp_dir / "ml.sif"
+    fake_sif.write_bytes(b"sif")
+    apptainer = ApptainerSandbox(fake_sif, binary="/usr/bin/apptainer", use_cgroups=False)
+    app_argv = apptainer.build_argv(
+        SandboxSpec(
+            cmd=["python3", "-c", "pass"],
+            cwd="/workspace",
+            mounts=[
+                MountSpec(
+                    host_path=sandbox_tmp_dir,
+                    container_path="/workspace",
+                    read_only=False,
+                ),
+                MountSpec(
+                    host_path=Path("/dev/urandom"),
+                    container_path="/dev/nvidia0",
+                    read_only=False,
+                    dev_bind=True,
+                ),
+            ],
+            scratch_dir=sandbox_tmp_dir / "app_scratch",
+            network_none=True,
+            enable_nv=True,
+        )
+    )
+    assert "--nv" in app_argv
+    assert "--net" in app_argv and "--network=none" in app_argv
+    assert not any("/dev/nvidia0" in tok for tok in app_argv)
+
+    # 3. LocalMultiGpuConnector blinded eval forces network_none=True & egress_sock=None (C1)
+    monkeypatch.setenv(WEAVE_LOCAL_GPUS_ENV, "0:L4:24576")
+    recorded_specs: list[SandboxSpec] = []
+
+    class _SpySandbox:
+        name = "bwrap"
+
+        def is_available(self) -> bool:
+            return True
+
+        def build_argv(self, spec: SandboxSpec) -> list[str]:
+            recorded_specs.append(spec)
+            return [sys.executable, "-c", "pass"]
+
+        def popen(self, spec: SandboxSpec, **_kwargs: Any) -> Any:
+            recorded_specs.append(spec)
+            return subprocess.Popen([sys.executable, "-c", "pass"])
+
+    fake_egress = sandbox_tmp_dir / "egress.sock"
+    fake_egress.write_text("", encoding="utf-8")
+    conn = LocalMultiGpuConnector(
+        _SpySandbox(),  # type: ignore[arg-type]
+        state_root=sandbox_tmp_dir / "c1_state",
+        egress_sock=fake_egress,
+    )
+    handle = conn.provision(ResourceSpec(backend="local_gpu", gpu="L4"), lease_id="c1-lease")
+    try:
+        eval_dir = conn.prepare_isolated_eval_dir(handle, eval_id=1)
+        code_dir = Path(eval_dir) / "code"
+        code_dir.mkdir(parents=True, exist_ok=True)
+        conn.submit(
+            handle,
+            JobSpec(
+                job_id="c1-eval-job",
+                cmd=["python3", "predict.py"],
+                cwd=str(code_dir),
+                network_none=False,
+                egress_sock=fake_egress,
+            ),
+        )
+        assert recorded_specs
+        spec_used = recorded_specs[-1]
+        assert spec_used.network_none is True
+        assert spec_used.egress_sock is None
+        assert spec_used.enable_nv is True
+    finally:
+        conn.terminate(handle)

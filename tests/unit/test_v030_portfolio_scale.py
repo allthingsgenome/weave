@@ -422,7 +422,38 @@ def test_branch_model_tier_routing_sprint_limits_and_timer_interrupt(tmp_path: P
             assert r1["branch"]["model_override"] == "model-fast-v1"
             assert r1["allocation"]["max_turns"] == 4
 
-            # Branch 2: explicit model override takes precedence over tier default
+            # Conflicting model_tier + different explicit model must be rejected.
+            with pytest.raises(RuntimeError, match="Conflicting model_tier"):
+                client.call(
+                    "portfolio",
+                    {
+                        "action": "create_branch",
+                        "branch_id": "b_conflict",
+                        "display_name": "Conflict",
+                        "architecture_family": "transformer",
+                        "budget_cap": 0.0,
+                        "eval_cap": 1,
+                        "model_tier": "deep",
+                        "model": "explicit-frontier-model",
+                    },
+                )
+
+            # Flag-like model string starting with '-' must be rejected.
+            with pytest.raises(RuntimeError, match="Invalid model"):
+                client.call(
+                    "portfolio",
+                    {
+                        "action": "create_branch",
+                        "branch_id": "b_badflag",
+                        "display_name": "BadFlag",
+                        "architecture_family": "transformer",
+                        "budget_cap": 0.0,
+                        "eval_cap": 1,
+                        "model": "--evil-flag",
+                    },
+                )
+
+            # Branch 2: explicit model override (omitting model_tier) works cleanly.
             r2 = client.call(
                 "portfolio",
                 {
@@ -432,12 +463,11 @@ def test_branch_model_tier_routing_sprint_limits_and_timer_interrupt(tmp_path: P
                     "architecture_family": "transformer",
                     "budget_cap": 0.0,
                     "eval_cap": 1,
-                    "model_tier": "deep",
                     "model": "explicit-frontier-model",
                     "max_turns": 25,
                 },
             )
-            assert r2["branch"]["model_tier"] == "deep"
+            assert r2["branch"]["model_tier"] is None
             assert r2["branch"]["model_override"] == "explicit-frontier-model"
 
             # Branch 3: real sprint time_limit_s timer interrupt (0.15s)
@@ -557,7 +587,7 @@ def test_branch_model_tier_routing_sprint_limits_and_timer_interrupt(tmp_path: P
         assert fast_br.model_override == "model-fast-v1"
         custom_br = db.get_branch("b_custom")
         assert custom_br is not None
-        assert custom_br.model_tier == "deep"
+        assert custom_br.model_tier is None
         assert custom_br.model_override == "explicit-frontier-model"
         timed_br = db.get_branch("b_timed")
         timed_alloc = db.get_round_allocation(1, "b_timed")

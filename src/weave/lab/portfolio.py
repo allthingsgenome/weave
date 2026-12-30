@@ -10,6 +10,7 @@ import hashlib
 import inspect
 import math
 import os
+import re
 import secrets
 import shutil
 import stat
@@ -427,6 +428,10 @@ def _validate_optional_time_limit_s(raw: Any) -> float | None:
     return val
 
 
+_PORTFOLIO_MODEL_TIER_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,31}$")
+_PORTFOLIO_MODEL_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:/@-]{0,127}$")
+
+
 def _validate_optional_model_str(raw: Any, *, name: str) -> str | None:
     if raw is None:
         return None
@@ -435,8 +440,11 @@ def _validate_optional_model_str(raw: Any, *, name: str) -> str | None:
     cleaned = raw.strip()
     if not cleaned:
         return None
-    if any(ch in cleaned for ch in ("\x00", "\n", "\r")):
-        raise PortfolioError(f"Invalid control character in {name}: {raw!r}")
+    pattern = _PORTFOLIO_MODEL_TIER_RE if name == "model_tier" else _PORTFOLIO_MODEL_ID_RE
+    if pattern.fullmatch(cleaned) is None:
+        raise PortfolioError(
+            f"Invalid {name} {raw!r}: must match {pattern.pattern}"
+        )
     return cleaned
 
 
@@ -568,11 +576,15 @@ class PortfolioOrchestrator:
     ) -> None:
         """Persist optional sprint round limits in SQLite `campaign_meta` and memory cache."""
         with self._rpc_lock:
+            cache = getattr(self, "_round_limits_cache", None)
+            if cache is None:
+                cache = {}
+                self._round_limits_cache = cache
             cache_key = (int(round_id), branch_id)
             if max_turns is None and time_limit_s is None:
-                self._round_limits_cache.pop(cache_key, None)
+                cache.pop(cache_key, None)
             else:
-                self._round_limits_cache[cache_key] = (max_turns, time_limit_s)
+                cache[cache_key] = (max_turns, time_limit_s)
 
             db = getattr(self.daemon, "db", None)
             get_meta = getattr(db, "get_meta", None)
@@ -622,7 +634,8 @@ class PortfolioOrchestrator:
                 ):
                     eff_time_limit_s = float(meta_entry["time_limit_s"])
             else:
-                cached = self._round_limits_cache.get((alloc.round_id, alloc.branch_id))
+                cache = getattr(self, "_round_limits_cache", None)
+                cached = cache.get((alloc.round_id, alloc.branch_id)) if cache is not None else None
                 if cached is not None:
                     if eff_max_turns is None:
                         eff_max_turns = cached[0]
@@ -846,8 +859,13 @@ class PortfolioOrchestrator:
                         f"Unknown model_tier {model_tier!r}; "
                         "no branch_model_tiers are configured in policy"
                     )
-                if model_override is None:
-                    model_override = policy_tiers[model_tier]
+                tier_model = policy_tiers[model_tier]
+                if model_override is not None and model_override != tier_model:
+                    raise PortfolioError(
+                        f"Conflicting model_tier={model_tier!r} (maps to {tier_model!r}) and "
+                        f"model={model_override!r}; omit model_tier to use an explicit model"
+                    )
+                model_override = tier_model
 
             max_turns = _validate_optional_max_turns(params.get("max_turns"))
             time_limit_s = _validate_optional_time_limit_s(params.get("time_limit_s"))
@@ -2098,6 +2116,41 @@ class PortfolioOrchestrator:
                     if round_time_limit_hit.is_set() or self.daemon.is_branch_stop_requested(
                         branch_id
                     ):
+                        decisions_on_limit = len(self.daemon.db.list_decisions(branch_id=branch_id))
+                        if decisions_on_limit == decisions_before and (
+                            self.engine._has_uncommitted_tracked_changes(worktree_dir=branch_wt)
+                        ):
+                            rollback_sha = branch_ws.rollback_dirty_exit()
+                            limit_reason = (
+                                "round_time_limit/dirty_exit"
+                                if round_time_limit_hit.is_set()
+                                else "branch_stop/dirty_exit"
+                            )
+                            limit_payload = {
+                                "reason": limit_reason,
+                                "branch_id": branch_id,
+                                "round_id": round_id,
+                                "episode_id": ep_id,
+                                "rollback_commit": rollback_sha,
+                                "session_status": res.status,
+                            }
+                            self.daemon.ledger.append_event(
+                                "crash",
+                                self.daemon.policy.lab_id,
+                                limit_payload,
+                                isolation_tier=branch_adapter.capabilities.isolation_tier,
+                            )
+                            self.daemon._publish_event(
+                                "decision",
+                                message=(
+                                    f"Branch {branch_id} episode {ep_id} dirty exit rolled back "
+                                    f"({limit_reason})"
+                                ),
+                                data=limit_payload,
+                                isolation_tier=branch_adapter.capabilities.isolation_tier,
+                                branch_id=branch_id,
+                                round_id=round_id,
+                            )
                         break
                     if res.status == "interrupted":
                         interrupted = True

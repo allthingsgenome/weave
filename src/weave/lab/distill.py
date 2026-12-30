@@ -413,7 +413,6 @@ def _verify_ensemble_and_load_manifests(
             )
         if (
             member.checkpoint_sha256 is not None
-            and manifest.checkpoint_sha256 is not None
             and manifest.checkpoint_sha256 != member.checkpoint_sha256
         ):
             raise DistillError(

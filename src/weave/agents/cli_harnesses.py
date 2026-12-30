@@ -1169,6 +1169,8 @@ class ClaudeCodeAdapter(_BaseCliAdapter):
         if effective_tier == IsolationTier.TIER_A_STRICT:
             if ctx.model and not _has_cli_flag(ctx.cli_extra_args, "--model"):
                 argv.extend(["--model", ctx.model])
+            if ctx.max_turns is not None and not _has_cli_flag(ctx.cli_extra_args, "--max-turns"):
+                argv.extend(["--max-turns", str(ctx.max_turns)])
             if not _has_cli_flag(
                 ctx.cli_extra_args, "--dangerously-skip-permissions", "--permission-mode"
             ):
@@ -1181,6 +1183,8 @@ class ClaudeCodeAdapter(_BaseCliAdapter):
         )
         if ctx.model and not _has_cli_flag(filtered_extra, "--model"):
             argv.extend(["--model", ctx.model])
+        if ctx.max_turns is not None and not _has_cli_flag(filtered_extra, "--max-turns"):
+            argv.extend(["--max-turns", str(ctx.max_turns)])
         argv.extend(["--settings", merged_settings_json])
         for directory in _collect_readable_lab_dirs(ctx):
             argv.extend(["--add-dir", str(directory)])
