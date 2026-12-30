@@ -136,6 +136,8 @@ pixi run weave init \
 
 Use `slurm` to scale parallel branches, parallel `K`-GPU ensemble sealed replay, and parallel teacher distillation across Slurm partitions with Apptainer `.sif` Zone 3 isolation, multi-partition/QoS fallback, and preemption `--requeue`.
 
+> **Shared-NFS Zone 1 Isolation Requirement (Apptainer SIF):** On Slurm clusters, compute nodes almost always mount the same shared NFS/Lustre/GPFS home or scratch filesystems where Zone 1 sealed labels (`$WEAVE_HOME/labs/<id>/sealed/`) reside. To prevent untrusted `predict.py` code from reading Zone 1 sealed splits over the shared filesystem, `SlurmConnector` **fails closed (`ConnectorPolicyError`)** for blinded evaluation (`weave eval`, sealed `eval-test`, and teacher replay) unless `WEAVE_SLURM_SIF` or `WEAVE_SANDBOX_SIF` points to an Apptainer `.sif` image (enforcing hardened `--containall --cleanenv --no-eval --no-home --no-mount bind-paths --no-mount cwd --no-mount tmp --no-mount hostfs --net --network=none` isolation with `/workspace:ro` and only the single eval directory `:rw`). `WEAVE_SLURM_ALLOW_UNSAFE_BARE_EVAL=1` exists strictly for local mock testing and must never be set on real clusters.
+
 ```bash
 export WEAVE_SLURM_PARTITIONS="gpu-h100,gpu-a100,gpu"
 export WEAVE_SLURM_QOS="normal,preempt"              # optional CSV fallback order

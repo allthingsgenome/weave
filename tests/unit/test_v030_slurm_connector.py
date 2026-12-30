@@ -17,6 +17,7 @@ from weave.connectors.base import (
     ComputeConnector,
     ConnectorAuthError,
     ConnectorCancelledError,
+    ConnectorPolicyError,
     InvalidSkuError,
     JobSpec,
     JobState,
@@ -33,7 +34,7 @@ from weave.connectors.slurm import (
 )
 from weave.lab.grader import RemoteEvalConnector
 from weave.paths import PathContainmentError, SymlinkViolationError
-from weave.sandbox.base import MountSpec
+from weave.sandbox.base import MountSpec, SandboxMountError
 from weave.types import CampaignPolicy, ResourceSpec, resolve_gpu_pool_for_min_vram
 
 
@@ -531,12 +532,14 @@ def test_submit_multi_partition_and_qos_fallback_and_capacity_exhaustion(tmp_pat
     assert len(mock.read_calls("sbatch")) == before_count + 1
 
 
-def test_apptainer_wrapping_env_scrubbing_and_direct_execution(tmp_path: Path) -> None:
+def test_apptainer_wrapping_env_scrubbing_and_direct_execution(
+    tmp_path: Path, sandbox_tmp_dir: Path
+) -> None:
     """run.sh scrubs WEAVE_* secrets, wraps Apptainer --nv --cleanenv --bind, writes .exitcode."""
     mock = _MockSlurmBin(tmp_path)
     sif_file = tmp_path / "ml.sif"
     sif_file.write_bytes(b"fake-sif-image")
-    ro_data = tmp_path / "ro_data"
+    ro_data = sandbox_tmp_dir / "ro_data"
     ro_data.mkdir()
 
     # Install mock apptainer shim that records its argv + env and runs the payload command.
@@ -1115,4 +1118,310 @@ def test_slurm_audit_hardening_c2_h1_h2_m1_l3(tmp_path: Path) -> None:
     assert is_fail_fast_connector_error(
         CapacityUnavailableError(q_missing.reason or ""), reason=q_missing.reason or ""
     )
+
+
+def test_slurm_nh4_non_sif_blinded_eval_fails_closed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """N-H4: Non-SIF blinded eval fails closed with ConnectorPolicyError by default."""
+    mock = _MockSlurmBin(tmp_path)
+    work_root = tmp_path / "runs"
+
+    # Default from_env has allow_unsafe_bare_eval=False; env var parses cleanly.
+    monkeypatch.delenv("WEAVE_SLURM_ALLOW_UNSAFE_BARE_EVAL", raising=False)
+    monkeypatch.setenv("WEAVE_SLURM_WORK_ROOT", str(work_root))
+    assert SlurmConfig.from_env().allow_unsafe_bare_eval is False
+
+    monkeypatch.setenv("WEAVE_SLURM_ALLOW_UNSAFE_BARE_EVAL", "1")
+    assert SlurmConfig.from_env().allow_unsafe_bare_eval is True
+
+    monkeypatch.setenv("WEAVE_SLURM_ALLOW_UNSAFE_BARE_EVAL", "invalid_bool")
+    with pytest.raises(ValueError, match="WEAVE_SLURM_ALLOW_UNSAFE_BARE_EVAL"):
+        SlurmConfig.from_env()
+
+    bad_flag: Any = "yes"
+    with pytest.raises(ValueError, match="allow_unsafe_bare_eval"):
+        SlurmConfig(work_root=work_root, allow_unsafe_bare_eval=bad_flag)
+
+    # Default config without sif_path rejects blinded eval jobs fail-fast without calling sbatch.
+    conn_strict = SlurmConnector(
+        SlurmConfig(work_root=work_root, bin_dir=mock.bin_dir, sif_path=None)
+    )
+    handle = conn_strict.provision(ResourceSpec(backend="slurm", gpu="H100"), lease_id="lease-nh4")
+    eval_dir = conn_strict.prepare_isolated_eval_dir(handle, eval_id=11)
+    code_dir = Path(eval_dir) / "code"
+    code_dir.mkdir(parents=True, exist_ok=True)
+
+    calls_before = len(mock.read_calls("sbatch"))
+    with pytest.raises(ConnectorPolicyError, match="WEAVE_SLURM_SIF") as exc_info:
+        conn_strict.submit(
+            handle,
+            JobSpec(job_id="eval-bare-blocked", cmd=["python3", "predict.py"], cwd=str(code_dir)),
+        )
+    assert exc_info.value.retryable is False
+    assert is_fail_fast_connector_error(exc_info.value) is True
+    assert "WEAVE_SLURM_ALLOW_UNSAFE_BARE_EVAL" in str(exc_info.value)
+    assert len(mock.read_calls("sbatch")) == calls_before
+
+    # Non-eval training jobs under /workspace still work without SIF.
+    train_ref = conn_strict.submit(
+        handle,
+        JobSpec(job_id="train-bare-ok", cmd=["python3", "train.py"], cwd="/workspace"),
+    )
+    assert train_ref.metadata["slurm_job_id"].isdigit()
+
+    # With allow_unsafe_bare_eval=True (local mock testing), non-SIF eval succeeds.
+    conn_allow = SlurmConnector(
+        SlurmConfig(
+            work_root=work_root,
+            bin_dir=mock.bin_dir,
+            sif_path=None,
+            allow_unsafe_bare_eval=True,
+        )
+    )
+    assert conn_allow.heartbeat(handle).alive is True
+    eval_ref = conn_allow.submit(
+        handle,
+        JobSpec(job_id="eval-bare-allowed", cmd=["python3", "predict.py"], cwd=str(code_dir)),
+    )
+    assert eval_ref.metadata["slurm_job_id"].isdigit()
+
+    # N-L4 / N-H4 docs check: slurm.md documents hardened flags and shared-NFS SIF requirement.
+    docs_path = resolve_connector_docs_path(conn_strict)
+    assert docs_path is not None
+    docs_text = docs_path.read_text(encoding="utf-8")
+    assert "--containall" in docs_text
+    assert "--no-eval" in docs_text
+    assert "--no-home" in docs_text
+    assert "--no-mount" in docs_text
+    assert "WEAVE_SLURM_ALLOW_UNSAFE_BARE_EVAL" in docs_text
+    assert "ConnectorPolicyError" in docs_text
+
+
+def test_slurm_nm4_scancel_failure_preserves_state_and_request_stop_rehydrates(
+    tmp_path: Path,
+) -> None:
+    """N-M4: Failed scancel keeps persisted slurm_job_id; request_stop cancels rehydrated IDs."""
+    mock = _MockSlurmBin(tmp_path)
+    work_root = tmp_path / "runs"
+    cfg = SlurmConfig(work_root=work_root, bin_dir=mock.bin_dir)
+    conn = SlurmConnector(cfg)
+    handle = conn.provision(ResourceSpec(backend="slurm", gpu="H100"), lease_id="lease-nm4")
+
+    # 1. cancel_job: failed scancel preserves persisted slurm_job_id & active tracking.
+    ref1 = conn.submit(handle, JobSpec(job_id="job-c1", cmd=["python3", "train.py"]))
+    jid1 = ref1.metadata["slurm_job_id"]
+    id_file1 = Path(ref1.metadata["slurm_id_path"])
+    assert id_file1.read_text(encoding="utf-8").strip() == jid1
+
+    mock.state["scancel_rc"] = 1
+    mock.save_state()
+    conn.cancel_job(ref1)
+    assert id_file1.is_file()
+    assert jid1 in conn._lease_active_slurm_ids[handle.lease_id]
+    assert ref1.job_id not in conn._cancelled_jobs
+
+    # Retry cancel_job with scancel rc=0 -> now unlinks persisted file & marks terminal.
+    mock.state["scancel_rc"] = 0
+    mock.save_state()
+    conn.cancel_job(ref1)
+    assert not id_file1.exists()
+    assert jid1 not in conn._lease_active_slurm_ids[handle.lease_id]
+    assert ref1.job_id in conn._cancelled_jobs
+
+    # 2. clean_remote_pgids: failed scancel preserves persisted IDs & in-memory tracking.
+    ref2 = conn.submit(handle, JobSpec(job_id="job-c2", cmd=["python3", "train.py"]))
+    ref3 = conn.submit(handle, JobSpec(job_id="job-c3", cmd=["python3", "train.py"]))
+    jid2 = ref2.metadata["slurm_job_id"]
+    jid3 = ref3.metadata["slurm_job_id"]
+    id_file2 = Path(ref2.metadata["slurm_id_path"])
+    id_file3 = Path(ref3.metadata["slurm_id_path"])
+
+    mock.state["scancel_rc"] = 1
+    mock.save_state()
+    assert conn.clean_remote_pgids(handle) == 0
+    assert id_file2.is_file() and id_file3.is_file()
+    assert {jid2, jid3}.issubset(conn._lease_active_slurm_ids[handle.lease_id])
+
+    mock.state["scancel_rc"] = 0
+    mock.save_state()
+    assert conn.clean_remote_pgids(handle) == 2
+    assert not id_file2.exists() and not id_file3.exists()
+    assert conn._lease_active_slurm_ids[handle.lease_id] == set()
+
+    # 3. request_stop() on a fresh connector with a rehydrated lease cancels persisted IDs.
+    ref4 = conn.submit(handle, JobSpec(job_id="job-rehyd", cmd=["python3", "train.py"]))
+    jid4 = ref4.metadata["slurm_job_id"]
+    id_file4 = Path(ref4.metadata["slurm_id_path"])
+    assert id_file4.is_file()
+
+    # First: fresh connector rehydrates lease, scancel fails -> persisted file MUST remain!
+    conn_rehyd_fail = SlurmConnector(cfg)
+    assert conn_rehyd_fail.heartbeat(handle).alive is True
+    assert conn_rehyd_fail._lease_active_slurm_ids[handle.lease_id] == set()
+    mock.state["scancel_rc"] = 1
+    mock.save_state()
+    assert conn_rehyd_fail.request_stop() == 0
+    assert id_file4.is_file()
+
+    # Second: another fresh connector rehydrates lease, scancel succeeds -> cancels & unlinks!
+    conn_rehyd_ok = SlurmConnector(cfg)
+    assert conn_rehyd_ok.heartbeat(handle).alive is True
+    mock.state["scancel_rc"] = 0
+    mock.save_state()
+    stopped = conn_rehyd_ok.request_stop()
+    assert stopped >= 1
+    assert jid4 in mock.read_calls("scancel")[-1]["argv"]
+    assert not id_file4.exists()
+
+
+def test_slurm_nl2_extra_sbatch_args_and_host_tmp_mounts_rejected(
+    tmp_path: Path, sandbox_tmp_dir: Path
+) -> None:
+    """N-L2: No-arg short flags with o/e, --export-file/--get-user-env, host /tmp rejected."""
+    mock = _MockSlurmBin(tmp_path)
+    work_root = sandbox_tmp_dir / "runs"
+    sif_file = sandbox_tmp_dir / "ml.sif"
+    sif_file.write_bytes(b"fake-sif")
+
+    # No-arg sbatch short flags W, k, O, h, u must not swallow subsequent -o/-e flags.
+    for bad_args in (
+        ("-Wo/tmp/out",),
+        ("-ko/tmp/out",),
+        ("-Oo/tmp/out",),
+        ("-ho/tmp/out",),
+        ("-uo/tmp/out",),
+        ("-We/tmp/err",),
+        ("-ke/tmp/err",),
+        ("-Oe/tmp/err",),
+        ("-he/tmp/err",),
+        ("-ue/tmp/err",),
+        ("--export-file=/tmp/env",),
+        ("--export-file", "/tmp/env"),
+        ("--EXPORT-FILE=/tmp/env",),
+        ("--get-user-env",),
+        ("--get-user-env=30L",),
+        ("--GET-USER-ENV",),
+    ):
+        with pytest.raises(ValueError, match="Forbidden sbatch flag"):
+            SlurmConfig(extra_sbatch_args=bad_args, work_root=work_root)
+
+    # True value-taking short flags whose values contain 'o' or 'e' remain allowed.
+    ok_cfg = SlurmConfig(
+        extra_sbatch_args=("-Jmy_model_out", "-Crome", "-Agenome"),
+        work_root=work_root,
+        bin_dir=mock.bin_dir,
+        sif_path=sif_file,
+    )
+    assert ok_cfg.extra_sbatch_args == ("-Jmy_model_out", "-Crome", "-Agenome")
+
+    # Host /tmp and container /tmp mounts are rejected by validate_mounts_forbid_host_tmp().
+    conn = SlurmConnector(ok_cfg)
+    handle = conn.provision(ResourceSpec(backend="slurm", gpu="H100"), lease_id="lease-nl2")
+    host_tmp_dir = tmp_path / "host_tmp_secret"
+    host_tmp_dir.mkdir()
+    safe_dir = sandbox_tmp_dir / "safe_data"
+    safe_dir.mkdir()
+
+    for bad_mount in (
+        MountSpec(host_path=host_tmp_dir, container_path="/data", read_only=True),
+        MountSpec(host_path=Path("/tmp"), container_path="/data", read_only=True),
+        MountSpec(host_path=safe_dir, container_path="/tmp/sneaky", read_only=True),
+    ):
+        with pytest.raises(SandboxMountError):
+            conn.submit(
+                handle,
+                JobSpec(
+                    job_id="job-bad-mount",
+                    cmd=["python3", "train.py"],
+                    mounts=[bad_mount],
+                ),
+            )
+
+    # Also rejected when running without a SIF.
+    conn_nosif = SlurmConnector(SlurmConfig(work_root=work_root, bin_dir=mock.bin_dir))
+    assert conn_nosif.heartbeat(handle).alive is True
+    with pytest.raises(SandboxMountError):
+        conn_nosif.submit(
+            handle,
+            JobSpec(
+                job_id="job-bad-mount-nosif",
+                cmd=["python3", "train.py"],
+                mounts=[MountSpec(host_path=host_tmp_dir, container_path="/data", read_only=True)],
+            ),
+        )
+
+
+def test_slurm_nl3_dirfd_artifact_opens_symlinks_fifo_and_containment(tmp_path: Path) -> None:
+    """N-L3: dir_fd + O_NOFOLLOW opens reject symlinks, parent symlinks, FIFOs, and escapes."""
+    mock = _MockSlurmBin(tmp_path)
+    work_root = tmp_path / "runs"
+    conn = SlurmConnector(SlurmConfig(work_root=work_root, bin_dir=mock.bin_dir))
+    handle = conn.provision(ResourceSpec(backend="slurm", gpu="H100"), lease_id="lease-nl3")
+    ref = conn.submit(handle, JobSpec(job_id="job-nl3", cmd=["python3", "train.py"]))
+    lease_dir = Path(handle.metadata["lease_dir"])
+
+    # 1. Valid regular file opens via dir_fd and returns (fd, st).
+    log_path = Path(ref.log_path or "")
+    log_path.write_bytes(b"hello dirfd\n")
+    opened = conn._open_contained_regular_dirfd_nofollow(log_path)
+    assert opened is not None
+    fd, st = opened
+    try:
+        assert stat.S_ISREG(st.st_mode)
+        assert os.read(fd, 64) == b"hello dirfd\n"
+    finally:
+        os.close(fd)
+
+    # 2. Missing file returns None.
+    assert conn._open_contained_regular_dirfd_nofollow(lease_dir / "logs" / "missing.out") is None
+
+    # 3. Escape outside work_root or '..' raises PathContainmentError.
+    outside_file = tmp_path / "outside.txt"
+    outside_file.write_text("nope", encoding="utf-8")
+    with pytest.raises(PathContainmentError):
+        conn._open_contained_regular_dirfd_nofollow(outside_file)
+    with pytest.raises(PathContainmentError):
+        conn._open_contained_regular_dirfd_nofollow(
+            lease_dir / "logs" / ".." / ".." / "outside.txt"
+        )
+
+    # 4. Leaf symlink inside work_root -> SymlinkViolationError via ELOOP.
+    target_in_root = lease_dir / "logs" / "real.txt"
+    target_in_root.write_text("real", encoding="utf-8")
+    leaf_sym = lease_dir / "logs" / "leaf_sym.out"
+    leaf_sym.symlink_to(target_in_root)
+    with pytest.raises(SymlinkViolationError):
+        conn._open_contained_regular_dirfd_nofollow(leaf_sym)
+
+    # 5. Parent directory symlink inside work_root -> SymlinkViolationError.
+    sym_parent = lease_dir / "sym_logs"
+    sym_parent.symlink_to(lease_dir / "logs")
+    with pytest.raises(SymlinkViolationError):
+        conn._open_contained_regular_dirfd_nofollow(sym_parent / "real.txt")
+
+    # 6. Non-regular files (FIFO and directory) fail closed without blocking.
+    fifo_path = lease_dir / "logs" / "trap.fifo"
+    os.mkfifo(fifo_path)
+    with pytest.raises(PathContainmentError):
+        conn._open_contained_regular_dirfd_nofollow(fifo_path)
+    with pytest.raises(PathContainmentError):
+        conn._open_contained_regular_dirfd_nofollow(lease_dir / "logs")
+
+    # 7. Callers handle symlinks / FIFOs safely.
+    exitcode_path = Path(ref.metadata["exitcode_path"])
+    exitcode_path.symlink_to(target_in_root)
+    assert conn._read_exitcode_sentinel(ref) is None
+
+    stderr_path = Path(ref.metadata["stderr_path"])
+    os.mkfifo(stderr_path)
+    assert conn._read_stderr_tail(ref) == ""
+
+    bad_job_dir = lease_dir / "jobs" / "job-sym-id"
+    bad_job_dir.mkdir(mode=0o700)
+    (bad_job_dir / "slurm_job_id").symlink_to(target_in_root)
+    ids = conn._scan_persisted_slurm_ids(handle, clear=False)
+    assert ref.metadata["slurm_job_id"] in ids
+    assert "real" not in ids
+
 

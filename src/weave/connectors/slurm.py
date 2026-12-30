@@ -25,6 +25,7 @@ from weave.connectors.base import (
     ConnectorAuthError,
     ConnectorCancelledError,
     ConnectorError,
+    ConnectorPolicyError,
     HeartbeatStatus,
     InvalidSkuError,
     JobRef,
@@ -43,7 +44,6 @@ from weave.connectors.sync import (
     RemoteCheckpointProbe,
     _atomic_replace_dir,
     _copy_tree_safe,
-    _open_regular_file_nofollow,
     _sha256_regular_file,
     probe_checkpoint_directory,
 )
@@ -58,7 +58,11 @@ from weave.paths import (
     hash_directory_tree,
     open_dir_nofollow,
 )
-from weave.sandbox.base import normalize_container_path, validate_env_entry
+from weave.sandbox.base import (
+    normalize_container_path,
+    validate_env_entry,
+    validate_mounts_forbid_host_tmp,
+)
 from weave.types import (
     CampaignPolicy,
     CheckpointMirrorRecord,
@@ -93,10 +97,17 @@ _GPU_SINGLE_RE = re.compile(r"^[A-Z0-9][A-Z0-9._-]*$")
 _SOCKET_SUFFIX_RE = re.compile(r"\([^)]*\)$")
 
 _FORBIDDEN_SBATCH_LONG_FLAGS: frozenset[str] = frozenset(
-    {"--wrap", "--output", "--error", "--export"}
+    {
+        "--wrap",
+        "--output",
+        "--error",
+        "--export",
+        "--export-file",
+        "--get-user-env",
+    }
 )
 _SBATCH_VALUE_SHORT_FLAGS: frozenset[str] = frozenset(
-    "ABbcCDdeFfGghIiJjKkLlmMnNoOpqStuwWx"
+    "ABbcCDdeFGgIiJLMmNnopqtwx"
 )
 _STRIPPED_SLURM_JOB_ENV_KEYS: frozenset[str] = frozenset(
     {
@@ -657,6 +668,7 @@ class SlurmConfig:
     mem: str = DEFAULT_SLURM_MEM
     work_root: Path = field(default_factory=lambda: default_weave_home() / "slurm_runs")
     sif_path: Path | None = None
+    allow_unsafe_bare_eval: bool = False
     gres_map: dict[str, str] = field(default_factory=dict)
     requeue_on_preempt: bool = True
     extra_sbatch_args: tuple[str, ...] = ()
@@ -726,6 +738,12 @@ class SlurmConfig:
             parse_slurm_gpu_shape(norm_key)
             norm_gres[norm_key] = _validate_gres(raw_val.strip())
         object.__setattr__(self, "gres_map", norm_gres)
+
+        if not isinstance(self.allow_unsafe_bare_eval, bool):
+            raise ValueError(
+                "allow_unsafe_bare_eval must be a bool, "
+                f"got {self.allow_unsafe_bare_eval!r}"
+            )
 
         if not isinstance(self.requeue_on_preempt, bool):
             raise ValueError(
@@ -805,6 +823,11 @@ class SlurmConfig:
         bin_dir = Path(bin_dir_raw) if bin_dir_raw else None
 
         gres_map = _parse_gres_map_env(os.environ.get("WEAVE_SLURM_GRES_MAP", ""))
+        allow_unsafe_bare_eval = _parse_bool_env(
+            os.environ.get("WEAVE_SLURM_ALLOW_UNSAFE_BARE_EVAL", ""),
+            var_name="WEAVE_SLURM_ALLOW_UNSAFE_BARE_EVAL",
+            default=False,
+        )
         requeue_on_preempt = _parse_bool_env(
             os.environ.get("WEAVE_SLURM_REQUEUE", ""),
             var_name="WEAVE_SLURM_REQUEUE",
@@ -823,6 +846,7 @@ class SlurmConfig:
             mem=mem,
             work_root=work_root,
             sif_path=sif_path,
+            allow_unsafe_bare_eval=allow_unsafe_bare_eval,
             gres_map=gres_map,
             requeue_on_preempt=requeue_on_preempt,
             extra_sbatch_args=extra_sbatch_args,
@@ -1399,12 +1423,26 @@ class SlurmConnector:
                 continue
             safe_env[key] = val
 
+        validate_mounts_forbid_host_tmp(job.mounts)
+
         is_eval_job = host_cwd.is_relative_to(eval_runs_dir) and host_cwd != eval_runs_dir
         eval_run_dir: Path | None = None
         if is_eval_job:
             eval_rel_parts = host_cwd.relative_to(eval_runs_dir).parts
             eval_run_dir = assert_contained_within(
                 eval_runs_dir / eval_rel_parts[0], eval_runs_dir
+            )
+
+        if (
+            is_eval_job
+            and self._config.sif_path is None
+            and not self._config.allow_unsafe_bare_eval
+        ):
+            raise ConnectorPolicyError(
+                "Blinded evaluation on Slurm requires an Apptainer SIF image "
+                "(set WEAVE_SLURM_SIF or WEAVE_SANDBOX_SIF) to isolate Zone 1 sealed labels "
+                "on shared cluster filesystems. Set WEAVE_SLURM_ALLOW_UNSAFE_BARE_EVAL=1 "
+                "strictly for local mock testing."
             )
 
         job_tmp_dir = job_dir / "tmp"
@@ -1737,37 +1775,115 @@ class SlurmConnector:
             self._cancelled_jobs.discard(safe_job_id)
         return ref
 
-    def _resolve_contained_regular_nofollow(self, raw_path: Path) -> Path | None:
-        """Verify `raw_path` stays under `work_root` without traversing any symlinks."""
-        if ".." in raw_path.parts:
-            return None
-        work_root = self._config.work_root
-        abs_root = Path(os.path.abspath(str(work_root.expanduser())))
-        abs_path = Path(os.path.abspath(str(raw_path.expanduser())))
+    def _open_contained_regular_dirfd_nofollow(
+        self, raw_path: Path
+    ) -> tuple[int, os.stat_result] | None:
+        """Open a regular file under `work_root` via `dir_fd` + `O_NOFOLLOW` without TOCTOU."""
+        raw_str = str(raw_path)
+        if not raw_str or any(ch in raw_str for ch in ("\x00", "\n", "\r")):
+            raise PathContainmentError(f"Invalid Slurm artifact path: {raw_path!r}")
+        expanded = Path(os.path.expanduser(raw_str))
+        if ".." in expanded.parts:
+            raise PathContainmentError(
+                f"Parent traversal '..' disallowed in Slurm artifact path: {raw_path!r}"
+            )
+        abs_root = Path(os.path.abspath(str(self._config.work_root.expanduser())))
+        abs_path = Path(os.path.abspath(str(expanded)))
         if not abs_path.is_relative_to(abs_root) or abs_path == abs_root:
-            return None
-        if os.path.islink(abs_path):
-            raise SymlinkViolationError(f"Symlink disallowed at Slurm artifact path: {abs_path}")
-        if not os.path.lexists(abs_path):
-            return None
+            raise PathContainmentError(
+                f"Slurm artifact path escapes work_root: {raw_path!r}"
+            )
+        leaf_name = abs_path.name
+        if not leaf_name or leaf_name in {".", ".."} or "/" in leaf_name or "\\" in leaf_name:
+            raise PathContainmentError(
+                f"Invalid leaf name in Slurm artifact path: {raw_path!r}"
+            )
         try:
             parent_fd = open_dir_nofollow(abs_path.parent, create=False, anchor_root=abs_root)
         except FileNotFoundError:
             return None
-        os.close(parent_fd)
-        return abs_path
+        try:
+            try:
+                fd = os.open(
+                    leaf_name,
+                    os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK,
+                    dir_fd=parent_fd,
+                )
+            except FileNotFoundError:
+                return None
+            except OSError as exc:
+                if exc.errno == errno.ELOOP:
+                    raise SymlinkViolationError(
+                        f"Symlink disallowed at Slurm artifact path: {abs_path}"
+                    ) from exc
+                if exc.errno == errno.ENXIO:
+                    raise PathContainmentError(
+                        f"Non-regular file disallowed at Slurm artifact path: {abs_path}"
+                    ) from exc
+                raise
+        finally:
+            os.close(parent_fd)
+        try:
+            st = os.fstat(fd)
+            if not stat.S_ISREG(st.st_mode):
+                raise PathContainmentError(
+                    f"Non-regular file disallowed at Slurm artifact path: {abs_path}"
+                )
+            return fd, st
+        except BaseException:
+            os.close(fd)
+            raise
+
+    def _unlink_contained_regular_dirfd_nofollow(self, raw_path: Path) -> None:
+        """Unlink a regular file under `work_root` via `dir_fd` + `lstat` without TOCTOU."""
+        raw_str = str(raw_path)
+        if not raw_str or any(ch in raw_str for ch in ("\x00", "\n", "\r")):
+            raise PathContainmentError(f"Invalid Slurm artifact path: {raw_path!r}")
+        expanded = Path(os.path.expanduser(raw_str))
+        if ".." in expanded.parts:
+            raise PathContainmentError(
+                f"Parent traversal '..' disallowed in Slurm artifact path: {raw_path!r}"
+            )
+        abs_root = Path(os.path.abspath(str(self._config.work_root.expanduser())))
+        abs_path = Path(os.path.abspath(str(expanded)))
+        if not abs_path.is_relative_to(abs_root) or abs_path == abs_root:
+            raise PathContainmentError(
+                f"Slurm artifact path escapes work_root: {raw_path!r}"
+            )
+        leaf_name = abs_path.name
+        if not leaf_name or leaf_name in {".", ".."} or "/" in leaf_name or "\\" in leaf_name:
+            raise PathContainmentError(
+                f"Invalid leaf name in Slurm artifact path: {raw_path!r}"
+            )
+        try:
+            parent_fd = open_dir_nofollow(abs_path.parent, create=False, anchor_root=abs_root)
+        except FileNotFoundError:
+            return
+        try:
+            try:
+                st = os.lstat(leaf_name, dir_fd=parent_fd)
+            except FileNotFoundError:
+                return
+            if stat.S_ISLNK(st.st_mode):
+                raise SymlinkViolationError(
+                    f"Symlink disallowed at Slurm artifact path: {abs_path}"
+                )
+            if stat.S_ISREG(st.st_mode):
+                os.unlink(leaf_name, dir_fd=parent_fd)
+        finally:
+            os.close(parent_fd)
 
     def _read_exitcode_sentinel(self, ref: JobRef) -> int | None:
         raw_path = ref.state_path or ref.metadata.get("exitcode_path")
         if not isinstance(raw_path, str) or not raw_path:
             return None
         try:
-            contained = self._resolve_contained_regular_nofollow(Path(raw_path))
-        except (PathContainmentError, SymlinkViolationError):
+            opened = self._open_contained_regular_dirfd_nofollow(Path(raw_path))
+        except (OSError, PathContainmentError, SymlinkViolationError):
             return None
-        if contained is None:
+        if opened is None:
             return None
-        fd, _ = _open_regular_file_nofollow(contained)
+        fd, _ = opened
         try:
             raw = os.read(fd, 64).decode("utf-8", errors="replace").strip()
         finally:
@@ -1781,15 +1897,12 @@ class SlurmConnector:
         if not isinstance(raw_err, str) or not raw_err:
             return ""
         try:
-            contained = self._resolve_contained_regular_nofollow(Path(raw_err))
-        except (PathContainmentError, SymlinkViolationError):
+            opened = self._open_contained_regular_dirfd_nofollow(Path(raw_err))
+        except (OSError, PathContainmentError, SymlinkViolationError):
             return ""
-        if contained is None:
+        if opened is None:
             return ""
-        try:
-            fd, st = _open_regular_file_nofollow(contained)
-        except (OSError, SymlinkViolationError, PathContainmentError):
-            return ""
+        fd, st = opened
         try:
             if st.st_size > max_bytes:
                 os.lseek(fd, st.st_size - max_bytes, os.SEEK_SET)
@@ -1805,9 +1918,7 @@ class SlurmConnector:
         raw_id_path = ref.metadata.get("slurm_id_path")
         if isinstance(raw_id_path, str) and raw_id_path:
             with contextlib.suppress(OSError, PathContainmentError, SymlinkViolationError):
-                id_p = self._resolve_contained_regular_nofollow(Path(raw_id_path))
-                if id_p is not None and not os.path.islink(id_p):
-                    id_p.unlink(missing_ok=True)
+                self._unlink_contained_regular_dirfd_nofollow(Path(raw_id_path))
 
     def poll(self, ref: JobRef) -> JobStatus:
         """Poll Slurm job status via `squeue`, falling back to `sacct` and `.exitcode` sentinel."""
@@ -1997,27 +2108,17 @@ class SlurmConnector:
         offset: int = 0,
         max_bytes: int = 65536,
     ) -> tuple[bytes, int]:
-        """Incrementally read Slurm stdout log starting at byte `offset` (`O_NOFOLLOW`)."""
+        """Incrementally read Slurm stdout log at byte `offset` (`dir_fd` + `O_NOFOLLOW`)."""
         if offset < 0:
             raise ValueError(f"offset must be >= 0, got {offset}")
         if max_bytes < 0:
             raise ValueError(f"max_bytes must be >= 0, got {max_bytes}")
         if not ref.log_path:
             return b"", offset
-        raw_log = Path(ref.log_path)
-        if ".." in raw_log.parts:
-            raise PathContainmentError(f"Parent traversal disallowed in log_path: {ref.log_path!r}")
-        abs_root = Path(os.path.abspath(str(self._config.work_root.expanduser())))
-        abs_log = Path(os.path.abspath(str(raw_log.expanduser())))
-        if not abs_log.is_relative_to(abs_root) or abs_log == abs_root:
-            raise PathContainmentError(f"log_path escapes Slurm work_root: {ref.log_path!r}")
-        if os.path.islink(abs_log):
-            raise SymlinkViolationError(f"Symlink disallowed at Slurm log_path: {abs_log}")
-        if not os.path.lexists(abs_log):
+        opened = self._open_contained_regular_dirfd_nofollow(Path(ref.log_path))
+        if opened is None:
             return b"", offset
-        parent_fd = open_dir_nofollow(abs_log.parent, create=False, anchor_root=abs_root)
-        os.close(parent_fd)
-        fd, _ = _open_regular_file_nofollow(abs_log)
+        fd, _ = opened
         try:
             os.lseek(fd, offset, os.SEEK_SET)
             data = os.read(fd, max_bytes) if max_bytes > 0 else b""
@@ -2199,65 +2300,88 @@ class SlurmConnector:
 
     def _scancel_ids(
         self, slurm_job_ids: Sequence[str], *, allow_during_stop: bool = True
-    ) -> int:
+    ) -> tuple[int, bool]:
         valid_ids = [
             jid for jid in sorted(set(slurm_job_ids)) if _SLURM_JOB_NUM_RE.fullmatch(jid)
         ]
         if not valid_ids:
-            return 0
+            return 0, True
         scancel_bin = self._resolve_bin("scancel")
         if scancel_bin is None:
-            return 0
-        self._run_slurm_cmd(
+            return 0, False
+        rc, _, _ = self._run_slurm_cmd(
             [scancel_bin, *valid_ids],
             allow_during_stop=allow_during_stop,
             timeout_s=min(30.0, float(self._config.command_timeout_s)),
         )
-        return len(valid_ids)
+        if rc != 0:
+            return 0, False
+        return len(valid_ids), True
 
     def cancel_job(self, ref: JobRef) -> None:
-        """Cancel a single submitted Slurm job via `scancel`."""
+        """Cancel a single submitted Slurm job via `scancel`, preserving state if it fails."""
         slurm_job_id = str(ref.metadata.get("slurm_job_id") or "").strip()
-        with self._lock:
-            self._cancelled_jobs.add(ref.job_id)
         if slurm_job_id:
-            self._mark_job_terminal(ref, slurm_job_id)
-            self._scancel_ids([slurm_job_id], allow_during_stop=True)
+            _, ok = self._scancel_ids([slurm_job_id], allow_during_stop=True)
+            if ok:
+                with self._lock:
+                    self._cancelled_jobs.add(ref.job_id)
+                self._mark_job_terminal(ref, slurm_job_id)
+        else:
+            with self._lock:
+                self._cancelled_jobs.add(ref.job_id)
 
     def _scan_persisted_slurm_ids(
-        self, handle: WorkerHandle, *, clear: bool = False
+        self,
+        handle: WorkerHandle,
+        *,
+        clear: bool = False,
+        only_ids: frozenset[str] | None = None,
     ) -> list[str]:
-        """Scan `<lease_dir>/jobs/*/slurm_job_id` (`O_NOFOLLOW`) for crash-recovery `scancel`."""
+        """Scan `<lease_dir>/jobs/*/slurm_job_id` (`dir_fd` + `O_NOFOLLOW`) for crash recovery."""
         try:
             lease_dir = self._lease_dir_for_handle(handle)
         except Exception:
             return []
         jobs_dir = lease_dir / "jobs"
-        if not os.path.lexists(jobs_dir) or os.path.islink(jobs_dir) or not jobs_dir.is_dir():
-            return []
         found: list[str] = []
         with contextlib.suppress(OSError, PathContainmentError, SymlinkViolationError):
             jfd = open_dir_nofollow(jobs_dir, create=False, anchor_root=lease_dir)
-            os.close(jfd)
-            for entry in sorted(jobs_dir.iterdir()):
-                if os.path.islink(entry) or not entry.is_dir():
-                    continue
-                id_file = entry / "slurm_job_id"
-                if not os.path.lexists(id_file) or os.path.islink(id_file):
-                    continue
-                try:
-                    fd, _ = _open_regular_file_nofollow(id_file)
+            try:
+                entries = sorted(os.scandir(jfd), key=lambda e: e.name)
+                for entry in entries:
+                    if entry.is_symlink() or not entry.is_dir(follow_symlinks=False):
+                        continue
+                    id_file = jobs_dir / entry.name / "slurm_job_id"
+                    try:
+                        opened = self._open_contained_regular_dirfd_nofollow(id_file)
+                    except (OSError, SymlinkViolationError, PathContainmentError):
+                        continue
+                    if opened is None:
+                        continue
+                    fd, _ = opened
                     try:
                         raw = os.read(fd, 64).decode("utf-8", errors="replace").strip()
                     finally:
                         os.close(fd)
-                except (OSError, SymlinkViolationError, PathContainmentError):
-                    continue
-                if _SLURM_JOB_NUM_RE.fullmatch(raw):
-                    found.append(raw)
-                if clear:
-                    with contextlib.suppress(OSError):
-                        id_file.unlink(missing_ok=True)
+                    valid = _SLURM_JOB_NUM_RE.fullmatch(raw) is not None
+                    if valid:
+                        found.append(raw)
+                    if clear and (only_ids is None or (valid and raw in only_ids)):
+                        with contextlib.suppress(OSError):
+                            entry_fd = os.open(
+                                entry.name,
+                                os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW,
+                                dir_fd=jfd,
+                            )
+                            try:
+                                st = os.lstat("slurm_job_id", dir_fd=entry_fd)
+                                if stat.S_ISREG(st.st_mode):
+                                    os.unlink("slurm_job_id", dir_fd=entry_fd)
+                            finally:
+                                os.close(entry_fd)
+            finally:
+                os.close(jfd)
         return found
 
     def clean_remote_pgids(
@@ -2266,31 +2390,73 @@ class SlurmConnector:
         """Cancel all active (and crash-persisted) Slurm job IDs for `handle.lease_id`."""
         with self._lock:
             in_mem_ids = set(self._lease_active_slurm_ids.get(handle.lease_id, set()))
-            self._lease_active_slurm_ids[handle.lease_id] = set()
-            for jid in self._lease_jobs.get(handle.lease_id, ()):
-                self._cancelled_jobs.add(jid)
-        persisted_ids = self._scan_persisted_slurm_ids(handle, clear=True)
+            job_ids_snapshot = list(self._lease_jobs.get(handle.lease_id, ()))
+        persisted_ids = self._scan_persisted_slurm_ids(handle, clear=False)
         all_ids = sorted(in_mem_ids | set(persisted_ids))
-        return self._scancel_ids(all_ids, allow_during_stop=allow_during_stop)
+        cancelled, ok = self._scancel_ids(all_ids, allow_during_stop=allow_during_stop)
+        if ok:
+            with self._lock:
+                active = self._lease_active_slurm_ids.get(handle.lease_id)
+                if active is not None:
+                    active.difference_update(all_ids)
+                for jid in job_ids_snapshot:
+                    self._cancelled_jobs.add(jid)
+            if persisted_ids:
+                self._scan_persisted_slurm_ids(
+                    handle, clear=True, only_ids=frozenset(all_ids)
+                )
+        return cancelled
 
     def request_stop(self, *, grace_s: float = 3.0) -> int:
-        """Stop mirror workers, `scancel` all active Slurm jobs, and kill host subprocesses."""
+        """Stop mirror workers, `scancel` all active & persisted Slurm jobs, and kill procs."""
         with self._lock:
             mirror_lists = list(self._mirror_workers.values())
-            all_ids: list[str] = []
-            for lease_id, id_set in self._lease_active_slurm_ids.items():
-                all_ids.extend(id_set)
-                id_set.clear()
-                for jid in self._lease_jobs.get(lease_id, ()):
-                    self._cancelled_jobs.add(jid)
+            leases_snapshot = list(self._leases.values())
+            in_mem_ids_by_lease: dict[str, set[str]] = {
+                lease_id: set(id_set)
+                for lease_id, id_set in self._lease_active_slurm_ids.items()
+            }
+            jobs_by_lease: dict[str, list[str]] = {
+                lease_id: list(jids)
+                for lease_id, jids in self._lease_jobs.items()
+            }
 
         for workers in mirror_lists:
             for worker in workers:
                 worker.stop(timeout_s=1.0)
 
+        all_ids_set: set[str] = set()
+        for id_set in in_mem_ids_by_lease.values():
+            all_ids_set.update(id_set)
+        persisted_by_lease: dict[str, list[str]] = {}
+        for handle in leases_snapshot:
+            pids = self._scan_persisted_slurm_ids(handle, clear=False)
+            if pids:
+                persisted_by_lease[handle.lease_id] = pids
+                all_ids_set.update(pids)
+        all_ids = sorted(all_ids_set)
+
         cancelled = 0
+        scancel_ok = False
         with contextlib.suppress(Exception):
-            cancelled = self._scancel_ids(all_ids, allow_during_stop=True)
+            cancelled, scancel_ok = self._scancel_ids(all_ids, allow_during_stop=True)
+
+        if scancel_ok:
+            with self._lock:
+                for lease_id, id_set in in_mem_ids_by_lease.items():
+                    active = self._lease_active_slurm_ids.get(lease_id)
+                    if active is not None:
+                        active.difference_update(id_set)
+                for jids in jobs_by_lease.values():
+                    for jid in jids:
+                        self._cancelled_jobs.add(jid)
+            cancel_set = frozenset(all_ids)
+            for handle in leases_snapshot:
+                if handle.lease_id in persisted_by_lease:
+                    self._scan_persisted_slurm_ids(
+                        handle, clear=True, only_ids=cancel_set
+                    )
+
         killed = self._registry.request_stop(grace_s=grace_s)
         return cancelled + killed
 
